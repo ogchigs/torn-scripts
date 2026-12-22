@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TWIN
 // @namespace    twin
-// @version      1.7.1
+// @version      1.7.2
 // @description  Torn Detective Agency wanted-reward estimator with Advanced Search range slider, auto-Deep-Check, Crimes 1.0 estimates, Auto-scan, Feedback, Copy Diagnostics, and optional arrest telemetry.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/ogchigs/torn-scripts/main/twin.user.js
@@ -31,7 +31,7 @@
   // CORE: pure model, skill tiebreakers, filtering & sorting (Node-tested)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.7.1';
+    const VERSION = '1.7.2';
     const CAT_KEYS = [
       'vandalism',
       'theft',
@@ -1673,19 +1673,29 @@
     }
 
     /**
-     * Live age from the stored last_action timestamp. Returns null when unknown
-     * or when the fetch is older than LAST_ACTION_FRESH_SEC (cached values must
-     * not be shown as current).
+     * Live age from the stored last_action timestamp. A cached timestamp is
+     * still shown. Returns null only when the timestamp itself is missing.
      */
     function lastActionAgeSec(est, nowSec) {
       if (!est || est.lastActionTs == null) return null;
       const now = nowSec != null ? Number(nowSec) : Math.floor(Date.now() / 1000);
-      const fetched = Number(est.lastActionFetchedAt) || 0;
-      if (!fetched || now - fetched > LAST_ACTION_FRESH_SEC) return null;
       const ts = Number(est.lastActionTs);
       if (!Number.isFinite(ts) || ts <= 0) return null;
       if (ts > now + 60) return null;
       return Math.max(0, now - ts);
+    }
+
+    function lastActionFetchIsFresh(est, nowSec) {
+      if (!est) return false;
+      const fetched = Number(est.lastActionFetchedAt) || 0;
+      if (!fetched) return false;
+      const now = nowSec != null ? Number(nowSec) : Math.floor(Date.now() / 1000);
+      return now - fetched <= LAST_ACTION_FRESH_SEC;
+    }
+
+    function lastActionNeedsRefresh(est, nowSec) {
+      if (!est || est.lastActionTs == null) return true;
+      return !lastActionFetchIsFresh(est, nowSec);
     }
 
     function formatLastActiveAge(ageSec) {
@@ -1699,25 +1709,59 @@
 
     function lastActiveView(est, nowSec) {
       const ageSec = lastActionAgeSec(est, nowSec);
+      const fresh = lastActionFetchIsFresh(est, nowSec);
+      let label = formatLastActiveAge(ageSec);
+      if (ageSec != null && !fresh) label += ' (cached)';
       return {
         known: ageSec != null,
         ageSec,
-        label: formatLastActiveAge(ageSec),
+        fresh,
+        label,
         status: est && est.lastActionStatus ? String(est.lastActionStatus) : null,
       };
     }
 
     /**
-     * Last-active filter. On by default. Only hides scanned players whose known
-     * last action is more than 30 days ago. Unscanned rows, unknown values, and
-     * stale cached values stay visible. Active players are never hidden.
+     * Last-active filter. On by default. Only hides scanned players whose
+     * freshly fetched last action is more than 30 days ago. Unscanned rows,
+     * unknown values, and stale cached values stay visible. Active players
+     * are never hidden on stale data.
      */
     function passesLastActiveFilter(row, hideInactive30d, nowSec) {
       if (hideInactive30d === false) return true;
       if (!row || !row.estimate) return true;
+      if (!lastActionFetchIsFresh(row.estimate, nowSec)) return true;
       const age = lastActionAgeSec(row.estimate, nowSec);
       if (age == null) return true;
       return age <= HIDE_INACTIVE_SEC;
+    }
+
+    /**
+     * Keep a Filters panel inside the viewport. `anchor` is the button box.
+     * Returns fixed-position left/top/width/maxHeight in CSS pixels.
+     */
+    function clampFiltersPanel(anchor, viewport, panel) {
+      const vw = Math.max(0, Number(viewport && viewport.width) || 0);
+      const vh = Math.max(0, Number(viewport && viewport.height) || 0);
+      const margin = 8;
+      const width = Math.min(
+        Math.max(160, Number(panel && panel.width) || 280),
+        Math.max(160, vw - margin * 2)
+      );
+      const height = Math.max(80, Number(panel && panel.height) || 240);
+      const btnLeft = Number(anchor && anchor.left) || 0;
+      const btnRight = Number(anchor && anchor.right) || btnLeft;
+      const btnBottom = Number(anchor && anchor.bottom) || 0;
+      let left = btnRight - width;
+      if (left < margin) left = margin;
+      if (left + width > vw - margin) left = Math.max(margin, vw - margin - width);
+      let top = btnBottom + 4;
+      const maxHeight = Math.max(120, vh - margin * 2);
+      if (top + Math.min(height, maxHeight) > vh - margin) {
+        top = Math.max(margin, vh - margin - Math.min(height, maxHeight));
+      }
+      if (top < margin) top = margin;
+      return { left, top, width, maxHeight };
     }
 
     // ---- v1.7.1: recent arrests remembered on this device after an Arrest tap ----
@@ -1986,8 +2030,11 @@
       formatRangeLabel,
       parseLastAction,
       lastActionAgeSec,
+      lastActionFetchIsFresh,
+      lastActionNeedsRefresh,
       formatLastActiveAge,
       lastActiveView,
+      clampFiltersPanel,
       normalizeHideInactive30d,
       passesLastActiveFilter,
       HIDE_INACTIVE_SEC,
@@ -2533,9 +2580,11 @@
       );
       const parsed = Core.parsePersonalStatsArray(combined);
       if (parsed && (parsed.hasV2 || Object.keys(parsed.map || {}).length)) {
+        let lastAction = Core.parseLastAction(combined);
+        if (!lastAction) lastAction = await fetchProfileLastAction(id);
         return {
           parsed,
-          lastAction: Core.parseLastAction(combined),
+          lastAction,
           criminalRecordTotal: Core.parseCriminalRecordTotal(combined),
           fetchedAt,
         };
@@ -2545,7 +2594,19 @@
       recordDiagEvent('scan', e && e.code, 'combined personalstats+profile+criminalrecord failed, falling back');
     }
     const r1 = await apiQueue.fetchTorn('/v2/user/' + id + '/personalstats?stat=' + Core.STAT_LIST);
-    return { parsed: Core.parsePersonalStatsArray(r1), lastAction: null, criminalRecordTotal: null, fetchedAt };
+    const lastAction = await fetchProfileLastAction(id);
+    return { parsed: Core.parsePersonalStatsArray(r1), lastAction, criminalRecordTotal: null, fetchedAt };
+  }
+
+  async function fetchProfileLastAction(id) {
+    try {
+      const prof = await apiQueue.fetchTorn('/v2/user/' + id + '?selections=profile');
+      return Core.parseLastAction(prof);
+    } catch (e) {
+      if (e && (e.code === 'ABORTED' || Core.isFatalApiCode(e.code))) throw e;
+      recordDiagEvent('scan', e && e.code, 'profile last_action unreadable');
+      return null;
+    }
   }
 
   async function fetchPlayerEstimateUncached(id, o) {
@@ -2563,7 +2624,11 @@
         o.domStatus
       ) && cached.raw.jailGuardApplied !== true;
       if (satisfies && !staleSameDay) {
-        const est = Core.estimateFromRaw(cached.raw, o.domStatus, nowSec);
+        if (Core.lastActionNeedsRefresh(cached.raw, nowSec)) {
+          await refreshCachedLastAction(id, cached);
+        }
+        const fresh = getCachedEntry(id) || cached;
+        const est = Core.estimateFromRaw(fresh.raw, o.domStatus, nowSec);
         return { estimate: est, fromCache: true };
       }
     }
@@ -2590,6 +2655,15 @@
     try {
       throwIfAborted();
       // Call 1: latest personalstats + profile.last_action in the same request.
+      if (cur && Core.lastActionNeedsRefresh({ lastActionTs, lastActionFetchedAt }, nowSec)) {
+        const refreshed = await fetchProfileLastAction(id);
+        if (refreshed) {
+          lastActionTs = refreshed.timestamp;
+          lastActionFetchedAt = liveNowSec();
+          lastActionStatus = refreshed.status;
+        }
+      }
+
       if (!cur) {
         const latest = await fetchLatestStatsAndProfile(id);
         const p1 = latest.parsed;
@@ -2733,6 +2807,19 @@
     }
   }
 
+  async function refreshCachedLastAction(id, cached) {
+    const entry = cached || getCachedEntry(id);
+    if (!entry || !entry.raw) return;
+    const lastAction = await fetchProfileLastAction(id);
+    if (!lastAction) return;
+    const raw = Object.assign({}, entry.raw, {
+      lastActionTs: lastAction.timestamp,
+      lastActionFetchedAt: liveNowSec(),
+      lastActionStatus: lastAction.status,
+    });
+    setCachedEntry(id, { hasPre: !!entry.hasPre, hasSkills: !!entry.hasSkills, raw });
+  }
+
   async function fetchPlayerBounties(playerId) {
     try {
       const data = await apiQueue.fetchTorn('/v2/user/' + String(playerId) + '/bounties');
@@ -2753,8 +2840,10 @@
     if (!est) return '';
     const view = Core.lastActiveView(est, liveNowSec());
     const title = view.known
-      ? 'Last action from Torn profile, age recomputed from the stored timestamp'
-      : 'Last activity is unknown or the cached value is too old to treat as current. Rescan to refresh.';
+      ? (view.fresh
+        ? 'Last action from Torn profile, age recomputed from the stored timestamp'
+        : 'Cached last action. The age is recomputed from the stored timestamp. A stale value is not used to hide this player.')
+      : 'Last activity is unknown. Rescan to refresh.';
     return '<span class="twin-last-active" title="' + escapeHtml(title) + '">' + escapeHtml(view.label) + '</span>';
   }
 
@@ -2843,6 +2932,8 @@
   box-sizing: border-box;
   margin: 8px 0;
   box-shadow: 0 2px 6px rgba(0,0,0,0.35);
+  max-width: 100%;
+  overflow: visible;
 }
 .twin-box * { box-sizing: border-box; }
 .twin-header {
@@ -2863,9 +2954,12 @@
   font-size: 13px;
   color: #f3f4f6;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+  min-width: 0;
 }
+.twin-header .twin-sub { white-space: normal; }
 .twin-sub { color: #9ca3af; font-size: 11px; font-weight: 400; }
 .twin-body { padding: 8px 10px; display: flex; flex-direction: column; gap: 8px; }
 .twin-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
@@ -2933,7 +3027,12 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
   box-shadow: 0 8px 20px rgba(0,0,0,.4);
 }
 .twin-filters-panel[hidden] { display: none; }
-.twin-filters-panel .twin-check { display: flex; width: 100%; }
+.twin-filters-panel.twin-filters-placed {
+  position: fixed;
+  right: auto;
+  z-index: 100000;
+}
+.twin-filters-panel .twin-check { display: flex; width: 100%; min-height: 32px; }
 .twin-filters-field { display: flex; flex-direction: column; gap: 4px; }
 .twin-filters-field label { color: #d1d5db; font-size: 11.5px; font-weight: 600; }
 .twin-filters-field .twin-select { width: 100%; }
@@ -4314,10 +4413,26 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         filtersBtn.classList.toggle('twin-filters-active', n > 0);
       }
 
+      function placeFiltersPanel() {
+        if (!filtersPanel || !filtersBtn || filtersPanel.hidden) return;
+        const anchor = filtersBtn.getBoundingClientRect();
+        const placed = Core.clampFiltersPanel(
+          { left: anchor.left, right: anchor.right, bottom: anchor.bottom },
+          { width: window.innerWidth, height: window.innerHeight },
+          { width: Math.min(340, Math.max(220, window.innerWidth - 16)), height: filtersPanel.scrollHeight || 280 }
+        );
+        filtersPanel.classList.add('twin-filters-placed');
+        filtersPanel.style.left = placed.left + 'px';
+        filtersPanel.style.top = placed.top + 'px';
+        filtersPanel.style.width = placed.width + 'px';
+        filtersPanel.style.maxHeight = placed.maxHeight + 'px';
+      }
+
       function setFiltersOpen(open) {
         if (!filtersPanel || !filtersBtn) return;
         filtersPanel.hidden = !open;
         filtersBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+        if (open) placeFiltersPanel();
       }
 
       function syncFilterControls() {
@@ -4345,6 +4460,8 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         });
         filtersPanel.addEventListener('click', (e) => e.stopPropagation());
         document.addEventListener('click', () => setFiltersOpen(false));
+        window.addEventListener('resize', () => placeFiltersPanel());
+        window.addEventListener('scroll', () => placeFiltersPanel(), true);
       }
 
       bar.querySelector('#twin-hide-low').addEventListener('change', (e) => {
@@ -4700,6 +4817,19 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
             if (row.estimate.tier === 'reset') {
               ulState.skippedJail++;
               renderRowBadge(row);
+            } else if (Core.lastActionNeedsRefresh(row.estimate, liveNowSec())) {
+              try {
+                await refreshCachedLastAction(row.id, getCachedEntry(row.id));
+                refreshRowLiveStatus(row);
+                renderRowBadge(row);
+              } catch (err) {
+                if (err && err.code === 'ABORTED') break;
+                if (err && Core.isFatalApiCode(err.code)) {
+                  ulState.stopRequested = true;
+                  updateProgressBar(Core.fatalApiMessage(err.code));
+                  break;
+                }
+              }
             }
             continue;
           }

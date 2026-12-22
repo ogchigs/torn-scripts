@@ -306,8 +306,8 @@ test('Slider scale includes $500k, $750k, $1M, $2M and labels read correctly', (
 
 
 // ---------- TWIN v1.2.0 ----------
-test('TWIN version is 1.7.1', () => {
-  assert.equal(Core.VERSION, '1.7.1');
+test('TWIN version is 1.7.2', () => {
+  assert.equal(Core.VERSION, '1.7.2');
 });
 test('mergeSettings defaults autoScan on and keeps an explicit off', () => {
   assert.equal(Core.mergeSettings(null).autoScan, true);
@@ -1059,12 +1059,12 @@ test('Turning Auto-scan off stops an auto-started scan and starts nothing new', 
 
 // ---------- TWIN v1.6.0: Feedback mail & Copy Diagnostics ----------
 test('Feedback opens Torn mail compose to OGChigs [2133812]', () => {
-  assert.equal(Core.VERSION, '1.7.1');
+  assert.equal(Core.VERSION, '1.7.2');
   assert.equal(Core.FEEDBACK_XID, '2133812');
   assert.equal(Core.FEEDBACK_URL, 'https://www.torn.com/messages.php#/p=compose&XID=2133812');
 
   const src = fs.readFileSync(new URL('../twin.user.js', import.meta.url), 'utf8');
-  assert.match(src, /@version\s+1\.7\.1/);
+  assert.match(src, /@version\s+1\.7\.2/);
   assert.match(src, /@updateURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/twin\.user\.js/);
   assert.match(src, /@downloadURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/twin\.user\.js/);
   assert.match(src, /class="twin-btn twin-btn-sm twin-feedback"/);
@@ -1078,7 +1078,7 @@ test('Feedback opens Torn mail compose to OGChigs [2133812]', () => {
 });
 
 test('Diagnostics JSON includes the required structure and fields', () => {
-  assert.equal(Core.VERSION, '1.7.1');
+  assert.equal(Core.VERSION, '1.7.2');
   assert.equal(Core.FEEDBACK_URL, 'https://www.torn.com/messages.php#/p=compose&XID=2133812');
 
   const json = Core.formatDiagnosticsJson({
@@ -1130,7 +1130,7 @@ test('Diagnostics JSON includes the required structure and fields', () => {
 
   const obj = JSON.parse(json);
   assert.equal(obj.script, 'TWIN');
-  assert.equal(obj.version, '1.7.1');
+  assert.equal(obj.version, '1.7.2');
   assert.equal(obj.timestamp, '2026-12-22T18:00:00.000Z');
   assert.equal(obj.env.page, '/page.php?sid=UserList&sid=UserList');
   assert.equal(obj.env.viewport, '390x844');
@@ -1510,11 +1510,11 @@ test('shareTelemetry defaults to false and the payload sanitizer strips secrets'
   assert.match(src, /used solely to calibrate TWIN warrant accuracy/);
 });
 
-// ---------- TWIN v1.7.1: recent arrests, last active, slider, routing ----------
+// ---------- TWIN v1.7.2: recent arrests, last active, slider, routing ----------
 const SYN_NOW = 1797972600; // 2026-12-22 20:50:00 UTC
 const SYN_ARREST_TS = 1797965067;
 
-test('v1.7.1: local Arrest taps are remembered and malformed ids ignored', () => {
+test('v1.7.2: local Arrest taps are remembered and malformed ids ignored', () => {
   let idx = Core.recordLocalArrest({}, '1001', SYN_ARREST_TS);
   idx = Core.recordLocalArrest(idx, '1001', SYN_ARREST_TS - 10);
   idx = Core.recordLocalArrest(idx, 'abc', SYN_ARREST_TS);
@@ -1525,7 +1525,7 @@ test('v1.7.1: local Arrest taps are remembered and malformed ids ignored', () =>
   assert.equal(idx['1002'], undefined);
 });
 
-test('v1.7.1: Arrest option detection is tolerant and ignores result text', () => {
+test('v1.7.2: Arrest option detection is tolerant and ignores result text', () => {
   assert.equal(Core.looksLikeArrestOption({ text: 'Arrest' }), true);
   assert.equal(Core.looksLikeArrestOption({ ariaLabel: 'Arrest' }), true);
   assert.equal(Core.looksLikeArrestOption({ title: ' arrest ' }), true);
@@ -1536,7 +1536,7 @@ test('v1.7.1: Arrest option detection is tolerant and ignores result text', () =
   assert.equal(Core.attackTargetIdFromSearch('?sid=UserList'), null);
 });
 
-test('v1.7.1: Hide Recently Arrested filters search rows and can be turned off', () => {
+test('v1.7.2: Hide Recently Arrested filters search rows and can be turned off', () => {
   const idx = Core.recordLocalArrest({}, '1001', SYN_ARREST_TS);
   const rows = [
     { id: '1001', origIdx: 0, domStatus: 'Okay', estimate: { mid: 338000, status: 'ok', tier: 'maybe', daysSinceJail: 37 } },
@@ -1548,7 +1548,7 @@ test('v1.7.1: Hide Recently Arrested filters search rows and can be turned off',
   assert.equal(shown.visible.length, 2);
 });
 
-test('v1.7.1: recorded arrest stays hidden past the next snapshot window, then expires', () => {
+test('v1.7.2: recorded arrest stays hidden past the next snapshot window, then expires', () => {
   const rec = { ts: SYN_ARREST_TS };
   const nextMidnight = Core.nextUtcMidnightAfter(SYN_ARREST_TS);
   assert.equal(Core.recentArrestStillActive(rec, SYN_ARREST_TS + 60), true);
@@ -1558,14 +1558,14 @@ test('v1.7.1: recorded arrest stays hidden past the next snapshot window, then e
   assert.equal(Core.recentArrestStillActive(rec, SYN_ARREST_TS - 10), false);
 });
 
-test('v1.7.1: local arrest labels do not name a faction mate and expire', () => {
+test('v1.7.2: local arrest labels do not name a faction mate and expire', () => {
   const idx = Core.recordLocalArrest({}, '1001', SYN_ARREST_TS);
   assert.equal(Core.recentArrestLabel(idx['1001']).includes(' by '), false);
   assert.ok(Core.recentArrestFor(idx, 1001, SYN_NOW));
   assert.deepEqual(Core.pruneRecentArrestIndex(idx, SYN_NOW + 5 * 86400), {});
 });
 
-test('v1.7.1: last_action parses from combined profile payloads', () => {
+test('v1.7.2: last_action parses from combined profile payloads', () => {
   const parsed = Core.parseLastAction({
     profile: { last_action: { timestamp: SYN_NOW - 120, status: 'Online', relative: '2 minutes ago' } },
   });
@@ -1581,13 +1581,15 @@ test('v1.7.1: last_action parses from combined profile payloads', () => {
   assert.equal(stats.hasV2, true);
 });
 
-test('v1.7.1: last-active age is live, stale cache is unknown, unknown rows stay visible', () => {
+test('v1.7.2: cached last-active age stays visible, and stale values do not hide anyone', () => {
   const fresh = { lastActionTs: SYN_NOW - 90, lastActionFetchedAt: SYN_NOW - 10 };
   assert.equal(Core.lastActionAgeSec(fresh, SYN_NOW), 90);
   assert.equal(Core.formatLastActiveAge(90), 'Last active: 1m ago');
   const stale = { lastActionTs: SYN_NOW - 90, lastActionFetchedAt: SYN_NOW - Core.LAST_ACTION_FRESH_SEC - 5 };
-  assert.equal(Core.lastActionAgeSec(stale, SYN_NOW), null);
-  assert.equal(Core.lastActiveView(stale, SYN_NOW).label, 'Last active: unknown');
+  assert.equal(Core.lastActionAgeSec(stale, SYN_NOW), 90);
+  assert.equal(Core.lastActiveView(stale, SYN_NOW).label, 'Last active: 1m ago (cached)');
+  assert.equal(Core.lastActionNeedsRefresh(stale, SYN_NOW), true);
+  assert.equal(Core.lastActionNeedsRefresh({ lastActionTs: null }, SYN_NOW), true);
 
   const day = 86400;
   const rows = [
@@ -1596,6 +1598,7 @@ test('v1.7.1: last-active age is live, stale cache is unknown, unknown rows stay
     { id: '3', origIdx: 2, estimate: { status: 'ok', tier: 'worth', mid: 800000 } },
     { id: '4', origIdx: 3, estimate: null },
     { id: '5', origIdx: 4, estimate: { status: 'ok', tier: 'worth', mid: 800000, lastActionTs: SYN_NOW - 40 * day, lastActionFetchedAt: SYN_NOW - Core.LAST_ACTION_FRESH_SEC - 1 } },
+    { id: '7', origIdx: 6, estimate: { status: 'ok', tier: 'worth', mid: 800000, lastActionTs: SYN_NOW - 40 * day, lastActionFetchedAt: SYN_NOW } },
     { id: '6', origIdx: 5, estimate: { status: 'ok', tier: 'worth', mid: 800000, lastActionTs: SYN_NOW - 30 * day, lastActionFetchedAt: SYN_NOW } },
   ];
   const on = Core.filterAndSortRows(rows, {
@@ -1603,10 +1606,29 @@ test('v1.7.1: last-active age is live, stale cache is unknown, unknown rows stay
   });
   assert.deepEqual(on.visible.map((r) => r.id), ['1', '3', '4', '5', '6']);
   const off = Core.filterAndSortRows(rows, { hideTraveling: false, hideInactive30d: false, nowSec: SYN_NOW });
-  assert.equal(off.visible.length, 6);
+  assert.equal(off.visible.length, 7);
 });
 
-test('v1.7.1: last-active filter combines with warrant slider and other filters', () => {
+test('v1.7.2: Filters panel stays inside the viewport when the button is on the left', () => {
+  const placed = Core.clampFiltersPanel(
+    { left: 11, right: 85, bottom: 206 },
+    { width: 440, height: 900 },
+    { width: 340, height: 300 }
+  );
+  assert.ok(placed.left >= 8);
+  assert.ok(placed.left + placed.width <= 440 - 8);
+  assert.ok(placed.top >= 8);
+  assert.ok(placed.width <= 440 - 16);
+  const rightBtn = Core.clampFiltersPanel(
+    { left: 350, right: 424, bottom: 180 },
+    { width: 440, height: 900 },
+    { width: 340, height: 300 }
+  );
+  assert.ok(rightBtn.left >= 8);
+  assert.ok(rightBtn.left + rightBtn.width <= 432);
+});
+
+test('v1.7.2: last-active filter combines with warrant slider and other filters', () => {
   const rows = [
     { id: '1', origIdx: 0, domStatus: 'Okay', estimate: { status: 'ok', tier: 'worth', mid: 800000, lastActionTs: SYN_NOW - 30, lastActionFetchedAt: SYN_NOW } },
     { id: '2', origIdx: 1, domStatus: 'Okay', estimate: { status: 'ok', tier: 'worth', mid: 800000, lastActionTs: SYN_NOW - 40 * 86400, lastActionFetchedAt: SYN_NOW } },
@@ -1623,7 +1645,7 @@ test('v1.7.1: last-active filter combines with warrant slider and other filters'
   assert.deepEqual(res.visible.map((r) => r.id), ['1']);
 });
 
-test('v1.7.1: last-active settings default on and migrate older modes sensibly', () => {
+test('v1.7.2: last-active settings default on and migrate older modes sensibly', () => {
   assert.equal(Core.mergeSettings(null).hideInactive30d, true);
   assert.equal(Core.mergeSettings({}).hideInactive30d, true);
   assert.equal(Core.mergeSettings({ hideInactive30d: false }).hideInactive30d, false);
@@ -1634,7 +1656,7 @@ test('v1.7.1: last-active settings default on and migrate older modes sensibly',
   assert.equal(Core.mergeSettings({ hideRecentArrests: false }).hideRecentArrests, false);
 });
 
-test('v1.7.1: slider hit-testing and stacked-handle choice', () => {
+test('v1.7.2: slider hit-testing and stacked-handle choice', () => {
   assert.equal(Core.rangeIndexFromClientX(14, 0, 280, 16, 28), 0);
   assert.equal(Core.rangeIndexFromClientX(266, 0, 280, 16, 28), 16);
   assert.equal(Core.chooseRangeHandle({ lo: 2, hi: 10, idx: 3, lastIdx: 16 }), 'min');
@@ -1644,7 +1666,7 @@ test('v1.7.1: slider hit-testing and stacked-handle choice', () => {
   assert.equal(Core.chooseRangeHandle({ lo: 8, hi: 8, idx: 8, lastIdx: 16 }), null);
 });
 
-test('v1.7.1: routing stays inert off search, profile, and attack pages', () => {
+test('v1.7.2: routing stays inert off search, profile, and attack pages', () => {
   assert.equal(Core.twinSurfaceFromLocation('/page.php', '?sid=UserList'), 'userlist');
   assert.equal(Core.twinSurfaceFromLocation('/loader.php', '?sid=UserList&foo=1'), 'userlist');
   assert.equal(Core.twinSurfaceFromLocation('/profiles.php', '?XID=1001'), 'profile');
