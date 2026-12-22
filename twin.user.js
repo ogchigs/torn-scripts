@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TWIN
 // @namespace    twin
-// @version      1.7.1
+// @version      1.8.0
 // @description  Torn Detective Agency wanted-reward estimator with Advanced Search range slider, auto-Deep-Check, Crimes 1.0 estimates, Auto-scan, Feedback, Copy Diagnostics, and optional arrest telemetry.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/ogchigs/torn-scripts/main/twin.user.js
@@ -31,7 +31,7 @@
   // CORE: pure model, skill tiebreakers, filtering & sorting (Node-tested)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.7.1';
+    const VERSION = '1.8.0';
     const CAT_KEYS = [
       'vandalism',
       'theft',
@@ -118,6 +118,7 @@
       minDaysSinceJail: 'any',
       hideRecentArrests: true,
       hideInactive30d: true,
+      hideUnder85Crimes7d: true,
       shareTelemetry: false,
       telemetryEndpoint: '',
     };
@@ -140,6 +141,7 @@
       s.minDaysSinceJail = normalizeMinDaysSinceJail(s.minDaysSinceJail);
       s.hideRecentArrests = s.hideRecentArrests !== false;
       s.hideInactive30d = normalizeHideInactive30d(saved);
+      s.hideUnder85Crimes7d = s.hideUnder85Crimes7d !== false;
       s.shareTelemetry = s.shareTelemetry === true;
       s.telemetryEndpoint = normalizeTelemetryEndpoint(s.telemetryEndpoint);
       return s;
@@ -797,7 +799,18 @@
         domStatus: domStatus || src.domStatus || 'Okay',
         nowSec: nowSec != null ? Number(nowSec) : Math.floor(Date.now() / 1000),
       }));
+      attachRecentCrimes(est, src);
       return attachLastAction(est, src);
+    }
+
+    function attachRecentCrimes(est, src) {
+      if (!est || typeof est !== 'object') return est;
+      const from = src && typeof src === 'object' ? src : {};
+      est.offenses7d = from.offenses7d != null && Number.isFinite(Number(from.offenses7d)) ? Number(from.offenses7d) : null;
+      est.offenses7dSnapshotTs = from.offenses7dSnapshotTs != null ? Number(from.offenses7dSnapshotTs) || null : null;
+      est.offenses7dNow = from.offenses7dNow != null && Number.isFinite(Number(from.offenses7dNow)) ? Number(from.offenses7dNow) : null;
+      est.offenses7dFetchedAt = from.offenses7dFetchedAt != null ? Number(from.offenses7dFetchedAt) || null : null;
+      return est;
     }
 
     function attachLastAction(est, src) {
@@ -1054,6 +1067,7 @@
         hideRecentArrests: true,
         recentArrests: null,
         hideInactive30d: true,
+        hideUnder85Crimes7d: true,
         nowSec: null,
       }, opts || {});
       const arrestNow = o.nowSec != null ? Number(o.nowSec) : Math.floor(Date.now() / 1000);
@@ -1085,6 +1099,9 @@
           show = false; // arrested since the last daily jailed snapshot: warrant reset
         }
         if (show && !passesLastActiveFilter(it, o.hideInactive30d, arrestNow)) {
+          show = false;
+        }
+        if (show && !passesRecentCrimesFilter(it, o.hideUnder85Crimes7d)) {
           show = false;
         }
         const minW = Number(o.minWarrant) > 0 ? Number(o.minWarrant) : 0;
@@ -1231,7 +1248,81 @@
       if (normalizeMinDaysSinceJail(o.minDaysSinceJail) !== 'any') n++;
       if (o.hideRecentArrests !== false) n++;
       if (o.hideInactive30d !== false) n++;
+      if (o.hideUnder85Crimes7d !== false) n++;
       return n;
+    }
+
+    const RECENT_CRIMES_MIN = 85;
+    const RECENT_CRIMES_WINDOW_SEC = 7 * 86400;
+    const RECENT_CRIMES_MIN_AGE_SEC = 6 * 86400;
+    const RECENT_CRIMES_MAX_AGE_SEC = 8 * 86400;
+
+    function recentCrimesRequestTimestamp(nowSec) {
+      const now = nowSec != null ? Number(nowSec) : Math.floor(Date.now() / 1000);
+      return Math.max(1, Math.floor(now - RECENT_CRIMES_WINDOW_SEC));
+    }
+
+    /**
+     * Read criminaloffenses and the snapshot's own timestamp from a historical
+     * personalstats response. Missing stats stay unknown; they are not treated as 0.
+     */
+    function parseRecentCrimesSnapshot(resp) {
+      let item = null;
+      if (resp && Array.isArray(resp.personalstats)) {
+        for (let i = 0; i < resp.personalstats.length; i++) {
+          if (resp.personalstats[i] && resp.personalstats[i].name === 'criminaloffenses') {
+            item = resp.personalstats[i];
+            break;
+          }
+        }
+      } else if (resp && resp.personalstats && typeof resp.personalstats === 'object' && resp.personalstats.criminaloffenses != null) {
+        const raw = resp.personalstats.criminaloffenses;
+        item = raw && typeof raw === 'object' ? Object.assign({ name: 'criminaloffenses' }, raw) : { name: 'criminaloffenses', value: raw };
+      }
+      if (!item || item.value == null || item.value === '') return null;
+      const count = Number(item.value);
+      const timestamp = Number(item.timestamp);
+      if (!Number.isFinite(count) || count < 0) return null;
+      if (!Number.isFinite(timestamp) || timestamp <= 0) return null;
+      return { count, timestamp };
+    }
+
+    function recentCrimesDelta(nowCount, snapshot, nowSec) {
+      if (nowCount == null || nowCount === '' || !Number.isFinite(Number(nowCount))) return null;
+      if (!snapshot || snapshot.count == null || snapshot.timestamp == null) return null;
+      const now = nowSec != null ? Number(nowSec) : Math.floor(Date.now() / 1000);
+      const age = now - Number(snapshot.timestamp);
+      if (!Number.isFinite(age) || age < RECENT_CRIMES_MIN_AGE_SEC) return null;
+      const delta = Number(nowCount) - Number(snapshot.count);
+      if (!Number.isFinite(delta) || delta < 0) return null;
+      // A longer window can only overstate the 7-day rise. Under 85 still hides.
+      // 85 or more over more than 8 days does not prove the 7-day rise.
+      if (age > RECENT_CRIMES_MAX_AGE_SEC && delta >= RECENT_CRIMES_MIN) return null;
+      return delta;
+    }
+
+    function recentCrimesNeedsRefresh(raw, nowSec) {
+      if (!raw || raw.hasV2 === false || raw.version === 'v1') return false;
+      const now = nowSec != null ? Number(nowSec) : Math.floor(Date.now() / 1000);
+      const lookupDay = utcDateKey(raw.offenses7dFetchedAt);
+      const today = utcDateKey(now);
+      if (!lookupDay || !today || lookupDay !== today) return true;
+      const curCount = raw.cur && raw.cur.criminaloffenses;
+      if (curCount == null || raw.offenses7dNow == null || Number(curCount) !== Number(raw.offenses7dNow)) return true;
+      return false;
+    }
+
+    /**
+     * Hide only Crimes 2.0 players whose known 7-day offense rise is under 85.
+     * Exactly 85 stays visible. Unknown, missing, and Crimes 1.0 stay visible.
+     */
+    function passesRecentCrimesFilter(row, hideUnder85) {
+      if (hideUnder85 === false) return true;
+      const est = row && row.estimate;
+      if (!est) return true;
+      if (isCrimesV1Estimate(est)) return true;
+      if (est.offenses7d == null || !Number.isFinite(Number(est.offenses7d))) return true;
+      return Number(est.offenses7d) >= RECENT_CRIMES_MIN;
     }
 
     function normalizeMax(maxWarrant) {
@@ -1598,6 +1689,7 @@
           minDaysSinceJail: normalizeMinDaysSinceJail(setIn.minDaysSinceJail),
           hideRecentArrests: setIn.hideRecentArrests !== false,
           hideInactive30d: setIn.hideInactive30d !== false,
+          hideUnder85Crimes7d: setIn.hideUnder85Crimes7d !== false,
           shareTelemetry: setIn.shareTelemetry === true,
           sortBy: String(setIn.sortBy || 'original'),
           sliderRange: {
@@ -1673,19 +1765,29 @@
     }
 
     /**
-     * Live age from the stored last_action timestamp. Returns null when unknown
-     * or when the fetch is older than LAST_ACTION_FRESH_SEC (cached values must
-     * not be shown as current).
+     * Live age from the stored last_action timestamp. A cached timestamp is
+     * still shown. Returns null only when the timestamp itself is missing.
      */
     function lastActionAgeSec(est, nowSec) {
       if (!est || est.lastActionTs == null) return null;
       const now = nowSec != null ? Number(nowSec) : Math.floor(Date.now() / 1000);
-      const fetched = Number(est.lastActionFetchedAt) || 0;
-      if (!fetched || now - fetched > LAST_ACTION_FRESH_SEC) return null;
       const ts = Number(est.lastActionTs);
       if (!Number.isFinite(ts) || ts <= 0) return null;
       if (ts > now + 60) return null;
       return Math.max(0, now - ts);
+    }
+
+    function lastActionFetchIsFresh(est, nowSec) {
+      if (!est) return false;
+      const fetched = Number(est.lastActionFetchedAt) || 0;
+      if (!fetched) return false;
+      const now = nowSec != null ? Number(nowSec) : Math.floor(Date.now() / 1000);
+      return now - fetched <= LAST_ACTION_FRESH_SEC;
+    }
+
+    function lastActionNeedsRefresh(est, nowSec) {
+      if (!est || est.lastActionTs == null) return true;
+      return !lastActionFetchIsFresh(est, nowSec);
     }
 
     function formatLastActiveAge(ageSec) {
@@ -1699,25 +1801,59 @@
 
     function lastActiveView(est, nowSec) {
       const ageSec = lastActionAgeSec(est, nowSec);
+      const fresh = lastActionFetchIsFresh(est, nowSec);
+      let label = formatLastActiveAge(ageSec);
+      if (ageSec != null && !fresh) label += ' (cached)';
       return {
         known: ageSec != null,
         ageSec,
-        label: formatLastActiveAge(ageSec),
+        fresh,
+        label,
         status: est && est.lastActionStatus ? String(est.lastActionStatus) : null,
       };
     }
 
     /**
-     * Last-active filter. On by default. Only hides scanned players whose known
-     * last action is more than 30 days ago. Unscanned rows, unknown values, and
-     * stale cached values stay visible. Active players are never hidden.
+     * Last-active filter. On by default. Only hides scanned players whose
+     * freshly fetched last action is more than 30 days ago. Unscanned rows,
+     * unknown values, and stale cached values stay visible. Active players
+     * are never hidden on stale data.
      */
     function passesLastActiveFilter(row, hideInactive30d, nowSec) {
       if (hideInactive30d === false) return true;
       if (!row || !row.estimate) return true;
+      if (!lastActionFetchIsFresh(row.estimate, nowSec)) return true;
       const age = lastActionAgeSec(row.estimate, nowSec);
       if (age == null) return true;
       return age <= HIDE_INACTIVE_SEC;
+    }
+
+    /**
+     * Keep a Filters panel inside the viewport. `anchor` is the button box.
+     * Returns fixed-position left/top/width/maxHeight in CSS pixels.
+     */
+    function clampFiltersPanel(anchor, viewport, panel) {
+      const vw = Math.max(0, Number(viewport && viewport.width) || 0);
+      const vh = Math.max(0, Number(viewport && viewport.height) || 0);
+      const margin = 8;
+      const width = Math.min(
+        Math.max(160, Number(panel && panel.width) || 280),
+        Math.max(160, vw - margin * 2)
+      );
+      const height = Math.max(80, Number(panel && panel.height) || 240);
+      const btnLeft = Number(anchor && anchor.left) || 0;
+      const btnRight = Number(anchor && anchor.right) || btnLeft;
+      const btnBottom = Number(anchor && anchor.bottom) || 0;
+      let left = btnRight - width;
+      if (left < margin) left = margin;
+      if (left + width > vw - margin) left = Math.max(margin, vw - margin - width);
+      let top = btnBottom + 4;
+      const maxHeight = Math.max(120, vh - margin * 2);
+      if (top + Math.min(height, maxHeight) > vh - margin) {
+        top = Math.max(margin, vh - margin - Math.min(height, maxHeight));
+      }
+      if (top < margin) top = margin;
+      return { left, top, width, maxHeight };
     }
 
     // ---- v1.7.1: recent arrests remembered on this device after an Arrest tap ----
@@ -1984,10 +2120,19 @@
       formatScaleValue,
       normalizeRangeIndices,
       formatRangeLabel,
+      RECENT_CRIMES_MIN,
+      recentCrimesRequestTimestamp,
+      parseRecentCrimesSnapshot,
+      recentCrimesDelta,
+      recentCrimesNeedsRefresh,
+      passesRecentCrimesFilter,
       parseLastAction,
       lastActionAgeSec,
+      lastActionFetchIsFresh,
+      lastActionNeedsRefresh,
       formatLastActiveAge,
       lastActiveView,
+      clampFiltersPanel,
       normalizeHideInactive30d,
       passesLastActiveFilter,
       HIDE_INACTIVE_SEC,
@@ -2500,6 +2645,7 @@
       domStatus: 'Okay',
       forceRefresh: false,
       fastSkipRecentJail: false,
+      fetchRecentCrimes: false,
     }, opts || {});
 
     if (inflightFetches[id]) {
@@ -2533,9 +2679,11 @@
       );
       const parsed = Core.parsePersonalStatsArray(combined);
       if (parsed && (parsed.hasV2 || Object.keys(parsed.map || {}).length)) {
+        let lastAction = Core.parseLastAction(combined);
+        if (!lastAction) lastAction = await fetchProfileLastAction(id);
         return {
           parsed,
-          lastAction: Core.parseLastAction(combined),
+          lastAction,
           criminalRecordTotal: Core.parseCriminalRecordTotal(combined),
           fetchedAt,
         };
@@ -2545,7 +2693,19 @@
       recordDiagEvent('scan', e && e.code, 'combined personalstats+profile+criminalrecord failed, falling back');
     }
     const r1 = await apiQueue.fetchTorn('/v2/user/' + id + '/personalstats?stat=' + Core.STAT_LIST);
-    return { parsed: Core.parsePersonalStatsArray(r1), lastAction: null, criminalRecordTotal: null, fetchedAt };
+    const lastAction = await fetchProfileLastAction(id);
+    return { parsed: Core.parsePersonalStatsArray(r1), lastAction, criminalRecordTotal: null, fetchedAt };
+  }
+
+  async function fetchProfileLastAction(id) {
+    try {
+      const prof = await apiQueue.fetchTorn('/v2/user/' + id + '?selections=profile');
+      return Core.parseLastAction(prof);
+    } catch (e) {
+      if (e && (e.code === 'ABORTED' || Core.isFatalApiCode(e.code))) throw e;
+      recordDiagEvent('scan', e && e.code, 'profile last_action unreadable');
+      return null;
+    }
   }
 
   async function fetchPlayerEstimateUncached(id, o) {
@@ -2563,7 +2723,14 @@
         o.domStatus
       ) && cached.raw.jailGuardApplied !== true;
       if (satisfies && !staleSameDay) {
-        const est = Core.estimateFromRaw(cached.raw, o.domStatus, nowSec);
+        if (Core.lastActionNeedsRefresh(cached.raw, nowSec)) {
+          await refreshCachedLastAction(id, cached);
+        }
+        if (o.fetchRecentCrimes && Core.recentCrimesNeedsRefresh((getCachedEntry(id) || cached).raw, nowSec)) {
+          await refreshCachedRecentCrimes(id, getCachedEntry(id) || cached, nowSec);
+        }
+        const fresh = getCachedEntry(id) || cached;
+        const est = Core.estimateFromRaw(fresh.raw, o.domStatus, nowSec);
         return { estimate: est, fromCache: true };
       }
     }
@@ -2582,6 +2749,11 @@
     let version = cached && cached.raw ? cached.raw.version : null;
     let organizedCrimes = cached && cached.raw ? cached.raw.organizedCrimes : null;
     let v1Crimes = cached && cached.raw ? cached.raw.v1Crimes : null;
+    let offenses7d = cached && cached.raw ? cached.raw.offenses7d : null;
+    let offenses7dSnapshotTs = cached && cached.raw ? cached.raw.offenses7dSnapshotTs : null;
+    let offenses7dNow = cached && cached.raw ? cached.raw.offenses7dNow : null;
+    let offenses7dFetchedAt = cached && cached.raw ? cached.raw.offenses7dFetchedAt : null;
+    const recentCrimesBits = () => ({ offenses7d, offenses7dSnapshotTs, offenses7dNow, offenses7dFetchedAt });
     let lastActionTs = cached && cached.raw ? cached.raw.lastActionTs : null;
     let lastActionFetchedAt = cached && cached.raw ? cached.raw.lastActionFetchedAt : null;
     let lastActionStatus = cached && cached.raw ? cached.raw.lastActionStatus : null;
@@ -2590,6 +2762,15 @@
     try {
       throwIfAborted();
       // Call 1: latest personalstats + profile.last_action in the same request.
+      if (cur && Core.lastActionNeedsRefresh({ lastActionTs, lastActionFetchedAt }, nowSec)) {
+        const refreshed = await fetchProfileLastAction(id);
+        if (refreshed) {
+          lastActionTs = refreshed.timestamp;
+          lastActionFetchedAt = liveNowSec();
+          lastActionStatus = refreshed.status;
+        }
+      }
+
       if (!cur) {
         const latest = await fetchLatestStatsAndProfile(id);
         const p1 = latest.parsed;
@@ -2703,6 +2884,14 @@
         if (p4.v1Crimes) v1Crimes = p4.v1Crimes;
       }
 
+      if (o.fetchRecentCrimes && hasV2) {
+        const recent = await fetchRecentCrimesSnapshot(id, cur, nowSec);
+        offenses7d = recent.offenses7d;
+        offenses7dSnapshotTs = recent.offenses7dSnapshotTs;
+        offenses7dNow = recent.offenses7dNow;
+        offenses7dFetchedAt = recent.offenses7dFetchedAt;
+      }
+
       const raw = Object.assign({
         cur,
         base,
@@ -2718,7 +2907,7 @@
         fastSkipped: false,
         organizedCrimes,
         v1Crimes,
-      }, lastActionBits());
+      }, lastActionBits(), recentCrimesBits());
       const est = Core.estimateFromRaw(raw, o.domStatus, nowSec);
       setCachedEntry(id, { hasPre: !!pre, hasSkills: !!skills, raw });
       return { estimate: est, fromCache: false };
@@ -2731,6 +2920,51 @@
       }
       throw err;
     }
+  }
+
+  async function fetchRecentCrimesSnapshot(id, cur, nowSec) {
+    const empty = { offenses7d: null, offenses7dSnapshotTs: null, offenses7dNow: null, offenses7dFetchedAt: null };
+    const nowCount = cur && cur.criminaloffenses;
+    if (nowCount == null || !Number.isFinite(Number(nowCount))) return empty;
+    try {
+      throwIfAborted();
+      const ts = Core.recentCrimesRequestTimestamp(nowSec);
+      const resp = await apiQueue.fetchTorn('/v2/user/' + id + '/personalstats?stat=' + Core.STAT_LIST + '&timestamp=' + ts);
+      const snapshot = Core.parseRecentCrimesSnapshot(resp);
+      const delta = Core.recentCrimesDelta(nowCount, snapshot, nowSec);
+      return {
+        offenses7d: delta,
+        offenses7dSnapshotTs: snapshot ? snapshot.timestamp : null,
+        offenses7dNow: Number(nowCount),
+        offenses7dFetchedAt: nowSec,
+      };
+    } catch (e) {
+      if (e && (e.code === 'ABORTED' || Core.isFatalApiCode(e.code))) throw e;
+      recordDiagEvent('scan', e && e.code, '7-day criminaloffenses snapshot unreadable');
+      return empty;
+    }
+  }
+
+  async function refreshCachedRecentCrimes(id, cached, nowSec) {
+    const entry = cached || getCachedEntry(id);
+    if (!entry || !entry.raw || entry.raw.hasV2 === false || entry.raw.version === 'v1') return;
+    const at = nowSec != null ? nowSec : liveNowSec();
+    const recent = await fetchRecentCrimesSnapshot(id, entry.raw.cur, at);
+    const raw = Object.assign({}, entry.raw, recent);
+    setCachedEntry(id, { hasPre: !!entry.hasPre, hasSkills: !!entry.hasSkills, raw });
+  }
+
+  async function refreshCachedLastAction(id, cached) {
+    const entry = cached || getCachedEntry(id);
+    if (!entry || !entry.raw) return;
+    const lastAction = await fetchProfileLastAction(id);
+    if (!lastAction) return;
+    const raw = Object.assign({}, entry.raw, {
+      lastActionTs: lastAction.timestamp,
+      lastActionFetchedAt: liveNowSec(),
+      lastActionStatus: lastAction.status,
+    });
+    setCachedEntry(id, { hasPre: !!entry.hasPre, hasSkills: !!entry.hasSkills, raw });
   }
 
   async function fetchPlayerBounties(playerId) {
@@ -2753,8 +2987,10 @@
     if (!est) return '';
     const view = Core.lastActiveView(est, liveNowSec());
     const title = view.known
-      ? 'Last action from Torn profile, age recomputed from the stored timestamp'
-      : 'Last activity is unknown or the cached value is too old to treat as current. Rescan to refresh.';
+      ? (view.fresh
+        ? 'Last action from Torn profile, age recomputed from the stored timestamp'
+        : 'Cached last action. The age is recomputed from the stored timestamp. A stale value is not used to hide this player.')
+      : 'Last activity is unknown. Rescan to refresh.';
     return '<span class="twin-last-active" title="' + escapeHtml(title) + '">' + escapeHtml(view.label) + '</span>';
   }
 
@@ -2843,6 +3079,8 @@
   box-sizing: border-box;
   margin: 8px 0;
   box-shadow: 0 2px 6px rgba(0,0,0,0.35);
+  max-width: 100%;
+  overflow: visible;
 }
 .twin-box * { box-sizing: border-box; }
 .twin-header {
@@ -2863,9 +3101,12 @@
   font-size: 13px;
   color: #f3f4f6;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+  min-width: 0;
 }
+.twin-header .twin-sub { white-space: normal; }
 .twin-sub { color: #9ca3af; font-size: 11px; font-weight: 400; }
 .twin-body { padding: 8px 10px; display: flex; flex-direction: column; gap: 8px; }
 .twin-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
@@ -2933,7 +3174,12 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
   box-shadow: 0 8px 20px rgba(0,0,0,.4);
 }
 .twin-filters-panel[hidden] { display: none; }
-.twin-filters-panel .twin-check { display: flex; width: 100%; }
+.twin-filters-panel.twin-filters-placed {
+  position: fixed;
+  right: auto;
+  z-index: 100000;
+}
+.twin-filters-panel .twin-check { display: flex; width: 100%; min-height: 32px; }
 .twin-filters-field { display: flex; flex-direction: column; gap: 4px; }
 .twin-filters-field label { color: #d1d5db; font-size: 11.5px; font-weight: 600; }
 .twin-filters-field .twin-select { width: 100%; }
@@ -3441,6 +3687,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         minDaysSinceJail: ul ? ul.minDaysSinceJail : settings.minDaysSinceJail,
         hideRecentArrests: ul ? ul.hideRecentArrests !== false : settings.hideRecentArrests !== false,
         hideInactive30d: ul ? ul.hideInactive30d !== false : settings.hideInactive30d !== false,
+        hideUnder85Crimes7d: ul ? ul.hideUnder85Crimes7d !== false : settings.hideUnder85Crimes7d !== false,
         shareTelemetry: settings.shareTelemetry === true,
         sortBy: ul ? ul.sortBy : 'original',
         sliderRange: {
@@ -3790,6 +4037,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
       minDaysSinceJail: Core.normalizeMinDaysSinceJail(settings.minDaysSinceJail),
       hideRecentArrests: settings.hideRecentArrests !== false,
       hideInactive30d: settings.hideInactive30d !== false,
+      hideUnder85Crimes7d: settings.hideUnder85Crimes7d !== false,
       listObserver: null,
       parentObserver: null,
       applyingDom: false,
@@ -4008,8 +4256,24 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         hideRecentArrests: ulState.hideRecentArrests !== false,
         recentArrests: recentArrests,
         hideInactive30d: ulState.hideInactive30d !== false,
+        hideUnder85Crimes7d: ulState.hideUnder85Crimes7d !== false,
         nowSec: liveNowSec(),
       };
+    }
+
+    function rowVisibleIgnoringRecentCrimes(row) {
+      const opts = Object.assign({}, currentFilterOpts(), { hideUnder85Crimes7d: false });
+      return Core.filterAndSortRows([row], opts).visible.length > 0;
+    }
+
+    async function maybeRefreshRecentCrimes(row) {
+      if (!row || ulState.hideUnder85Crimes7d === false) return;
+      if (!row.estimate || Core.isCrimesV1Estimate(row.estimate) || row.estimate.tier === 'reset') return;
+      if (!rowVisibleIgnoringRecentCrimes(row)) return;
+      const cached = getCachedEntry(row.id);
+      if (!cached || !cached.raw || !Core.recentCrimesNeedsRefresh(cached.raw, liveNowSec())) return;
+      await refreshCachedRecentCrimes(row.id, cached, liveNowSec());
+      refreshRowLiveStatus(row);
     }
 
     function autoDeepEligible(row) {
@@ -4180,6 +4444,9 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
                 <label class="twin-check" title="Hide scanned players whose last action is more than 30 days ago. Active players are never hidden. Unknown or stale last-active values stay visible.">
                   <input type="checkbox" id="twin-hide-inactive-30d" ${settings.hideInactive30d !== false ? 'checked' : ''} /> Hide inactive over 30 days
                 </label>
+                <label class="twin-check" title="Hide Crimes 2.0 players whose criminaloffenses rose by fewer than 85 since the daily snapshot about 7 days ago. Exactly 85 stays visible. Unknown snapshots and Crimes 1.0 players stay visible.">
+                  <input type="checkbox" id="twin-hide-under-85-7d" ${settings.hideUnder85Crimes7d !== false ? 'checked' : ''} /> Hide under 85 crimes in last 7 days
+                </label>
                 <button type="button" class="twin-filters-reset" id="twin-reset-filters">Reset Filters</button>
               </div>
             </div>
@@ -4295,6 +4562,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         settings.minDaysSinceJail = Core.normalizeMinDaysSinceJail(ulState.minDaysSinceJail);
         settings.hideRecentArrests = ulState.hideRecentArrests !== false;
         settings.hideInactive30d = ulState.hideInactive30d !== false;
+        settings.hideUnder85Crimes7d = ulState.hideUnder85Crimes7d !== false;
         store.set('twin_settings', settings);
         updateFiltersButton();
       }
@@ -4309,15 +4577,32 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
           minDaysSinceJail: ulState.minDaysSinceJail,
           hideRecentArrests: ulState.hideRecentArrests,
           hideInactive30d: ulState.hideInactive30d,
+          hideUnder85Crimes7d: ulState.hideUnder85Crimes7d,
         });
         filtersBtn.textContent = n > 0 ? 'Filters (' + n + ') ▾' : 'Filters ▾';
         filtersBtn.classList.toggle('twin-filters-active', n > 0);
+      }
+
+      function placeFiltersPanel() {
+        if (!filtersPanel || !filtersBtn || filtersPanel.hidden) return;
+        const anchor = filtersBtn.getBoundingClientRect();
+        const placed = Core.clampFiltersPanel(
+          { left: anchor.left, right: anchor.right, bottom: anchor.bottom },
+          { width: window.innerWidth, height: window.innerHeight },
+          { width: Math.min(340, Math.max(220, window.innerWidth - 16)), height: filtersPanel.scrollHeight || 280 }
+        );
+        filtersPanel.classList.add('twin-filters-placed');
+        filtersPanel.style.left = placed.left + 'px';
+        filtersPanel.style.top = placed.top + 'px';
+        filtersPanel.style.width = placed.width + 'px';
+        filtersPanel.style.maxHeight = placed.maxHeight + 'px';
       }
 
       function setFiltersOpen(open) {
         if (!filtersPanel || !filtersBtn) return;
         filtersPanel.hidden = !open;
         filtersBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+        if (open) placeFiltersPanel();
       }
 
       function syncFilterControls() {
@@ -4334,6 +4619,8 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         if (minDaysSelect) minDaysSelect.value = ulState.minDaysSinceJail;
         const inactiveCb = bar.querySelector('#twin-hide-inactive-30d');
         if (inactiveCb) inactiveCb.checked = ulState.hideInactive30d !== false;
+        const recentCrimesCb = bar.querySelector('#twin-hide-under-85-7d');
+        if (recentCrimesCb) recentCrimesCb.checked = ulState.hideUnder85Crimes7d !== false;
         updateFiltersButton();
       }
 
@@ -4345,6 +4632,8 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         });
         filtersPanel.addEventListener('click', (e) => e.stopPropagation());
         document.addEventListener('click', () => setFiltersOpen(false));
+        window.addEventListener('resize', () => placeFiltersPanel());
+        window.addEventListener('scroll', () => placeFiltersPanel(), true);
       }
 
       bar.querySelector('#twin-hide-low').addEventListener('change', (e) => {
@@ -4390,6 +4679,14 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
           applySortAndFilter();
         });
       }
+      const recentCrimesCb = bar.querySelector('#twin-hide-under-85-7d');
+      if (recentCrimesCb) {
+        recentCrimesCb.addEventListener('change', (e) => {
+          ulState.hideUnder85Crimes7d = !!e.target.checked;
+          persistFilterSettings();
+          applySortAndFilter();
+        });
+      }
       onRecentArrestsChange(() => {
         if (liveUserListState !== ulState) return;
         applySortAndFilter();
@@ -4405,6 +4702,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         ulState.minDaysSinceJail = 'any';
         ulState.hideRecentArrests = true;
         ulState.hideInactive30d = true;
+        ulState.hideUnder85Crimes7d = true;
         persistFilterSettings();
         syncFilterControls();
         applySortAndFilter();
@@ -4620,6 +4918,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         row.estimate = res.estimate;
         row.skipped = null;
         if (res.fromCache) ulState.cacheHits++;
+        await maybeRefreshRecentCrimes(row);
         refreshSavedIfPresent(row.id, row.estimate, row.domStatus);
       } catch (err) {
         if (err && err.code === 'ABORTED') {
@@ -4700,6 +4999,22 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
             if (row.estimate.tier === 'reset') {
               ulState.skippedJail++;
               renderRowBadge(row);
+            } else {
+              try {
+                if (Core.lastActionNeedsRefresh(row.estimate, liveNowSec())) {
+                  await refreshCachedLastAction(row.id, getCachedEntry(row.id));
+                }
+                await maybeRefreshRecentCrimes(row);
+                refreshRowLiveStatus(row);
+                renderRowBadge(row);
+              } catch (err) {
+                if (err && err.code === 'ABORTED') break;
+                if (err && Core.isFatalApiCode(err.code)) {
+                  ulState.stopRequested = true;
+                  updateProgressBar(Core.fatalApiMessage(err.code));
+                  break;
+                }
+              }
             }
             continue;
           }
@@ -4832,6 +5147,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         hideRecentArrests: ulState.hideRecentArrests !== false,
         recentArrests: recentArrests,
         hideInactive30d: ulState.hideInactive30d !== false,
+        hideUnder85Crimes7d: ulState.hideUnder85Crimes7d !== false,
         nowSec: liveNowSec(),
       });
 
