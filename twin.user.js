@@ -113,8 +113,7 @@
       hideV1: false,
       minDaysSinceJail: 'any',
       hideRecentArrests: true,
-      lastActiveMode: 'off',
-      lastActiveCutoff: '1h',
+      hideInactive30d: true,
       shareTelemetry: false,
       telemetryEndpoint: '',
     };
@@ -136,8 +135,7 @@
       s.hideV1 = !!s.hideV1;
       s.minDaysSinceJail = normalizeMinDaysSinceJail(s.minDaysSinceJail);
       s.hideRecentArrests = s.hideRecentArrests !== false;
-      s.lastActiveMode = normalizeLastActiveMode(s.lastActiveMode);
-      s.lastActiveCutoff = normalizeLastActiveCutoff(s.lastActiveCutoff);
+      s.hideInactive30d = normalizeHideInactive30d(saved);
       s.shareTelemetry = s.shareTelemetry === true;
       s.telemetryEndpoint = normalizeTelemetryEndpoint(s.telemetryEndpoint);
       return s;
@@ -1009,8 +1007,7 @@
         minDaysSinceJail: 'any',
         hideRecentArrests: true,
         recentArrests: null,
-        lastActiveMode: 'off',
-        lastActiveCutoff: '1h',
+        hideInactive30d: true,
         nowSec: null,
       }, opts || {});
       const arrestNow = o.nowSec != null ? Number(o.nowSec) : Math.floor(Date.now() / 1000);
@@ -1041,7 +1038,7 @@
         if (show && o.hideRecentArrests !== false && recentArrestFor(o.recentArrests, it.id, arrestNow)) {
           show = false; // arrested since the last daily jailed snapshot: warrant reset
         }
-        if (show && !passesLastActiveFilter(it, o.lastActiveMode, o.lastActiveCutoff, arrestNow)) {
+        if (show && !passesLastActiveFilter(it, o.hideInactive30d, arrestNow)) {
           show = false;
         }
         const minW = Number(o.minWarrant) > 0 ? Number(o.minWarrant) : 0;
@@ -1187,7 +1184,7 @@
       if (o.hideV1) n++;
       if (normalizeMinDaysSinceJail(o.minDaysSinceJail) !== 'any') n++;
       if (o.hideRecentArrests !== false) n++;
-      if (normalizeLastActiveMode(o.lastActiveMode) !== 'off') n++;
+      if (o.hideInactive30d !== false) n++;
       return n;
     }
 
@@ -1554,8 +1551,7 @@
           hideTraveling: setIn.hideTraveling !== false,
           minDaysSinceJail: normalizeMinDaysSinceJail(setIn.minDaysSinceJail),
           hideRecentArrests: setIn.hideRecentArrests !== false,
-          lastActiveMode: normalizeLastActiveMode(setIn.lastActiveMode),
-          lastActiveCutoff: normalizeLastActiveCutoff(setIn.lastActiveCutoff),
+          hideInactive30d: setIn.hideInactive30d !== false,
           shareTelemetry: setIn.shareTelemetry === true,
           sortBy: String(setIn.sortBy || 'original'),
           sliderRange: {
@@ -1601,36 +1597,20 @@
 
     // ---- v1.7.1: last_action from the profile selection (same scan call) ----
     const LAST_ACTION_FRESH_SEC = 15 * 60;
-    const LAST_ACTIVE_MODES = ['off', 'hide_inactive', 'hide_recent'];
-    const LAST_ACTIVE_CUTOFFS = [
-      { id: '5m', sec: 5 * 60, label: '5 minutes' },
-      { id: '15m', sec: 15 * 60, label: '15 minutes' },
-      { id: '1h', sec: 3600, label: '1 hour' },
-      { id: '6h', sec: 6 * 3600, label: '6 hours' },
-      { id: '1d', sec: 86400, label: '1 day' },
-      { id: '3d', sec: 3 * 86400, label: '3 days' },
-      { id: '7d', sec: 7 * 86400, label: '7 days' },
-    ];
+    const HIDE_INACTIVE_SEC = 30 * 86400;
 
-    function normalizeLastActiveMode(value) {
-      const raw = String(value == null ? 'off' : value);
-      return LAST_ACTIVE_MODES.indexOf(raw) >= 0 ? raw : 'off';
-    }
-
-    function normalizeLastActiveCutoff(value) {
-      const raw = String(value == null ? '1h' : value);
-      for (let i = 0; i < LAST_ACTIVE_CUTOFFS.length; i++) {
-        if (LAST_ACTIVE_CUTOFFS[i].id === raw) return raw;
-      }
-      return '1h';
-    }
-
-    function lastActiveCutoffSec(value) {
-      const id = normalizeLastActiveCutoff(value);
-      for (let i = 0; i < LAST_ACTIVE_CUTOFFS.length; i++) {
-        if (LAST_ACTIVE_CUTOFFS[i].id === id) return LAST_ACTIVE_CUTOFFS[i].sec;
-      }
-      return 3600;
+    /**
+     * Last-active filter is a simple on/off, default on. Older 1.7.1 saves are
+     * mapped sensibly: hide_recent becomes off (never hide active players),
+     * hide_inactive becomes on, and an explicit off stays off.
+     */
+    function normalizeHideInactive30d(saved) {
+      const s = saved && typeof saved === 'object' ? saved : null;
+      if (!s) return true;
+      if (s.hideInactive30d === true || s.hideInactive30d === false) return s.hideInactive30d;
+      if (s.lastActiveMode === 'off' || s.lastActiveMode === 'hide_recent') return false;
+      if (s.lastActiveMode === 'hide_inactive') return true;
+      return true;
     }
 
     function parseLastAction(resp) {
@@ -1682,25 +1662,20 @@
     }
 
     /**
-     * Last-active filter. Off by default. Unscanned rows and unknown/stale last
-     * activity stay visible. hide_inactive hides age > cutoff; hide_recent hides
-     * age < cutoff. Age equal to the cutoff stays visible in both modes.
+     * Last-active filter. On by default. Only hides scanned players whose known
+     * last action is more than 30 days ago. Unscanned rows, unknown values, and
+     * stale cached values stay visible. Active players are never hidden.
      */
-    function passesLastActiveFilter(row, mode, cutoff, nowSec) {
-      const m = normalizeLastActiveMode(mode);
-      if (m === 'off') return true;
+    function passesLastActiveFilter(row, hideInactive30d, nowSec) {
+      if (hideInactive30d === false) return true;
       if (!row || !row.estimate) return true;
       const age = lastActionAgeSec(row.estimate, nowSec);
       if (age == null) return true;
-      const cut = lastActiveCutoffSec(cutoff);
-      if (m === 'hide_inactive') return age <= cut;
-      if (m === 'hide_recent') return age >= cut;
-      return true;
+      return age <= HIDE_INACTIVE_SEC;
     }
 
-    // ---- v1.7.1: recent arrests from own + faction attack history ----
+    // ---- v1.7.1: recent arrests remembered on this device after an Arrest tap ----
     const RECENT_ARREST_HIDE_SEC = 48 * 3600;
-    const RECENT_ARREST_REFRESH_MS = 3 * 60 * 1000;
 
     function nextUtcMidnightAfter(sec) {
       const t = Number(sec) || 0;
@@ -1782,8 +1757,33 @@
 
     function recentArrestLabel(rec) {
       if (!rec) return '';
-      const who = rec.source === 'faction' && rec.by ? ' by ' + rec.by : '';
-      return 'Arrested ' + formatArrestTimeUtc(rec.ts) + who + ' - warrant reset';
+      return 'Arrested ' + formatArrestTimeUtc(rec.ts) + ' - warrant reset';
+    }
+
+    function recordLocalArrest(index, id, ts) {
+      const out = Object.assign({}, index && typeof index === 'object' ? index : {});
+      const sid = String(id == null ? '' : id);
+      const when = Number(ts) || 0;
+      if (!/^\d{1,10}$/.test(sid) || when <= 0) return out;
+      const prev = out[sid];
+      if (prev && Number(prev.ts) >= when) return out;
+      out[sid] = { ts: when, source: 'local' };
+      return out;
+    }
+
+    function attackTargetIdFromSearch(search) {
+      const m = String(search || '').match(/[?&]user2ID=(\d+)/i);
+      return m ? m[1] : null;
+    }
+
+    function looksLikeArrestOption(info) {
+      const src = info && typeof info === 'object' ? info : {};
+      const label = String(src.ariaLabel || src.title || src.value || src.text || '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!label || label.length > 32) return false;
+      if (/arrested/i.test(label)) return false;
+      return /^arrest$/i.test(label) || (/\barrest\b/i.test(label) && !/\b(mug|leave|hospitalize|hospitalise)\b/i.test(label));
     }
 
     // ---- v1.7.1: routing + slider math (Node-tested) ----
@@ -1936,13 +1936,13 @@
       lastActionAgeSec,
       formatLastActiveAge,
       lastActiveView,
-      normalizeLastActiveMode,
-      normalizeLastActiveCutoff,
-      lastActiveCutoffSec,
+      normalizeHideInactive30d,
       passesLastActiveFilter,
-      LAST_ACTIVE_MODES,
-      LAST_ACTIVE_CUTOFFS,
+      HIDE_INACTIVE_SEC,
       LAST_ACTION_FRESH_SEC,
+      recordLocalArrest,
+      attackTargetIdFromSearch,
+      looksLikeArrestOption,
       normalizeAttacksList,
       buildRecentArrestIndex,
       mergeRecentArrestIndexes,
@@ -1952,7 +1952,6 @@
       recentArrestLabel,
       nextUtcMidnightAfter,
       RECENT_ARREST_HIDE_SEC,
-      RECENT_ARREST_REFRESH_MS,
       twinSurfaceFromLocation,
       rangeIndexFromClientX,
       chooseRangeHandle,
@@ -2686,9 +2685,7 @@
     return '<span class="twin-last-active" title="' + escapeHtml(title) + '">' + escapeHtml(view.label) + '</span>';
   }
 
-  // 2 calls per refresh at most (v2 user/attacks, v2 faction/attacks), at most
-  // once every RECENT_ARREST_REFRESH_MS, and only while a TWIN page is open.
-  // Both selections need Limited access (or a custom key with those selections).
+  // Local only: remember Arrest taps on this device. No attack-history API calls.
   const RECENT_ARRESTS_STORE_KEY = 'twin_recent_arrests';
   let recentArrests = (function loadRecentArrests() {
     try {
@@ -2698,8 +2695,6 @@
       return {};
     }
   })();
-  let recentArrestsFetchedAt = 0;
-  let recentArrestsInflight = null;
   const recentArrestListeners = [];
 
   function onRecentArrestsChange(fn) { recentArrestListeners.push(fn); }
@@ -2708,41 +2703,52 @@
     return Core.recentArrestFor(recentArrests, id, liveNowSec());
   }
 
-  async function refreshRecentArrests(force) {
-    if (!twinActiveSurface) return recentArrests;
-    if (!getApiKey()) return recentArrests;
-    if (typeof document !== 'undefined' && document.hidden) return recentArrests;
-    if (recentArrestsInflight) return recentArrestsInflight;
-    if (!force && Date.now() - recentArrestsFetchedAt < Core.RECENT_ARREST_REFRESH_MS) return recentArrests;
-    recentArrestsInflight = (async () => {
-      const sources = [];
-      const fromTs = liveNowSec() - Core.RECENT_ARREST_HIDE_SEC;
-      try {
-        const own = await apiQueue.fetchTorn('/v2/user/attacks?limit=100&sort=DESC&from=' + fromTs);
-        sources.push({ attacks: own && own.attacks, source: 'own' });
-      } catch (e) {
-        recordDiagEvent('recent-arrests', e && e.code, 'own attacks: ' + (e && e.message));
-      }
-      try {
-        const fac = await apiQueue.fetchTorn('/v2/faction/attacks?limit=100&sort=DESC&from=' + fromTs);
-        sources.push({ attacks: fac && fac.attacks, source: 'faction' });
-      } catch (e) {
-        recordDiagEvent('recent-arrests', e && e.code, 'faction attacks: ' + (e && e.message));
-      }
-      recentArrestsFetchedAt = Date.now();
-      if (sources.length) {
-        const fresh = Core.buildRecentArrestIndex(sources);
-        recentArrests = Core.pruneRecentArrestIndex(Core.mergeRecentArrestIndexes(recentArrests, fresh), liveNowSec());
-        try { store.set(RECENT_ARRESTS_STORE_KEY, recentArrests); } catch (e) { /* ignore */ }
-        recentArrestListeners.forEach((fn) => { try { fn(); } catch (err) { /* ignore */ } });
-      }
-      return recentArrests;
-    })();
-    try {
-      return await recentArrestsInflight;
-    } finally {
-      recentArrestsInflight = null;
+  function rememberLocalArrest(targetId) {
+    const id = String(targetId || '');
+    if (!id) return;
+    recentArrests = Core.pruneRecentArrestIndex(
+      Core.recordLocalArrest(recentArrests, id, liveNowSec()),
+      liveNowSec()
+    );
+    try { store.set(RECENT_ARRESTS_STORE_KEY, recentArrests); } catch (e) { /* ignore */ }
+    recentArrestListeners.forEach((fn) => { try { fn(); } catch (err) { /* ignore */ } });
+  }
+
+  function arrestOptionInfoFromNode(node) {
+    if (!node || node.nodeType !== 1) return null;
+    const text = String(node.textContent || '').replace(/\s+/g, ' ').trim();
+    return {
+      text: text.length <= 32 ? text : '',
+      ariaLabel: node.getAttribute ? node.getAttribute('aria-label') : '',
+      title: node.getAttribute ? node.getAttribute('title') : '',
+      value: node.value || '',
+    };
+  }
+
+  function findArrestOptionNode(start) {
+    let node = start && start.nodeType === 1 ? start : (start && start.parentElement);
+    for (let i = 0; i < 6 && node; i++) {
+      if (node.id && String(node.id).indexOf('twin-') === 0) return null;
+      if (node.classList && String(node.className || '').indexOf('twin-') >= 0) return null;
+      if (Core.looksLikeArrestOption(arrestOptionInfoFromNode(node))) return node;
+      node = node.parentElement;
     }
+    return null;
+  }
+
+  function watchAttackArrestTap(targetId) {
+    if (!targetId || typeof document === 'undefined') return;
+    let lastTapAt = 0;
+    const onTap = (e) => {
+      const hit = findArrestOptionNode(e && e.target);
+      if (!hit) return;
+      const now = Date.now();
+      if (now - lastTapAt < 800) return;
+      lastTapAt = now;
+      rememberLocalArrest(targetId);
+    };
+    document.addEventListener('click', onTap, true);
+    document.addEventListener('pointerup', onTap, true);
   }
 
   // =====================================================================
@@ -3161,7 +3167,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
       <div class="twin-modal">
         <h3>TWIN — Torn Warrant Information Network · Settings</h3>
         <div class="twin-field">
-          <label for="twin-key-in">Torn API Key (Public or Limited)</label>
+          <label for="twin-key-in">Torn API Key (Public)</label>
           <input id="twin-key-in" class="twin-input" type="password" autocomplete="off" placeholder="16-character Torn API key" value="${escapeHtml(savedKey)}" />
           <span class="twin-sub">Stored locally in your browser/Torn PDA. Never sent anywhere except api.torn.com.</span>
         </div>
@@ -3204,7 +3210,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
           <tr><th>Data Sharing</th><td>Nobody by default. Optional anonymous arrest telemetry only if you turn sharing on.</td></tr>
           <tr><th>Purpose</th><td>Personal use — estimating Detective Agency warrant rewards. Optional telemetry is used solely to calibrate TWIN warrant accuracy. May automatically scan the visible User List; you can turn Auto-scan off.</td></tr>
           <tr><th>Key Storage</th><td>Stored locally only; sent only to api.torn.com</td></tr>
-          <tr><th>Key Access Level</th><td>Public for warrant estimates. Hide Recently Arrested also reads your attack history and needs Limited access (or a custom key with user/faction attacks).</td></tr>
+          <tr><th>Key Access Level</th><td>Public</td></tr>
         </table>
         <div class="twin-row" style="margin: 4px 0 8px;">
           ${supportButtonsHtml()}
@@ -3259,8 +3265,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         hideV1: settings.hideV1,
         minDaysSinceJail: settings.minDaysSinceJail,
         hideRecentArrests: settings.hideRecentArrests,
-        lastActiveMode: settings.lastActiveMode,
-        lastActiveCutoff: settings.lastActiveCutoff,
+        hideInactive30d: settings.hideInactive30d,
         shareTelemetry: telemetryCb ? !!telemetryCb.checked : settings.shareTelemetry,
         telemetryEndpoint: telemetryIn ? telemetryIn.value : settings.telemetryEndpoint,
       });
@@ -3362,8 +3367,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         hideTraveling: ul ? ul.hideTraveling !== false : settings.hideTraveling !== false,
         minDaysSinceJail: ul ? ul.minDaysSinceJail : settings.minDaysSinceJail,
         hideRecentArrests: ul ? ul.hideRecentArrests !== false : settings.hideRecentArrests !== false,
-        lastActiveMode: ul ? ul.lastActiveMode : settings.lastActiveMode,
-        lastActiveCutoff: ul ? ul.lastActiveCutoff : settings.lastActiveCutoff,
+        hideInactive30d: ul ? ul.hideInactive30d !== false : settings.hideInactive30d !== false,
         shareTelemetry: settings.shareTelemetry === true,
         sortBy: ul ? ul.sortBy : 'original',
         sliderRange: {
@@ -3712,8 +3716,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
       hideTraveling: settings.hideTraveling !== false,
       minDaysSinceJail: Core.normalizeMinDaysSinceJail(settings.minDaysSinceJail),
       hideRecentArrests: settings.hideRecentArrests !== false,
-      lastActiveMode: Core.normalizeLastActiveMode(settings.lastActiveMode),
-      lastActiveCutoff: Core.normalizeLastActiveCutoff(settings.lastActiveCutoff),
+      hideInactive30d: settings.hideInactive30d !== false,
       listObserver: null,
       parentObserver: null,
       applyingDom: false,
@@ -3931,8 +3934,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         minDaysSinceJail: ulState.minDaysSinceJail,
         hideRecentArrests: ulState.hideRecentArrests !== false,
         recentArrests: recentArrests,
-        lastActiveMode: ulState.lastActiveMode,
-        lastActiveCutoff: ulState.lastActiveCutoff,
+        hideInactive30d: ulState.hideInactive30d !== false,
         nowSec: liveNowSec(),
       };
     }
@@ -4085,7 +4087,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
                 <label class="twin-check">
                   <input type="checkbox" id="twin-hide-v1" ${settings.hideV1 ? 'checked' : ''} /> Hide Crimes 1.0
                 </label>
-                <label class="twin-check" title="Hide players you or your faction arrested recently. Torn's jailed stats only update once a day, so a target arrested today still looks un-jailed to the estimate. Needs a Limited API key.">
+                <label class="twin-check" title="Hide players you arrested on this device recently. TWIN remembers Arrest taps on the attack page. It cannot see arrests made elsewhere.">
                   <input type="checkbox" id="twin-hide-recent-arrests" ${settings.hideRecentArrests !== false ? 'checked' : ''} /> Hide Recently Arrested
                 </label>
                 <div class="twin-filters-field">
@@ -4102,19 +4104,9 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
                   </select>
                   <div class="twin-filters-help">Filters scanned players by days since their last jail reset (from Torn's jailed snapshot). Never-jailed players pass all day minimums; unscanned rows stay visible until scanned.</div>
                 </div>
-                <div class="twin-filters-field">
-                  <label for="twin-last-active-mode">Last active</label>
-                  <select class="twin-select" id="twin-last-active-mode">
-                    <option value="off">Off (show everyone)</option>
-                    <option value="hide_inactive">Hide if inactive longer than</option>
-                    <option value="hide_recent">Hide if active more recently than</option>
-                  </select>
-                  <label for="twin-last-active-cutoff">Last-active cutoff</label>
-                  <select class="twin-select" id="twin-last-active-cutoff">
-                    ${Core.LAST_ACTIVE_CUTOFFS.map((c) => '<option value="' + c.id + '">' + c.label + '</option>').join('')}
-                  </select>
-                  <div class="twin-filters-help">Uses each scanned player's Torn last_action. Unscanned players and anyone whose last activity is unknown or too old to treat as current stay visible. Off by default.</div>
-                </div>
+                <label class="twin-check" title="Hide scanned players whose last action is more than 30 days ago. Active players are never hidden. Unknown or stale last-active values stay visible.">
+                  <input type="checkbox" id="twin-hide-inactive-30d" ${settings.hideInactive30d !== false ? 'checked' : ''} /> Hide inactive over 30 days
+                </label>
                 <button type="button" class="twin-filters-reset" id="twin-reset-filters">Reset Filters</button>
               </div>
             </div>
@@ -4220,11 +4212,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
       const filtersBtn = bar.querySelector('#twin-filters-btn');
       const filtersPanel = bar.querySelector('#twin-filters-panel');
       const minDaysSelect = bar.querySelector('#twin-min-days-jail');
-      const lastActiveModeSelect = bar.querySelector('#twin-last-active-mode');
-      const lastActiveCutoffSelect = bar.querySelector('#twin-last-active-cutoff');
       if (minDaysSelect) minDaysSelect.value = ulState.minDaysSinceJail;
-      if (lastActiveModeSelect) lastActiveModeSelect.value = ulState.lastActiveMode;
-      if (lastActiveCutoffSelect) lastActiveCutoffSelect.value = ulState.lastActiveCutoff;
 
       function persistFilterSettings() {
         settings.okayOnly = !!ulState.okayOnly;
@@ -4233,8 +4221,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         settings.hideTraveling = ulState.hideTraveling !== false;
         settings.minDaysSinceJail = Core.normalizeMinDaysSinceJail(ulState.minDaysSinceJail);
         settings.hideRecentArrests = ulState.hideRecentArrests !== false;
-        settings.lastActiveMode = Core.normalizeLastActiveMode(ulState.lastActiveMode);
-        settings.lastActiveCutoff = Core.normalizeLastActiveCutoff(ulState.lastActiveCutoff);
+        settings.hideInactive30d = ulState.hideInactive30d !== false;
         store.set('twin_settings', settings);
         updateFiltersButton();
       }
@@ -4248,7 +4235,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
           hideV1: ulState.hideV1,
           minDaysSinceJail: ulState.minDaysSinceJail,
           hideRecentArrests: ulState.hideRecentArrests,
-          lastActiveMode: ulState.lastActiveMode,
+          hideInactive30d: ulState.hideInactive30d,
         });
         filtersBtn.textContent = n > 0 ? 'Filters (' + n + ') ▾' : 'Filters ▾';
         filtersBtn.classList.toggle('twin-filters-active', n > 0);
@@ -4272,8 +4259,8 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         const recentCb = bar.querySelector('#twin-hide-recent-arrests');
         if (recentCb) recentCb.checked = ulState.hideRecentArrests !== false;
         if (minDaysSelect) minDaysSelect.value = ulState.minDaysSinceJail;
-        if (lastActiveModeSelect) lastActiveModeSelect.value = ulState.lastActiveMode;
-        if (lastActiveCutoffSelect) lastActiveCutoffSelect.value = ulState.lastActiveCutoff;
+        const inactiveCb = bar.querySelector('#twin-hide-inactive-30d');
+        if (inactiveCb) inactiveCb.checked = ulState.hideInactive30d !== false;
         updateFiltersButton();
       }
 
@@ -4322,16 +4309,10 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
           applySortAndFilter();
         });
       }
-      if (lastActiveModeSelect) {
-        lastActiveModeSelect.addEventListener('change', (e) => {
-          ulState.lastActiveMode = Core.normalizeLastActiveMode(e.target.value);
-          persistFilterSettings();
-          applySortAndFilter();
-        });
-      }
-      if (lastActiveCutoffSelect) {
-        lastActiveCutoffSelect.addEventListener('change', (e) => {
-          ulState.lastActiveCutoff = Core.normalizeLastActiveCutoff(e.target.value);
+      const inactiveCb = bar.querySelector('#twin-hide-inactive-30d');
+      if (inactiveCb) {
+        inactiveCb.addEventListener('change', (e) => {
+          ulState.hideInactive30d = !!e.target.checked;
           persistFilterSettings();
           applySortAndFilter();
         });
@@ -4341,12 +4322,6 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         applySortAndFilter();
         renderSavedDrawer();
       });
-      refreshRecentArrests(false);
-      if (ulState.recentArrestTimer) clearInterval(ulState.recentArrestTimer);
-      ulState.recentArrestTimer = setInterval(() => {
-        if (typeof document !== 'undefined' && document.hidden) return;
-        refreshRecentArrests(false);
-      }, Core.RECENT_ARREST_REFRESH_MS);
       bar.querySelector('#twin-reset-filters').addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -4356,7 +4331,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         ulState.hideV1 = false;
         ulState.minDaysSinceJail = 'any';
         ulState.hideRecentArrests = true;
-        ulState.lastActiveMode = 'off';
+        ulState.hideInactive30d = true;
         persistFilterSettings();
         syncFilterControls();
         applySortAndFilter();
@@ -4614,7 +4589,6 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         openSettingsModal();
         return;
       }
-      await refreshRecentArrests(false);
       ulState.scanning = true;
       ulState.autoStarted = auto;
       ulState.paused = false;
@@ -4782,8 +4756,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         minDaysSinceJail: ulState.minDaysSinceJail,
         hideRecentArrests: ulState.hideRecentArrests !== false,
         recentArrests: recentArrests,
-        lastActiveMode: ulState.lastActiveMode,
-        lastActiveCutoff: ulState.lastActiveCutoff,
+        hideInactive30d: ulState.hideInactive30d !== false,
         nowSec: liveNowSec(),
       });
 
@@ -5071,7 +5044,6 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
     twinSurfaceCleanup = () => {
       ulState.stopRequested = true;
       clearInterval(bootTimer);
-      if (ulState.recentArrestTimer) clearInterval(ulState.recentArrestTimer);
       if (ulState.autoScanTimer) clearTimeout(ulState.autoScanTimer);
       if (ulState.sortTimer) clearTimeout(ulState.sortTimer);
       if (ulState.listObserver) ulState.listObserver.disconnect();
@@ -5157,14 +5129,13 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
     }
 
     async function loadProfileData(forceRefresh) {
-      refreshRecentArrests(false);
       const body = document.getElementById('twin-prof-body');
       const tierSlot = document.getElementById('twin-prof-tier');
       if (!body) return;
 
       if (!getApiKey()) {
         tierSlot.innerHTML = tierBadgeHtml('unscanned', 'No API Key');
-        body.innerHTML = '<div class="twin-sub">Configure your Public or Limited Torn API key in ⚙ Settings to estimate warrants.</div>';
+        body.innerHTML = '<div class="twin-sub">Configure your Public Torn API key in ⚙ Settings to estimate warrants.</div>';
         return;
       }
 
@@ -5312,6 +5283,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
     if (!m) return;
     const targetId = m[1];
     watchAttackArrestTelemetry(targetId);
+    watchAttackArrestTap(targetId);
 
     function mountBanner() {
       if (document.getElementById('twin-attack-banner')) return true;
@@ -5347,7 +5319,6 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         const est = res.estimate;
         lastAttackEstimate = { targetId: String(targetId), estimate: est };
         maybeSendArrestTelemetry(targetId);
-        await refreshRecentArrests(true);
         let text = '';
         if (est.tier === 'reset') {
           text = 'Warrant reset · ' + Core.formatDays(est.daysSinceJail) + ' since jail';
