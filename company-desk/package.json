@@ -1,0 +1,14 @@
+{
+  "name": "gk-company-desk",
+  "version": "4.7.0",
+  "private": true,
+  "description": "Grassy Knoll Company Desk userscript: tests and tools. The script itself is ../gk-company-desk.user.js.",
+  "scripts": {
+    "test": "node --test tests/desk.test.js tests/pda-compat.test.js",
+    "ui": "node tests/ui-harness.js dist/ui && MEMBER=1 node tests/ui-harness.js dist/ui && SERVICE=1 node tests/ui-harness.js dist/ui",
+    "upgrade-check": "node tests/upgrade-check.js",
+    "key-check": "node tests/key-check.js gm && node tests/key-check.js local && node tests/key-check.js pda",
+    "build": "node tools/build.js"
+  },
+  "engines": { "node": ">=22" }
+}

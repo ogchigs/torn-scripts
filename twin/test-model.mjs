@@ -1,0 +1,1254 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const Core = require('../twin.user.js');
+
+let passed = 0;
+const queuedTests = [];
+function test(name, fn) {
+  queuedTests.push({ name, fn });
+}
+
+// 1. Calibration dataset accuracy check (calib_clean.json)
+test('Calibration samples (calib_clean.json) match profit-model.md accuracy', () => {
+  const calibPath = '/workspace/wanted-reward-research/profit/calib_clean.json';
+  if (!fs.existsSync(calibPath)) {
+    console.log('  -> skipped: calibration dataset not present in this repo');
+    return;
+  }
+  const calib = JSON.parse(fs.readFileSync(calibPath, 'utf8'));
+  assert.ok(calib.length >= 30, 'Expected >= 30 calibration samples');
+
+  const absErrors = [];
+  let inRange = 0;
+  for (const s of calib) {
+    const est = Core.estimateWarrant({
+      cur: s.at,
+      base: s.base,
+      pre: s.pre,
+      jailedTimestamp: s.jt,
+      nowSec: s.T,
+      skills: s.skills,
+      version: s.version,
+      domStatus: 'Okay',
+    });
+    assert.equal(est.status, 'ok');
+    assert.ok(est.mid > 0);
+    const err = Math.abs(est.mid - s.warrant) / s.warrant;
+    absErrors.push(err);
+    if (s.warrant >= est.low && s.warrant <= est.high) inRange++;
+  }
+  absErrors.sort((a, b) => a - b);
+  const medianErr = absErrors[Math.floor(absErrors.length / 2)];
+  const coverage = inRange / calib.length;
+  console.log(`  -> n=${calib.length}, median abs error=${(medianErr * 100).toFixed(1)}%, range coverage=${inRange}/${calib.length} (${(coverage * 100).toFixed(1)}%)`);
+  assert.ok(medianErr < 0.35, 'Median error should be under 35%');
+  assert.ok(coverage >= 0.70, 'Range coverage should be >= 70%');
+});
+
+// 2. Ken's live snapshot (2133812) matches profit-model.md ($2.86M mid, $1.43M-$4.86M, 728 offenses)
+test('Ken (2133812) live snapshot matches profit-model.md worked example', () => {
+  const examplesPath = '/workspace/wanted-reward-research/profit/current_examples.json';
+  if (!fs.existsSync(examplesPath)) {
+    console.log('  -> skipped: live snapshot dataset not present in this repo');
+    return;
+  }
+  const examples = JSON.parse(fs.readFileSync(examplesPath, 'utf8'));
+  const ken = examples['2133812'];
+  const jailedTs = Math.floor(new Date(ken.last_jail_snap + 'T00:00:00Z').getTime() / 1000);
+  const nowSec = jailedTs + Math.round(ken.days_since * 86400);
+
+  const est = Core.estimateWarrant({
+    cur: ken.cur,
+    base: ken.base,
+    pre: ken.pre,
+    jailedTimestamp: jailedTs,
+    nowSec,
+    skills: ken.skills,
+    version: ken.version,
+    domStatus: ken.status,
+  });
+
+  console.log(`  -> Ken: offenses=${est.totalOffenses}, mid=${Core.formatMoney(est.mid)}, range=${Core.formatMoney(est.low)}–${Core.formatMoney(est.high)}, tier=${est.tierLabel}`);
+  assert.equal(est.totalOffenses, 728);
+  assert.ok(Math.abs(est.mid - 2860000) < 30000, `Expected ~$2.86M, got ${est.mid}`);
+  assert.equal(est.tier, 'high');
+  assert.equal(est.tierLabel, 'HIGH VALUE');
+});
+
+// 3. Skill tiebreaker: Graffiti vs Arson (Vandalism)
+test('Skill tiebreaker lowers Vandalism when Arson <= 5 (Graffiti)', () => {
+  const base = { vandalism: 1000, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 1000 };
+  const cur = { vandalism: 1300, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 1300 };
+  const nowSec = 1798000000;
+  const jailedTs = nowSec - 10 * 86400;
+
+  const noSkill = Core.estimateWarrant({ cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, skills: null, version: 'v2' });
+  const graffiti = Core.estimateWarrant({ cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, skills: { arson: 2, graffiti: 100 }, version: 'v2' });
+
+  // 300 * 15875 * 0.2 = 952,500 vs 300 * 1500 * 0.2 = 90,000
+  assert.equal(noSkill.mid, 952500);
+  assert.equal(graffiti.mid, 90000);
+  assert.ok(graffiti.notes.some((n) => n.includes('Graffiti')));
+  assert.equal(graffiti.tier, 'low');
+});
+
+// 4. Skill tiebreaker: Forgery vs Bootlegging (Counterfeiting)
+test('Skill tiebreaker adjusts Counterfeiting for Forgery vs Bootlegging', () => {
+  const base = { vandalism: 0, theft: 0, counterfeiting: 500, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 500 };
+  const cur = { vandalism: 0, theft: 0, counterfeiting: 700, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 700 };
+  const nowSec = 1798000000;
+  const jailedTs = nowSec - 15 * 86400;
+
+  const forgery = Core.estimateWarrant({ cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, skills: { forgery: 86, bootlegging: 1 }, version: 'v2' });
+  const bootleg = Core.estimateWarrant({ cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, skills: { forgery: 1, bootlegging: 80 }, version: 'v2' });
+
+  // 200 * 20000 * 0.2 = 800,000 vs 200 * 800 * 0.2 = 32,000
+  assert.equal(forgery.mid, 800000);
+  assert.equal(bootleg.mid, 32000);
+  assert.ok(forgery.notes.some((n) => n.includes('Forgery')));
+  assert.ok(bootleg.notes.some((n) => n.includes('Bootlegging')));
+});
+
+// 5. Skill tiebreaker: Fraud without Scamming
+test('Skill tiebreaker lowers Fraud when Scamming <= 5', () => {
+  const base = { vandalism: 0, theft: 0, counterfeiting: 0, fraud: 100, illicitservices: 0, cybercrime: 0, criminaloffenses: 100 };
+  const cur = { vandalism: 0, theft: 0, counterfeiting: 0, fraud: 200, illicitservices: 0, cybercrime: 0, criminaloffenses: 200 };
+  const nowSec = 1798000000;
+  const jailedTs = nowSec - 10 * 86400;
+
+  const scam = Core.estimateWarrant({ cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, skills: { scamming: 80 }, version: 'v2' });
+  const noScam = Core.estimateWarrant({ cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, skills: { scamming: 3, hustling: 90 }, version: 'v2' });
+
+  assert.equal(scam.mid, 947300);
+  assert.equal(noScam.mid, 120000);
+  assert.ok(noScam.notes.some((n) => n.includes('Fraud without Scamming')));
+});
+
+// 6. Crimes 1.0 handling (legacy unmodeled assertion replaced in v1.4.0)
+test('Crimes 1.0 call-1 parse still reports hasV2 false', () => {
+  const parsed = Core.parsePersonalStatsArray({
+    personalstats: [{ name: 'jailed', value: 120, timestamp: 1797000000 }],
+  });
+  assert.equal(parsed.hasV2, false);
+  const est = Core.estimateWarrant({
+    cur: parsed.map,
+    jailedTimestamp: parsed.timestamps.jailed,
+    nowSec: 1797500000,
+    hasV2: parsed.hasV2,
+    domStatus: 'Okay',
+  });
+  assert.equal(est.version, 'v1');
+  assert.equal(est.v1Prior, true);
+  assert.equal(est.mid, Core.V1_PRIOR_MID);
+});
+
+// 7. Recently jailed (<2d), 0 offenses, In Jail RESET, and >90d caution
+test('Edge cases: 0 offenses, <2d jail, Jail RESET, >90d streak caution', () => {
+  const nowSec = 1798000000;
+  const zero = Core.estimateWarrant({
+    cur: { criminaloffenses: 100, theft: 100 },
+    base: { criminaloffenses: 100, theft: 100 },
+    pre: { criminaloffenses: 100, theft: 100 },
+    jailedTimestamp: nowSec - 10 * 86400,
+    nowSec,
+    version: 'v2',
+  });
+  assert.equal(zero.mid, 0);
+  assert.equal(zero.tier, 'low');
+
+  const recent = Core.estimateWarrant({
+    cur: { criminaloffenses: 500, cybercrime: 500 },
+    base: { criminaloffenses: 400, cybercrime: 400 },
+    pre: { criminaloffenses: 400, cybercrime: 400 },
+    jailedTimestamp: nowSec - 1 * 86400, // 1 day ago
+    nowSec,
+    version: 'v2',
+  });
+  assert.equal(recent.tier, 'low', 'Jailed <2d ago should be NOT WORTH IT even if mid >= $100k');
+
+  const inJail = Core.estimateWarrant({
+    cur: { criminaloffenses: 1000, cybercrime: 1000 },
+    base: { criminaloffenses: 500, cybercrime: 500 },
+    jailedTimestamp: nowSec - 20 * 86400,
+    nowSec,
+    version: 'v2',
+    domStatus: 'Jail',
+  });
+  assert.equal(inJail.tier, 'reset');
+  assert.equal(inJail.tierLabel, 'RESET');
+
+  const longStreak = Core.estimateWarrant({
+    cur: { criminaloffenses: 2000, cybercrime: 2000 },
+    base: { criminaloffenses: 1000, cybercrime: 1000 },
+    jailedTimestamp: nowSec - 120 * 86400,
+    nowSec,
+    version: 'v2',
+  });
+  assert.equal(longStreak.tier, 'high');
+  assert.equal(longStreak.longStreakCaution, true);
+  assert.ok(longStreak.notes.some((n) => n.includes('>90d')));
+});
+
+// 8. Sorting & Filtering logic for UserList
+test('UserList filterAndSortRows sorts and filters accurately', () => {
+  const rows = [
+    { id: '1', origIdx: 0, domStatus: 'Okay', estimate: { status: 'ok', tier: 'maybe', mid: 300000, daysSinceJail: 5, totalOffenses: 90 } },
+    { id: '2', origIdx: 1, domStatus: 'Hospital', estimate: { status: 'ok', tier: 'high', mid: 3500000, daysSinceJail: 40, totalOffenses: 800 } },
+    { id: '3', origIdx: 2, domStatus: 'Okay', estimate: { status: 'ok', tier: 'low', mid: 40000, daysSinceJail: 1, totalOffenses: 10 } },
+    { id: '4', origIdx: 3, domStatus: 'Okay', estimate: { status: 'v1', tier: 'v1', mid: null, daysSinceJail: 20, totalOffenses: 0 } },
+    { id: '5', origIdx: 4, domStatus: 'Okay', estimate: null },
+    { id: '6', origIdx: 5, domStatus: 'Okay', estimate: { status: 'ok', tier: 'worth', mid: 1200000, daysSinceJail: 15, totalOffenses: 350 } },
+  ];
+
+  // Sort warrant desc
+  const s1 = Core.filterAndSortRows(rows, { sortBy: 'warrant_desc' });
+  assert.deepEqual(s1.visible.map((r) => r.id), ['2', '6', '1', '3', '4', '5']);
+
+  // Restore original order
+  const sOrig = Core.filterAndSortRows(rows, { sortBy: 'original' });
+  assert.deepEqual(sOrig.visible.map((r) => r.id), ['1', '2', '3', '4', '5', '6']);
+
+  // Filter: minWarrant >= 500k + Okay Only
+  const sFilt = Core.filterAndSortRows(rows, { sortBy: 'warrant_desc', minWarrant: 500000, okayOnly: true });
+  // v1.1.0: unscanned rows stay visible under a warrant filter (row 5)
+  assert.deepEqual(sFilt.visible.map((r) => r.id), ['6', '5']);
+
+  // Filter: hideNotWorthIt + hideV1
+  const sHide = Core.filterAndSortRows(rows, { hideNotWorthIt: true, hideV1: true });
+  assert.deepEqual(sHide.visible.map((r) => r.id), ['1', '2', '5', '6']);
+
+  // Sort by days_desc
+  const sDays = Core.filterAndSortRows(rows, { sortBy: 'days_desc' });
+  assert.deepEqual(sDays.visible.slice(0, 4).map((r) => r.id), ['2', '6', '1', '3']);
+});
+
+
+// 9. Min–max warrant range filtering (dual slider)
+test('Range filter: $500k–$1M, $750k–$2M, $0–Any and boundaries', () => {
+  const mk = (id, mid, tier, domStatus) => ({ id, origIdx: Number(id), domStatus: domStatus || 'Okay', estimate: mid == null && tier == null ? null : { status: tier === 'v1' ? 'v1' : 'ok', tier: tier || 'maybe', mid } });
+  const rows = [
+    mk('0', 100000, 'maybe'),
+    mk('1', 499999, 'maybe'),
+    mk('2', 500000, 'worth'),
+    mk('3', 750000, 'worth'),
+    mk('4', 1000000, 'worth'),
+    mk('5', 1000001, 'worth'),
+    mk('6', 2000000, 'high'),
+    mk('7', 2000001, 'high'),
+    mk('8', 600000, 'reset', 'Jail'),
+    mk('9', null, 'v1'),
+    mk('10', null, null),        // unscanned
+    mk('11', 900000, 'worth', 'Hospital'),
+  ];
+  const ids = (r) => r.visible.map((x) => x.id);
+
+  const a = Core.filterAndSortRows(rows, { minWarrant: 500000, maxWarrant: 1000000 });
+  assert.deepEqual(ids(a), ['2', '3', '4', '10', '11'], '$500k–$1M inclusive, unscanned kept, reset/v1 hidden');
+
+  const b = Core.filterAndSortRows(rows, { minWarrant: 750000, maxWarrant: 2000000 });
+  assert.deepEqual(ids(b), ['3', '4', '5', '6', '10', '11'], '$750k–$2M inclusive');
+
+  const c = Core.filterAndSortRows(rows, { minWarrant: 0, maxWarrant: Infinity });
+  assert.deepEqual(ids(c), rows.map((r) => r.id), '$0–Any shows everyone');
+  const c2 = Core.filterAndSortRows(rows, {});
+  assert.deepEqual(ids(c2), rows.map((r) => r.id), 'no range options = Any');
+
+  const d = Core.filterAndSortRows(rows, { minWarrant: 750000, maxWarrant: Infinity });
+  assert.deepEqual(ids(d), ['3', '4', '5', '6', '7', '10', '11'], '$750k+ with no upper cap');
+
+  const e = Core.filterAndSortRows(rows, { minWarrant: 0, maxWarrant: 500000 });
+  assert.deepEqual(ids(e), ['0', '1', '2', '10'], 'up to $500k');
+
+  const f = Core.filterAndSortRows(rows, { minWarrant: 750000, maxWarrant: 750000 });
+  assert.deepEqual(ids(f), ['3', '10'], 'single-stop range');
+
+  const g = Core.filterAndSortRows(rows, { minWarrant: 500000, maxWarrant: 1000000, okayOnly: true });
+  assert.deepEqual(ids(g), ['2', '3', '4', '10'], 'Okay Only still applies with range (hides Hospital row 11)');
+
+  const h = Core.filterAndSortRows(rows, { minWarrant: 750000, maxWarrant: 2000000, sortBy: 'warrant_desc' });
+  assert.deepEqual(ids(h), ['6', '5', '4', '11', '3', '10'], 'range + sort high to low');
+});
+
+// 10. Slider scale, labels and thumb clamping
+test('Slider scale includes $500k, $750k, $1M, $2M and labels read correctly', () => {
+  const S = Core.WARRANT_SCALE;
+  assert.equal(S.length, 17);
+  assert.equal(S[0], 0);
+  assert.equal(S[S.length - 1], Infinity);
+  for (const v of [500000, 750000, 1000000, 2000000]) assert.ok(S.includes(v), 'scale has ' + v);
+  for (let i = 1; i < S.length; i++) assert.ok(S[i] > S[i - 1], 'scale strictly increasing');
+
+  const idx = (v) => S.indexOf(v);
+  const r1 = Core.normalizeRangeIndices(idx(500000), idx(1000000));
+  assert.equal(r1.minWarrant, 500000); assert.equal(r1.maxWarrant, 1000000);
+  assert.equal(Core.formatRangeLabel(r1.minWarrant, r1.maxWarrant), 'Warrant: $500k – $1M');
+  const r2 = Core.normalizeRangeIndices(idx(750000), idx(2000000));
+  assert.equal(Core.formatRangeLabel(r2.minWarrant, r2.maxWarrant), 'Warrant: $750k – $2M');
+  assert.equal(Core.formatRangeLabel(0, Infinity), 'Warrant: Any');
+  assert.equal(Core.formatRangeLabel(750000, Infinity), 'Warrant: $750k+');
+  assert.equal(Core.formatRangeLabel(0, 500000), 'Warrant: up to $500k');
+  assert.equal(Core.formatScaleValue(1500000), '$1.5M');
+  assert.equal(Core.formatScaleValue(7500000), '$7.5M');
+
+  const crossed = Core.normalizeRangeIndices(12, 4);
+  assert.equal(crossed.loIdx, 4); assert.equal(crossed.hiIdx, 12);
+  const oob = Core.normalizeRangeIndices(-3, 99);
+  assert.equal(oob.loIdx, 0); assert.equal(oob.hiIdx, S.length - 1);
+});
+
+
+// ---------- TWIN v1.2.0 ----------
+test('TWIN version is 1.6.0', () => {
+  assert.equal(Core.VERSION, '1.6.0');
+});
+test('mergeSettings defaults autoScan on and keeps an explicit off', () => {
+  assert.equal(Core.mergeSettings(null).autoScan, true);
+  assert.equal(Core.mergeSettings({}).autoScan, true);
+  assert.equal(Core.mergeSettings({ autoScan: false }).autoScan, false);
+});
+test('mergeSettings defaults hideTraveling on and keeps an explicit off', () => {
+  assert.equal(Core.mergeSettings(null).hideTraveling, true);
+  assert.equal(Core.mergeSettings({}).hideTraveling, true);
+  assert.equal(Core.mergeSettings({ hideTraveling: false }).hideTraveling, false);
+});
+test('mergeSettings defaults minDaysSinceJail to any and rejects unknown values', () => {
+  assert.equal(Core.mergeSettings(null).minDaysSinceJail, 'any');
+  assert.equal(Core.mergeSettings({}).minDaysSinceJail, 'any');
+  assert.equal(Core.mergeSettings({ minDaysSinceJail: '30' }).minDaysSinceJail, '30');
+  assert.equal(Core.mergeSettings({ minDaysSinceJail: 'never' }).minDaysSinceJail, 'never');
+  assert.equal(Core.mergeSettings({ minDaysSinceJail: 'nope' }).minDaysSinceJail, 'any');
+});
+
+// 11. Pre-filter: skip non-Okay rows before API calls when Okay Only is on
+test('Pre-filter skips non-Okay rows before API calls (Okay Only) and always skips Jail/Federal', () => {
+  const statuses = ['Okay', 'Hospital', 'Abroad', 'Jail', 'Federal', 'Okay', 'Fallen'];
+  const plan = (okayOnly, hideTraveling) => {
+    const scan = [];
+    let skippedNonOkay = 0;
+    let skippedTraveling = 0;
+    let skippedJail = 0;
+    statuses.forEach((st, i) => {
+      const d = Core.scanSkipDecision(st, okayOnly, hideTraveling);
+      if (d.skip) {
+        if (d.markReset) skippedJail++;
+        else if (d.reason === 'traveling') skippedTraveling++;
+        else skippedNonOkay++;
+      } else scan.push(i);
+    });
+    return { scan, skippedNonOkay, skippedTraveling, skippedJail };
+  };
+  const on = plan(true, true);
+  assert.deepEqual(on.scan, [0, 5], 'only Okay rows reach the API when Okay Only is on');
+  assert.equal(on.skippedNonOkay, 2);
+  assert.equal(on.skippedTraveling, 1);
+  assert.equal(on.skippedJail, 2);
+
+  const off = plan(false, false);
+  assert.deepEqual(off.scan, [0, 1, 2, 5, 6], 'Hospital/Abroad/Fallen are scanned when Okay Only and Hide Traveling are off');
+  assert.equal(off.skippedNonOkay, 0);
+  assert.equal(off.skippedTraveling, 0);
+  assert.equal(off.skippedJail, 2, 'Jail/Federal always skipped at 0 calls');
+
+  assert.deepEqual(Core.scanSkipDecision(undefined, true, false), { skip: false, reason: '', markReset: false });
+});
+
+test('Hide Traveling skips and hides Traveling/Abroad at 0 calls even when Okay Only is off', () => {
+  assert.equal(Core.classifyTravelFromIcon('icon71_abc', '', ''), 'Traveling');
+  assert.equal(Core.classifyTravelHint('Traveling'), 'Traveling');
+  assert.equal(Core.classifyTravelHint('Returning to Torn'), 'Traveling');
+  assert.equal(Core.classifyTravelHint('In flight'), 'Traveling');
+  assert.equal(Core.classifyTravelHint('Abroad'), 'Abroad');
+  assert.equal(Core.classifyTravelHint('In Mexico'), 'Abroad');
+  assert.equal(Core.classifyTravelHint('Okay'), null);
+  assert.equal(Core.isTravelingOrAbroad('Traveling'), true);
+  assert.equal(Core.isTravelingOrAbroad('Abroad'), true);
+  assert.equal(Core.isTravelingOrAbroad('Hospital'), false);
+
+  const statuses = ['Okay', 'Traveling', 'Abroad', 'Hospital', 'Jail'];
+  const scanWhen = (okayOnly, hideTraveling) => {
+    const scan = [];
+    statuses.forEach((st, i) => {
+      const d = Core.scanSkipDecision(st, okayOnly, hideTraveling);
+      if (!d.skip) scan.push(i);
+      else assert.equal(d.markReset, st === 'Jail');
+    });
+    return scan;
+  };
+
+  assert.deepEqual(Core.scanSkipDecision('Traveling', false, true), { skip: true, reason: 'traveling', markReset: false });
+  assert.deepEqual(Core.scanSkipDecision('Abroad', false, true), { skip: true, reason: 'traveling', markReset: false });
+  assert.deepEqual(scanWhen(false, true), [0, 3], 'Traveling/Abroad skipped at 0 calls when Hide Traveling is on');
+  assert.deepEqual(scanWhen(true, false), [0], 'Okay Only still skips Traveling/Abroad at 0 calls');
+  assert.deepEqual(scanWhen(false, false), [0, 1, 2, 3], 'Traveling/Abroad are scanned only when both filters are off');
+
+  const rows = [
+    { id: '1', origIdx: 0, domStatus: 'Okay', estimate: { status: 'ok', tier: 'worth', mid: 800000 } },
+    { id: '2', origIdx: 1, domStatus: 'Traveling', estimate: { status: 'ok', tier: 'worth', mid: 900000 } },
+    { id: '3', origIdx: 2, domStatus: 'Abroad', estimate: null },
+    { id: '4', origIdx: 3, domStatus: 'Hospital', estimate: { status: 'ok', tier: 'maybe', mid: 200000 } },
+  ];
+  const ids = (r) => r.visible.map((x) => x.id);
+
+  const hidden = Core.filterAndSortRows(rows, { hideTraveling: true, okayOnly: false });
+  assert.deepEqual(ids(hidden), ['1', '4'], 'Hide Traveling hides Traveling and Abroad even if Okay Only is off');
+  assert.deepEqual(hidden.hidden.map((x) => x.id).sort(), ['2', '3']);
+
+  const shown = Core.filterAndSortRows(rows, { hideTraveling: false, okayOnly: false });
+  assert.deepEqual(ids(shown), ['1', '2', '3', '4'], 'Traveling and Abroad stay visible when both filters are off');
+
+  const okay = Core.filterAndSortRows(rows, { hideTraveling: false, okayOnly: true });
+  assert.deepEqual(ids(okay), ['1'], 'Okay Only still hides Traveling and Abroad');
+
+  const diag = JSON.parse(Core.formatDiagnosticsJson({ settings: { hideTraveling: true, okayOnly: false } }));
+  assert.equal(diag.settings.hideTraveling, true);
+  const diagOff = JSON.parse(Core.formatDiagnosticsJson({ settings: { hideTraveling: false } }));
+  assert.equal(diagOff.settings.hideTraveling, false);
+  const diagDefault = JSON.parse(Core.formatDiagnosticsJson({ settings: {} }));
+  assert.equal(diagDefault.settings.hideTraveling, true);
+});
+
+test('minDaysSinceJail filters scanned players and keeps unscanned rows visible', () => {
+  const mk = (id, days, extra) => Object.assign({
+    id,
+    origIdx: Number(id),
+    domStatus: 'Okay',
+    estimate: days === 'unscanned' ? null : {
+      status: 'ok',
+      tier: extra && extra.tier ? extra.tier : 'worth',
+      mid: extra && extra.mid != null ? extra.mid : 800000,
+      daysSinceJail: days,
+      lastJailDate: extra && extra.lastJailDate !== undefined ? extra.lastJailDate : (days == null ? null : '2026-01-01'),
+    },
+  }, extra && extra.domStatus ? { domStatus: extra.domStatus } : {});
+
+  const rows = [
+    mk('1', 1),
+    mk('2', 2),
+    mk('3', 7),
+    mk('4', 30),
+    mk('5', 90),
+    mk('6', 120),
+    mk('7', null, { lastJailDate: null }),
+    mk('8', 0, { tier: 'reset', mid: 0, lastJailDate: '2026-12-22', domStatus: 'Jail' }),
+    mk('9', 'unscanned'),
+  ];
+  const ids = (opts) => Core.filterAndSortRows(rows, Object.assign({ hideTraveling: false, okayOnly: false }, opts)).visible.map((r) => r.id);
+
+  assert.deepEqual(ids({ minDaysSinceJail: 'any' }), ['1', '2', '3', '4', '5', '6', '7', '8', '9']);
+  assert.deepEqual(ids({ minDaysSinceJail: '2' }), ['2', '3', '4', '5', '6', '7', '9']);
+  assert.deepEqual(ids({ minDaysSinceJail: '7' }), ['3', '4', '5', '6', '7', '9']);
+  assert.deepEqual(ids({ minDaysSinceJail: '30' }), ['4', '5', '6', '7', '9']);
+  assert.deepEqual(ids({ minDaysSinceJail: '90' }), ['5', '6', '7', '9']);
+  assert.deepEqual(ids({ minDaysSinceJail: 'never' }), ['7', '9']);
+
+  assert.equal(Core.passesMinDaysSinceJail(rows[6], '90'), true, 'never-jailed pass day minimums');
+  assert.equal(Core.passesMinDaysSinceJail(rows[7], '2'), false, 'currently jailed fail day minimums');
+  assert.equal(Core.passesMinDaysSinceJail(rows[8], 'never'), true, 'unscanned stay visible');
+  assert.equal(Core.countActiveUserListFilters({ hideTraveling: true }), 1);
+  assert.equal(Core.countActiveUserListFilters({ hideTraveling: true, okayOnly: true, minDaysSinceJail: '7' }), 3);
+
+  const diag = JSON.parse(Core.formatDiagnosticsJson({ settings: { minDaysSinceJail: '14' } }));
+  assert.equal(diag.settings.minDaysSinceJail, '14');
+  const diagDefault = JSON.parse(Core.formatDiagnosticsJson({ settings: {} }));
+  assert.equal(diagDefault.settings.minDaysSinceJail, 'any');
+});
+
+// 12. Auto-Deep-Check trigger logic
+test('Auto-Deep-Check triggers for in-range hits (Any: mid >= $100k) only', () => {
+  const fast = (mid, tier) => ({ status: tier === 'v1' ? 'v1' : 'ok', tier: tier || 'maybe', mid, hasSkills: false, hasPre: false });
+  const any = { enabled: true, minWarrant: 0, maxWarrant: Infinity };
+  assert.equal(Core.shouldAutoDeepCheck(fast(150000), any), true);
+  assert.equal(Core.shouldAutoDeepCheck(fast(100000), any), true, '$100k boundary included');
+  assert.equal(Core.shouldAutoDeepCheck(fast(99999), any), false);
+
+  const band = { enabled: true, minWarrant: 500000, maxWarrant: 1000000 };
+  assert.equal(Core.shouldAutoDeepCheck(fast(600000), band), true);
+  assert.equal(Core.shouldAutoDeepCheck(fast(500000), band), true);
+  assert.equal(Core.shouldAutoDeepCheck(fast(1000000), band), true);
+  assert.equal(Core.shouldAutoDeepCheck(fast(499999), band), false);
+  assert.equal(Core.shouldAutoDeepCheck(fast(1000001), band), false, 'above max is out of range');
+  assert.equal(Core.shouldAutoDeepCheck(fast(300000), band), false);
+
+  const openTop = { enabled: true, minWarrant: 750000, maxWarrant: Infinity };
+  assert.equal(Core.shouldAutoDeepCheck(fast(5000000), openTop), true);
+  assert.equal(Core.shouldAutoDeepCheck(fast(700000), openTop), false);
+
+  const capOnly = { enabled: true, minWarrant: 0, maxWarrant: 500000 };
+  assert.equal(Core.shouldAutoDeepCheck(fast(400000), capOnly), true);
+  assert.equal(Core.shouldAutoDeepCheck(fast(600000), capOnly), false);
+
+  assert.equal(Core.shouldAutoDeepCheck(fast(600000), Object.assign({}, band, { enabled: false })), false, 'toggle off');
+  assert.equal(Core.shouldAutoDeepCheck(fast(null, 'v1'), any), false, 'Crimes 1.0');
+  assert.equal(Core.shouldAutoDeepCheck({ status: 'ok', version: 'v1', v1Prior: true, tier: 'high', mid: Core.V1_PRIOR_MID, hasSkills: false, hasPre: false }, any), false, 'Crimes 1.0 prior is never auto-deep-checked');
+  assert.equal(Core.shouldAutoDeepCheck(fast(900000, 'reset'), any), false, 'Jail/Federal reset');
+  assert.equal(Core.shouldAutoDeepCheck(null, any), false, 'unscanned');
+  assert.equal(Core.shouldAutoDeepCheck(Object.assign(fast(600000), { hasSkills: true, hasPre: true }), band), false, 'already deep');
+  assert.equal(Core.shouldAutoDeepCheck(Object.assign(fast(0), { fastSkipped: true }), any), false, 'fast-skipped recent jail');
+});
+
+test('Skill tiebreaker can drop an auto-deep-checked hit out of the slider range', () => {
+  const nowSec = 1798000000;
+  const base = { vandalism: 1000, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 1000 };
+  const cur = { vandalism: 1300, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 1300 };
+  const jailedTs = nowSec - 10 * 86400;
+  const fastEst = Core.estimateWarrant({ cur, base, pre: null, jailedTimestamp: jailedTs, nowSec, skills: null, version: 'v2' });
+  const band = { minWarrant: 500000, maxWarrant: 1000000 };
+  assert.equal(Core.shouldAutoDeepCheck(fastEst, Object.assign({ enabled: true }, band)), true);
+  const deepEst = Core.estimateWarrant({ cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, skills: { arson: 2, graffiti: 90 }, version: 'v2' });
+  assert.ok(deepEst.mid < 500000, 'Graffiti-only vandalism drops below $500k');
+  const rows = [{ id: '1', origIdx: 0, domStatus: 'Okay', estimate: deepEst }];
+  assert.deepEqual(Core.filterAndSortRows(rows, band).visible.map((r) => r.id), [], 'row drops out of range after deep check');
+});
+
+// 13. Saved Targets
+test('Saved Targets: add, dedupe, update, remove, sort, persistence round-trip', () => {
+  const est = (mid, tier) => ({ tier: tier || 'worth', tierLabel: 'WORTH IT', mid, low: mid * 0.5, high: mid * 1.7, daysSinceJail: 12, totalOffenses: 300, status: 'ok' });
+  let list = [];
+  list = Core.addSavedTarget(list, Core.savedTargetFromEstimate('101', 'Alpha', est(600000), 'Okay', 1000));
+  list = Core.addSavedTarget(list, Core.savedTargetFromEstimate('102', 'Bravo', est(2500000, 'high'), 'Okay', 2000));
+  list = Core.addSavedTarget(list, Core.savedTargetFromEstimate('103', 'Charlie', est(900000), 'Hospital', 3000));
+  assert.deepEqual(list.map((t) => t.id), ['102', '103', '101'], 'sorted by mid high -> low');
+
+  // dedupe: saving Alpha again updates it instead of duplicating
+  list = Core.addSavedTarget(list, Core.savedTargetFromEstimate('101', 'Alpha', est(3000000, 'high'), 'Okay', 4000));
+  assert.equal(list.length, 3);
+  assert.equal(list[0].id, '101');
+  assert.equal(list[0].mid, 3000000);
+
+  assert.equal(Core.isSavedTarget(list, 102), true);
+  assert.equal(Core.isSavedTarget(list, '999'), false);
+
+  // refresh keeps savedAt
+  list = Core.refreshSavedTarget(list, '103', est(1200000), 'Okay');
+  const charlie = list.find((t) => t.id === '103');
+  assert.equal(charlie.savedAt, 3000);
+  assert.equal(charlie.mid, 1200000);
+
+  list = Core.removeSavedTarget(list, '102');
+  assert.deepEqual(list.map((t) => t.id).sort(), ['101', '103']);
+
+  // persistence round-trip (what GM storage / localStorage would hold)
+  const stored = JSON.parse(JSON.stringify(list));
+  const reloaded = Core.normalizeSavedTargets(stored);
+  assert.deepEqual(reloaded, list);
+
+  // corrupt / duplicate stored data is cleaned
+  const dirty = Core.normalizeSavedTargets([{ id: '7', mid: 1, savedAt: 1 }, { id: '7', mid: 5, savedAt: 2 }, { id: 'abc' }, null, { mid: 3 }, { id: '8', name: '  X   Y ' }]);
+  assert.equal(dirty.length, 2);
+  assert.equal(dirty.find((t) => t.id === '7').mid, 5);
+  assert.equal(dirty.find((t) => t.id === '8').name, 'X Y');
+  assert.deepEqual(Core.normalizeSavedTargets(null), []);
+});
+
+// ---------- TWIN v1.3.0 ----------
+test('Rate-limit code 5 retry stays in the same task and respects abort', async () => {
+  let queueBusy = false;
+  let nestedEnqueue = false;
+  async function fakeEnqueue(fn) {
+    if (queueBusy) {
+      nestedEnqueue = true;
+      throw new Error('deadlock: retried onto the same queue');
+    }
+    queueBusy = true;
+    try { return await fn(); } finally { queueBusy = false; }
+  }
+
+  let calls = 0;
+  const data = await fakeEnqueue(() => Core.retryTornRequest({
+    sleep: async () => {},
+    request: async () => {
+      calls++;
+      if (calls < 3) return { error: { code: 5, error: 'Too many requests' } };
+      return { ok: true };
+    },
+  }));
+  assert.equal(nestedEnqueue, false);
+  assert.equal(calls, 3);
+  assert.equal(data.ok, true);
+
+  let aborted = false;
+  await assert.rejects(
+    () => Core.retryTornRequest({
+      sleep: async () => { aborted = true; },
+      shouldAbort: () => aborted,
+      request: async () => ({ error: { code: 5, error: 'Too many requests' } }),
+    }),
+    (err) => err && err.code === 'ABORTED'
+  );
+});
+
+test('Cached player later detected as Jailed flips to RESET', () => {
+  const nowSec = 1798000000;
+  const raw = {
+    cur: { vandalism: 1300, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 1300 },
+    base: { vandalism: 1000, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 1000 },
+    pre: { vandalism: 1000, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 1000 },
+    jailedTimestamp: nowSec - 10 * 86400,
+    nowSec,
+    skills: { arson: 40 },
+    version: 'v2',
+    hasV2: true,
+  };
+  const okay = Core.estimateFromRaw(raw, 'Okay', nowSec);
+  assert.equal(okay.tier, 'worth');
+  const jailed = Core.estimateFromRaw(raw, 'Jail', nowSec);
+  assert.equal(jailed.tier, 'reset');
+  assert.equal(jailed.tierLabel, 'RESET');
+});
+
+test('Stop/abort halts mid-scan and while Auto-Deep-Check runs', async () => {
+  let stop = false;
+  const seen = [];
+  const scan = Core.runAbortableLoop(['a', 'b', 'c', 'd'], async (id) => {
+    seen.push(id);
+    if (id === 'b') stop = true;
+    return id;
+  }, { stopRequested: () => stop, paused: () => false, sleep: async () => {} });
+  const scanRes = await scan;
+  assert.deepEqual(seen, ['a', 'b']);
+  assert.equal(scanRes.stopped, true);
+
+  stop = false;
+  const deepSeen = [];
+  const deep = Core.runAbortableLoop(['x', 'y', 'z'], async (id) => {
+    deepSeen.push(id);
+    if (id === 'x') stop = true;
+    return id;
+  }, { stopRequested: () => stop, paused: () => false, sleep: async () => {} });
+  const deepRes = await deep;
+  assert.deepEqual(deepSeen, ['x']);
+  assert.equal(deepRes.stopped, true);
+
+  assert.deepEqual(Core.scanButtonsEnabled({ scanning: false, deepRunning: true }), { pause: true, stop: true, scan: true });
+  assert.deepEqual(Core.scanButtonsEnabled({ scanning: true, deepRunning: false }), { pause: true, stop: true, scan: false });
+});
+
+test('Stale daysSinceJail recomputes against current now', () => {
+  const jailedTs = 1798000000 - 5 * 86400;
+  const cachedNow = 1798000000;
+  const laterNow = cachedNow + 2 * 86400;
+  const raw = {
+    cur: { cybercrime: 200, criminaloffenses: 200 },
+    base: { cybercrime: 100, criminaloffenses: 100 },
+    pre: { cybercrime: 100, criminaloffenses: 100 },
+    jailedTimestamp: jailedTs,
+    nowSec: cachedNow,
+    version: 'v2',
+    hasV2: true,
+  };
+  const stale = Core.estimateWarrant(Object.assign({}, raw, { domStatus: 'Okay' }));
+  const fresh = Core.estimateFromRaw(raw, 'Okay', laterNow);
+  assert.ok(Math.abs(stale.daysSinceJail - 5) < 0.01);
+  assert.ok(Math.abs(fresh.daysSinceJail - 7) < 0.01);
+  assert.equal(Core.daysSinceJailNow(jailedTs, laterNow), fresh.daysSinceJail);
+});
+
+test('Fast Scan does not overwrite a Deep Check cache entry', () => {
+  const deep = { ts: 2, hasPre: true, hasSkills: true, raw: { skills: { arson: 40 } } };
+  const fast = { ts: 3, hasPre: false, hasSkills: false, raw: { skills: null } };
+  const kept = Core.mergeCacheEntry(deep, fast);
+  assert.equal(kept.hasSkills, true);
+  assert.equal(kept.raw.skills.arson, 40);
+  const upgraded = Core.mergeCacheEntry(fast, deep);
+  assert.equal(upgraded.hasSkills, true);
+});
+
+test('Moving the slider only filters rows and does not auto-deep hidden hits', () => {
+  const hit = {
+    id: '1', origIdx: 0, domStatus: 'Okay',
+    estimate: { status: 'ok', tier: 'worth', mid: 600000, hasSkills: false, hasPre: false },
+  };
+  const hiddenByOkay = {
+    id: '2', origIdx: 1, domStatus: 'Hospital',
+    estimate: { status: 'ok', tier: 'worth', mid: 800000, hasSkills: false, hasPre: false },
+  };
+  const band = { minWarrant: 500000, maxWarrant: 1000000, okayOnly: true, hideNotWorthIt: false, hideV1: false };
+  assert.equal(Core.shouldAutoDeepCheck(hit.estimate, { enabled: true, minWarrant: 500000, maxWarrant: 1000000 }), true);
+  assert.equal(Core.shouldAutoDeepCheckRow(hit, { enabled: true, minWarrant: 0, maxWarrant: Infinity, filterOpts: { minWarrant: 0, maxWarrant: Infinity } }), true);
+  assert.equal(Core.shouldAutoDeepCheckRow(hit, { enabled: true, minWarrant: 750000, maxWarrant: 2000000, filterOpts: { minWarrant: 750000, maxWarrant: 2000000 } }), false);
+  assert.equal(Core.rowPassesFilters(hiddenByOkay, band), false);
+  assert.equal(Core.shouldAutoDeepCheckRow(hiddenByOkay, { enabled: true, minWarrant: 500000, maxWarrant: 1000000, filterOpts: band }), false);
+  const filtered = Core.filterAndSortRows([hit, hiddenByOkay], band);
+  assert.deepEqual(filtered.visible.map((r) => r.id), ['1']);
+});
+
+test('Cross-tab rolling-minute limiter math and minimal-move DOM sort', () => {
+  const now = 1_000_000;
+  const stamps = [now - 59000, now - 30000, now - 1000];
+  const under = Core.rollingWindowState(stamps, now, 5, 60000);
+  assert.equal(under.allowed, true);
+  assert.equal(under.count, 3);
+  const full = Core.rollingWindowState(stamps, now, 3, 60000);
+  assert.equal(full.allowed, false);
+  assert.equal(full.waitMs, 1000);
+  const aged = Core.rollingWindowState([now - 60001, now - 10], now, 2, 60000);
+  assert.equal(aged.count, 1);
+  assert.equal(aged.allowed, true);
+
+  const moves = Core.minimalMovePlan(['a', 'b', 'c', 'd'], ['a', 'c', 'b', 'd']);
+  assert.deepEqual(moves.map((m) => m.id), ['c']);
+  assert.deepEqual(Core.minimalMovePlan(['a', 'b', 'c'], ['a', 'b', 'c']), []);
+  assert.deepEqual(Core.minimalMovePlan(['d', 'c', 'b', 'a'], ['a', 'b', 'c', 'd']).map((m) => m.id), ['a', 'b', 'c']);
+});
+
+// ---------- TWIN v1.4.0: Crimes 1.0 ----------
+test('v1 RESET when DOM status is Jail or Federal', () => {
+  const nowSec = 1798000000;
+  const jailedTs = nowSec - 20 * 86400;
+  const jail = Core.estimateWarrant({
+    cur: { jailed: 12 },
+    jailedTimestamp: jailedTs,
+    nowSec,
+    hasV2: false,
+    version: 'v1',
+    domStatus: 'Jail',
+  });
+  assert.equal(jail.version, 'v1');
+  assert.equal(jail.tier, 'reset');
+  assert.equal(jail.tierLabel, 'RESET');
+  assert.equal(jail.mid, 0);
+  assert.equal(jail.low, 0);
+  assert.equal(jail.high, 0);
+
+  const fed = Core.estimateWarrant({
+    cur: { jailed: 12 },
+    jailedTimestamp: jailedTs,
+    nowSec,
+    hasV2: false,
+    domStatus: 'Federal',
+  });
+  assert.equal(fed.tier, 'reset');
+  assert.equal(fed.mid, 0);
+});
+
+test('v1 recent jail (<2d) is RECENT JAIL with mid 0', () => {
+  const nowSec = 1798000000;
+  const est = Core.estimateWarrant({
+    cur: { jailed: 4 },
+    jailedTimestamp: nowSec - 1 * 86400,
+    nowSec,
+    hasV2: false,
+    version: 'v1',
+    domStatus: 'Okay',
+  });
+  assert.equal(est.version, 'v1');
+  assert.equal(est.tier, 'low');
+  assert.equal(est.tierLabel, 'RECENT JAIL');
+  assert.equal(est.mid, 0);
+  assert.ok(est.daysSinceJail < Core.V1_MIN_DAYS);
+});
+
+test('v1 prior values, range, High value tier, and C1.0 note', () => {
+  const nowSec = 1798000000;
+  const est = Core.estimateWarrant({
+    cur: { jailed: 40 },
+    jailedTimestamp: nowSec - 12 * 86400,
+    nowSec,
+    hasV2: false,
+    version: 'v1',
+    domStatus: 'Okay',
+  });
+  assert.equal(est.version, 'v1');
+  assert.equal(est.v1Prior, true);
+  assert.equal(est.mid, 2342926);
+  assert.equal(est.low, 1569760);
+  assert.equal(est.high, 4053268);
+  assert.equal(est.low, Math.round(est.mid * 0.67));
+  assert.equal(est.tier, 'high');
+  assert.equal(est.tierLabel, 'HIGH VALUE');
+  assert.ok(est.notes.some((n) => n.includes('Low confidence') && n.includes('Most Wanted')));
+  assert.equal(Core.v1PriorRange().mid, 2342926);
+});
+
+test('v1 cache re-estimate uses live now and live Jail status with no extra fields required', () => {
+  const jailedTs = 1798000000 - 5 * 86400;
+  const cachedNow = 1798000000;
+  const laterNow = cachedNow + 3 * 86400;
+  const raw = {
+    cur: { jailed: 9 },
+    base: null,
+    pre: null,
+    jailedTimestamp: jailedTs,
+    nowSec: cachedNow,
+    version: 'v1',
+    hasV2: false,
+    v1Crimes: null,
+  };
+  const stale = Core.estimateWarrant(Object.assign({}, raw, { domStatus: 'Okay' }));
+  const fresh = Core.estimateFromRaw(raw, 'Okay', laterNow);
+  assert.ok(Math.abs(stale.daysSinceJail - 5) < 0.01);
+  assert.ok(Math.abs(fresh.daysSinceJail - 8) < 0.01);
+  assert.equal(fresh.mid, Core.V1_PRIOR_MID);
+  const jailed = Core.estimateFromRaw(raw, 'Jail', laterNow);
+  assert.equal(jailed.tier, 'reset');
+  assert.equal(jailed.mid, 0);
+});
+
+test('v1 rows with a mid take part in warrant slider and warrant sort; Hide Crimes 1.0 still works', () => {
+  const v1 = Core.estimateWarrant({
+    cur: { jailed: 8 },
+    jailedTimestamp: 1798000000 - 10 * 86400,
+    nowSec: 1798000000,
+    hasV2: false,
+    version: 'v1',
+    domStatus: 'Okay',
+  });
+  const rows = [
+    { id: '1', origIdx: 0, domStatus: 'Okay', estimate: { status: 'ok', version: 'v2', tier: 'maybe', mid: 300000, daysSinceJail: 5, totalOffenses: 90 } },
+    { id: '2', origIdx: 1, domStatus: 'Okay', estimate: v1 },
+    { id: '3', origIdx: 2, domStatus: 'Okay', estimate: { status: 'ok', version: 'v2', tier: 'worth', mid: 1200000, daysSinceJail: 15, totalOffenses: 350 } },
+    { id: '4', origIdx: 3, domStatus: 'Okay', estimate: null },
+  ];
+  const sorted = Core.filterAndSortRows(rows, { sortBy: 'warrant_desc' });
+  assert.deepEqual(sorted.visible.map((r) => r.id), ['2', '3', '1', '4']);
+
+  const band = Core.filterAndSortRows(rows, { minWarrant: 2000000, maxWarrant: 3000000 });
+  assert.deepEqual(band.visible.map((r) => r.id), ['2', '4'], 'v1 prior mid sits in $2M–$3M; unscanned stays');
+
+  const hidden = Core.filterAndSortRows(rows, { hideV1: true, sortBy: 'warrant_desc' });
+  assert.deepEqual(hidden.visible.map((r) => r.id), ['3', '1', '4']);
+
+  const hideLow = Core.filterAndSortRows([
+    { id: 'r', origIdx: 0, domStatus: 'Okay', estimate: Core.estimateWarrant({ cur: { jailed: 1 }, jailedTimestamp: 1798000000 - 86400, nowSec: 1798000000, hasV2: false, version: 'v1', domStatus: 'Okay' }) },
+    { id: 'p', origIdx: 1, domStatus: 'Okay', estimate: v1 },
+  ], { hideNotWorthIt: true });
+  assert.deepEqual(hideLow.visible.map((r) => r.id), ['p']);
+});
+
+test('parseCrimesCat reads Crimes 1.0 lifetime category totals', () => {
+  const parsed = Core.parseCrimesCat({
+    personalstats: {
+      crimes: {
+        total: 7018,
+        sell_illegal_goods: 810,
+        theft: 5352,
+        auto_theft: 12,
+        drug_deals: 40,
+        computer: 501,
+        fraud: 93,
+        murder: 7,
+        other: 243,
+        organized_crimes: 18,
+        version: 'v1',
+      },
+    },
+  });
+  assert.equal(parsed.version, 'v1');
+  assert.equal(parsed.skills, null);
+  assert.equal(parsed.organizedCrimes, 18);
+  assert.equal(parsed.v1Crimes.total, 7018);
+  assert.equal(parsed.v1Crimes.sell_illegal_goods, 810);
+  assert.equal(parsed.v1Crimes.theft, 5352);
+  assert.equal(parsed.v1Crimes.auto_theft, 12);
+  assert.equal(parsed.v1Crimes.drug_deals, 40);
+  assert.equal(parsed.v1Crimes.computer, 501);
+  assert.equal(parsed.v1Crimes.fraud, 93);
+  assert.equal(parsed.v1Crimes.murder, 7);
+  assert.equal(parsed.v1Crimes.other, 243);
+  assert.equal(parsed.v1Crimes.organized_crimes, 18);
+
+  const v2 = Core.parseCrimesCat({
+    personalstats: {
+      crimes: {
+        version: 'v2',
+        skills: { arson: 40 },
+        offenses: { organized_crimes: 3, vandalism: 10 },
+      },
+    },
+  });
+  assert.equal(v2.version, 'v2');
+  assert.equal(v2.skills.arson, 40);
+  assert.equal(v2.organizedCrimes, 3);
+  assert.equal(v2.v1Crimes, null);
+
+  const withBreakdown = Core.estimateWarrant({
+    cur: { jailed: 8 },
+    jailedTimestamp: 1798000000 - 10 * 86400,
+    nowSec: 1798000000,
+    hasV2: false,
+    version: 'v1',
+    v1Crimes: parsed.v1Crimes,
+    organizedCrimes: parsed.organizedCrimes,
+    domStatus: 'Okay',
+  });
+  assert.equal(withBreakdown.totalOffenses, 7018);
+  assert.equal(withBreakdown.v1Crimes.computer, 501);
+  assert.equal(withBreakdown.mid, Core.V1_PRIOR_MID, 'lifetime crimes do not change the C1.0 prior');
+});
+
+test('v1 cache merge keeps a Deep Check cat=crimes breakdown over a later Fast Scan write', () => {
+  const deep = { ts: 2, hasPre: false, hasSkills: false, raw: { version: 'v1', hasV2: false, v1Crimes: { total: 10 } } };
+  const fast = { ts: 3, hasPre: false, hasSkills: false, raw: { version: 'v1', hasV2: false, v1Crimes: null } };
+  const kept = Core.mergeCacheEntry(deep, fast);
+  assert.equal(kept.raw.v1Crimes.total, 10);
+});
+
+// ---------- TWIN v1.4.0: Auto-scan ----------
+test('Auto-scan starts on attach when enabled and keyed', () => {
+  const decision = Core.autoScanOnAttach({
+    isUserList: true,
+    autoScan: true,
+    hasKey: true,
+    hidden: false,
+    autoStoppedForView: false,
+    scanning: false,
+  });
+  assert.equal(decision.start, true);
+  assert.equal(decision.pending, false);
+  assert.equal(Core.autoScanCanStart({ isUserList: true, autoScan: true, hasKey: true, hidden: false }), true);
+  assert.ok(Core.AUTO_SCAN_DEBOUNCE_MS >= 600 && Core.AUTO_SCAN_DEBOUNCE_MS <= 800);
+});
+
+test('Auto-scan does not start when disabled, unkeyed, hidden, or off the User List', () => {
+  assert.equal(Core.autoScanOnAttach({ isUserList: true, autoScan: false, hasKey: true, hidden: false }).start, false);
+  assert.equal(Core.autoScanOnAttach({ isUserList: true, autoScan: false, hasKey: true, hidden: false }).reason, 'disabled');
+  assert.equal(Core.autoScanOnAttach({ isUserList: true, autoScan: true, hasKey: false, hidden: false }).start, false);
+  assert.equal(Core.autoScanOnAttach({ isUserList: true, autoScan: true, hasKey: false, hidden: false }).reason, 'unkeyed');
+  const hidden = Core.autoScanOnAttach({ isUserList: true, autoScan: true, hasKey: true, hidden: true });
+  assert.equal(hidden.start, false);
+  assert.equal(hidden.pending, true);
+  assert.equal(Core.autoScanOnAttach({ isUserList: false, autoScan: true, hasKey: true, hidden: false }).start, false);
+  assert.equal(Core.apiRequestAllowed({ hidden: true }), false);
+  assert.equal(Core.apiRequestAllowed({ hidden: false }), true);
+});
+
+test('Hidden tab pauses auto work and visible resumes or starts the pending scan', () => {
+  const hidden = Core.autoScanOnVisibility(true, {
+    isUserList: true,
+    autoScan: true,
+    hasKey: true,
+    scanning: true,
+    pending: false,
+  });
+  assert.equal(hidden.autoPausedByHidden, true);
+  assert.equal(hidden.pending, true);
+  assert.equal(Core.scanWorkPaused({ paused: false, autoPausedByHidden: true, hidden: true }), true);
+  assert.equal(Core.autoScanProgressPrefix({ scanning: true, hidden: true, autoStarted: true }), 'Paused (tab in background)');
+
+  const visibleResume = Core.autoScanOnVisibility(false, {
+    isUserList: true,
+    autoScan: true,
+    hasKey: true,
+    scanning: true,
+    pending: true,
+  });
+  assert.equal(visibleResume.autoPausedByHidden, false);
+  assert.equal(visibleResume.resume, true);
+  assert.equal(Core.scanWorkPaused({ paused: false, autoPausedByHidden: false, hidden: false }), false);
+
+  const visibleStart = Core.autoScanOnVisibility(false, {
+    isUserList: true,
+    autoScan: true,
+    hasKey: true,
+    scanning: false,
+    pending: true,
+    autoStoppedForView: false,
+  });
+  assert.equal(visibleStart.startPending, true);
+  assert.equal(Core.autoScanProgressPrefix({ scanning: true, autoStarted: true, hidden: false }), 'Auto-scanning');
+  assert.equal(Core.autoScanProgressPrefix({ scanning: true, autoStarted: false, hidden: false }), 'Scanning');
+});
+
+test('Stop blocks Auto-scan restart until Scan Visible or a new list', () => {
+  const stopped = Core.autoScanOnStop();
+  assert.equal(stopped.autoStoppedForView, true);
+  assert.equal(Core.autoScanCanStart({
+    isUserList: true, autoScan: true, hasKey: true, hidden: false, autoStoppedForView: true,
+  }), false);
+  assert.equal(Core.autoScanOnAttach({
+    isUserList: true, autoScan: true, hasKey: true, hidden: false, autoStoppedForView: true,
+  }).reason, 'stopped');
+
+  const manual = Core.autoScanOnManualScan();
+  assert.equal(manual.autoStoppedForView, false);
+  assert.equal(Core.autoScanCanStart({
+    isUserList: true, autoScan: true, hasKey: true, hidden: false, autoStoppedForView: manual.autoStoppedForView,
+  }), true);
+
+  const nextList = Core.autoScanOnListChange(['1', '2'], ['3', '4'], false);
+  assert.equal(nextList.retrigger, true);
+  assert.equal(nextList.autoStoppedForView, false);
+});
+
+test("TWIN's own re-sort does not retrigger Auto-scan", () => {
+  const same = Core.autoScanOnListChange(['10', '11', '12'], ['12', '10', '11'], false);
+  assert.equal(same.retrigger, false, 'reordering the same IDs is not a new list');
+  const ownDom = Core.autoScanOnListChange(['10', '11'], ['10', '11', '99'], true);
+  assert.equal(ownDom.retrigger, false, 'applyingDom mutations are ignored');
+  assert.equal(Core.playerIdSetChanged(['10', '11'], ['11', '10']), false);
+  assert.equal(Core.playerIdSetChanged(['10', '11'], ['10', '12']), true);
+});
+
+test('Turning Auto-scan off stops an auto-started scan and starts nothing new', () => {
+  const off = Core.autoScanOnToggle(false, { autoStarted: true, scanning: true, deepRunning: false });
+  assert.equal(off.autoScan, false);
+  assert.equal(off.stopAutoStarted, true);
+  const manual = Core.autoScanOnToggle(false, { autoStarted: false, scanning: true });
+  assert.equal(manual.stopAutoStarted, false);
+  assert.equal(Core.autoScanOnAttach({ isUserList: true, autoScan: false, hasKey: true, hidden: false }).start, false);
+});
+
+// ---------- TWIN v1.6.0: Feedback mail & Copy Diagnostics ----------
+test('Feedback opens Torn mail compose to OGChigs [2133812]', () => {
+  assert.equal(Core.VERSION, '1.6.0');
+  assert.equal(Core.FEEDBACK_XID, '2133812');
+  assert.equal(Core.FEEDBACK_URL, 'https://www.torn.com/messages.php#/p=compose&XID=2133812');
+
+  const src = fs.readFileSync(new URL('../twin.user.js', import.meta.url), 'utf8');
+  assert.match(src, /@version\s+1\.6\.0/);
+  assert.match(src, /class="twin-btn twin-btn-sm twin-feedback"/);
+  assert.match(src, /href="' \+ Core\.FEEDBACK_URL \+ '" target="_blank" rel="noopener noreferrer"/);
+  assert.match(src, /Diag copied!/);
+  assert.match(src, /id="twin-filters-btn"/);
+  assert.match(src, /Hide Traveling \/ Abroad/);
+  assert.match(src, /Time since last jail/);
+  assert.match(src, /id="twin-min-days-jail"/);
+  assert.equal(src.includes('github.com/ogchigs/torn-scripts/issues/new'), false);
+});
+
+test('Diagnostics JSON includes the required structure and fields', () => {
+  assert.equal(Core.VERSION, '1.6.0');
+  assert.equal(Core.FEEDBACK_URL, 'https://www.torn.com/messages.php#/p=compose&XID=2133812');
+
+  const json = Core.formatDiagnosticsJson({
+    timestamp: '2026-12-22T18:00:00.000Z',
+    env: {
+      page: '/page.php?sid=UserList&sid=UserList',
+      viewport: '390x844',
+      userAgent: 'TestAgent',
+      isPDA: true,
+      storageBackend: 'GM',
+      hasApiKey: true,
+    },
+    settings: {
+      fastScan: true,
+      autoScan: true,
+      autoDeepCheck: true,
+      reqPerMin: 45,
+      cacheHours: 6,
+      fastSkipRecentJail: false,
+      okayOnly: true,
+      hideNotWorthIt: false,
+      hideV1: true,
+      hideTraveling: true,
+      minDaysSinceJail: '7',
+      sortBy: 'warrant_desc',
+      sliderRange: { minWarrant: 500000, maxWarrant: 1000000 },
+    },
+    dom: {
+      listFound: true,
+      rowCount: 6,
+      visibleCount: 4,
+      hiddenCount: 2,
+      statusCounts: { Okay: 4, Jail: 1, Hospital: 1 },
+      sampleRowClasses: ['li', 'user-info-row'],
+    },
+    scan: {
+      scanning: false,
+      paused: false,
+      autoStoppedForView: false,
+      autoPausedByHidden: false,
+      deepRunning: false,
+      cacheSize: 3,
+      cacheHits: 1,
+      savedCount: 2,
+      rateWindowUsed: 8,
+    },
+    recentErrors: [{ time: '2026-12-22T17:59:00.000Z', source: 'scan', code: '5', message: 'Too many requests' }],
+  });
+
+  const obj = JSON.parse(json);
+  assert.equal(obj.script, 'TWIN');
+  assert.equal(obj.version, '1.6.0');
+  assert.equal(obj.timestamp, '2026-12-22T18:00:00.000Z');
+  assert.equal(obj.env.page, '/page.php?sid=UserList&sid=UserList');
+  assert.equal(obj.env.viewport, '390x844');
+  assert.equal(obj.env.userAgent, 'TestAgent');
+  assert.equal(obj.env.isPDA, true);
+  assert.equal(obj.env.storageBackend, 'GM');
+  assert.equal(obj.env.hasApiKey, true);
+  assert.equal(obj.settings.fastScan, true);
+  assert.equal(obj.settings.autoScan, true);
+  assert.equal(obj.settings.autoDeepCheck, true);
+  assert.equal(obj.settings.reqPerMin, 45);
+  assert.equal(obj.settings.cacheHours, 6);
+  assert.equal(obj.settings.fastSkipRecentJail, false);
+  assert.equal(obj.settings.okayOnly, true);
+  assert.equal(obj.settings.hideNotWorthIt, false);
+  assert.equal(obj.settings.hideV1, true);
+  assert.equal(obj.settings.hideTraveling, true);
+  assert.equal(obj.settings.minDaysSinceJail, '7');
+  assert.equal(obj.settings.sortBy, 'warrant_desc');
+  assert.equal(obj.settings.sliderRange.minWarrant, 500000);
+  assert.equal(obj.settings.sliderRange.maxWarrant, 1000000);
+  assert.equal(obj.dom.listFound, true);
+  assert.equal(obj.dom.rowCount, 6);
+  assert.equal(obj.dom.visibleCount, 4);
+  assert.equal(obj.dom.hiddenCount, 2);
+  assert.deepEqual(obj.dom.statusCounts, { Okay: 4, Jail: 1, Hospital: 1 });
+  assert.deepEqual(obj.dom.sampleRowClasses, ['li', 'user-info-row']);
+  assert.equal(obj.scan.scanning, false);
+  assert.equal(obj.scan.cacheSize, 3);
+  assert.equal(obj.scan.cacheHits, 1);
+  assert.equal(obj.scan.savedCount, 2);
+  assert.equal(obj.scan.rateWindowUsed, 8);
+  assert.equal(obj.recentErrors.length, 1);
+  assert.equal(obj.recentErrors[0].source, 'scan');
+  assert.equal(Object.prototype.hasOwnProperty.call(obj, 'apiKey'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(obj.env, 'apiKey'), false);
+
+  const anyRange = JSON.parse(Core.formatDiagnosticsJson({
+    settings: { sliderRange: { minWarrant: 0, maxWarrant: Infinity } },
+  }));
+  assert.equal(anyRange.settings.sliderRange.maxWarrant, null);
+  assert.equal(Core.sanitizePageLocation('/page.php', '?sid=UserList&key=SHOULDSTRIP&foo=1'), '/page.php?sid=UserList&foo=1');
+});
+
+test('Diagnostics ring buffer caps at 10 entries and keeps the newest', () => {
+  const ring = Core.createDiagRing();
+  assert.equal(Core.DIAG_RING_MAX, 10);
+  for (let i = 1; i <= 12; i++) {
+    ring.push({ time: 't' + i, source: 'test', code: String(i), message: 'm' + i });
+  }
+  const list = ring.list();
+  assert.equal(ring.size(), 10);
+  assert.equal(list.length, 10);
+  assert.equal(list[0].message, 'm3');
+  assert.equal(list[0].code, '3');
+  assert.equal(list[9].message, 'm12');
+  assert.equal(list[9].code, '12');
+
+  const built = Core.buildDiagnostics({ recentErrors: list.concat([{ time: 't13', source: 'x', code: '13', message: 'm13' }]) });
+  assert.equal(built.recentErrors.length, 10);
+  assert.equal(built.recentErrors[0].message, 'm4');
+  assert.equal(built.recentErrors[9].message, 'm13');
+});
+
+test('Diagnostics scrubber removes API key, key= query, and Authorization ApiKey tokens', () => {
+  const key = 'AbCdEfGhIjKlMnOp';
+  const samples = [
+    'request failed with key ' + key,
+    'https://api.torn.com/user/1?selections=basic&key=' + key,
+    'Authorization: ApiKey ' + key,
+    'header ApiKey ' + key + ' rejected',
+  ];
+  for (const sample of samples) {
+    const cleaned = Core.sanitizeDiagnosticsText(sample, key);
+    assert.equal(cleaned.includes(key), false, 'scrubbed text still contained the key: ' + cleaned);
+  }
+
+  const nested = Core.sanitizeDiagnosticsText({
+    url: 'https://api.torn.com/v2/user/1?key=' + key,
+    headers: { Authorization: 'ApiKey ' + key },
+    nested: ['failed ' + key],
+  }, key);
+  const nestedJson = JSON.stringify(nested);
+  assert.equal(nestedJson.includes(key), false);
+
+  const json = Core.formatDiagnosticsJson({
+    env: {
+      page: '/page.php?sid=UserList&key=' + key,
+      viewport: '800x600',
+      userAgent: 'UA ' + key,
+      isPDA: false,
+      storageBackend: 'localStorage',
+      hasApiKey: true,
+    },
+    recentErrors: [{
+      time: '2026-12-22T18:00:00.000Z',
+      source: 'api',
+      code: '2',
+      message: 'Authorization: ApiKey ' + key + ' rejected for ?key=' + key,
+    }],
+  }, key);
+  assert.equal(json.includes(key), false, 'diagnostics JSON leaked the API key');
+  const obj = JSON.parse(json);
+  assert.equal(obj.env.hasApiKey, true);
+  assert.equal(obj.env.page.includes('key='), false);
+  assert.equal(obj.recentErrors[0].message.includes(key), false);
+  assert.match(obj.recentErrors[0].message, /ApiKey/);
+});
+
+// ---------- TWIN v1.5.0: User List sort stability ----------
+test('Player-only DOM reorder ignores interleaved non-player children and is idempotent', () => {
+  const start = [
+    { id: null, kind: 'clear' },
+    { id: '1', kind: 'player' },
+    { id: null, kind: 'spacer' },
+    { id: '2', kind: 'player' },
+    { id: '3', kind: 'player' },
+    { id: null, kind: 'ad' },
+  ];
+  const desired = ['3', '1', '2'];
+  const first = Core.reorderPlayerNodes(start, desired);
+  assert.deepEqual(Core.playerIdsFromNodes(first.nodes), desired);
+  assert.ok(first.moves > 0);
+  assert.equal(first.nodes[0].kind, 'clear');
+  assert.equal(first.nodes.filter((n) => !n.id).map((n) => n.kind).join(','), 'clear,spacer,ad');
+
+  const second = Core.reorderPlayerNodes(first.nodes, desired);
+  assert.equal(second.moves, 0, 'repeat reorder must make 0 DOM moves');
+  assert.deepEqual(Core.playerIdsFromNodes(second.nodes), desired);
+  assert.deepEqual(second.nodes.map((n) => n.kind), first.nodes.map((n) => n.kind));
+
+  const already = Core.reorderPlayerNodes(
+    [{ id: '3' }, { id: null, kind: 'clear' }, { id: '1' }, { id: '2' }],
+    desired
+  );
+  assert.equal(already.moves, 0);
+});
+
+test('Sort stays stable for tied Crimes 1.0, unscanned rows, and mixed tiers', () => {
+  const v1 = {
+    status: 'ok',
+    version: 'v1',
+    v1Prior: true,
+    tier: 'high',
+    mid: 2342926,
+    daysSinceJail: 12,
+    totalOffenses: 0,
+  };
+  const rows = [
+    { id: '30', origIdx: 2, domStatus: 'Okay', estimate: Object.assign({}, v1) },
+    { id: '10', origIdx: 0, domStatus: 'Okay', estimate: Object.assign({}, v1) },
+    { id: '20', origIdx: 1, domStatus: 'Okay', estimate: null },
+    { id: '40', origIdx: 3, domStatus: 'Okay', estimate: null },
+    { id: '50', origIdx: 4, domStatus: 'Jail', estimate: { status: 'ok', tier: 'reset', mid: 0, daysSinceJail: 1, totalOffenses: 10 } },
+    { id: '60', origIdx: 5, domStatus: 'Okay', estimate: { status: 'ok', version: 'v1', tier: 'low', mid: 0, daysSinceJail: 1, totalOffenses: 0 } },
+    { id: '70', origIdx: 6, domStatus: 'Okay', estimate: { status: 'ok', version: 'v2', tier: 'worth', mid: 800000, daysSinceJail: 9, totalOffenses: 40 } },
+  ];
+
+  const modes = ['original', 'warrant_desc', 'warrant_asc', 'days_desc', 'offenses_desc'];
+  for (const sortBy of modes) {
+    const first = Core.filterAndSortRows(rows, { sortBy });
+    const firstIds = first.visible.concat(first.hidden).map((r) => r.id);
+    for (let i = 0; i < 5; i++) {
+      const again = Core.filterAndSortRows(rows.slice().reverse(), { sortBy });
+      assert.deepEqual(again.visible.concat(again.hidden).map((r) => r.id), firstIds, sortBy + ' must be deterministic');
+    }
+  }
+
+  const warrant = Core.filterAndSortRows(rows, { sortBy: 'warrant_desc' });
+  assert.deepEqual(warrant.visible.map((r) => r.id), ['10', '30', '70', '50', '60', '20', '40']);
+  assert.deepEqual(warrant.hidden.map((r) => r.id), []);
+
+  const original = Core.filterAndSortRows(rows, { sortBy: 'original' });
+  assert.deepEqual(original.visible.map((r) => r.id), ['10', '20', '30', '40', '50', '60', '70']);
+
+  const tiedOrig = Core.filterAndSortRows([
+    { id: '9', origIdx: 1, estimate: Object.assign({}, v1) },
+    { id: '8', origIdx: 1, estimate: Object.assign({}, v1) },
+  ], { sortBy: 'warrant_desc' });
+  assert.deepEqual(tiedOrig.visible.map((r) => r.id), ['8', '9'], 'id is the final tiebreaker');
+});
+
+for (const t of queuedTests) {
+  await t.fn();
+  passed++;
+  console.log('PASS:', t.name);
+}
+
+console.log(`\nAll ${passed} test suites passed!`);

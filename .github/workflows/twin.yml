@@ -1,0 +1,26 @@
+name: TWIN tests
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'twin.user.js'
+      - 'twin/**'
+      - '.github/workflows/twin.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Syntax check and Core unit tests
+        run: |
+          node --check twin.user.js
+          node twin/test-model.mjs
