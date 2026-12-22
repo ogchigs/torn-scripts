@@ -1786,6 +1786,7 @@ test('v1.8.0: hide under 85 crimes in 7 days uses the snapshot timestamp and kee
     offenses7d: 100,
     offenses7dNow: 500,
     offenses7dSnapshotTs: snapTs,
+    offenses7dFetchedAt: nowSec,
   };
   assert.equal(Core.recentCrimesNeedsRefresh(freshCache, nowSec), false);
   assert.equal(Core.recentCrimesNeedsRefresh(Object.assign({}, freshCache, { cur: { criminaloffenses: 520 } }), nowSec), true);
@@ -1800,6 +1801,30 @@ test('v1.8.0: hide under 85 crimes in 7 days uses the snapshot timestamp and kee
   }, 'Okay', nowSec);
   assert.equal(fromOld.offenses7d, null);
   assert.equal(Core.passesRecentCrimesFilter({ estimate: fromOld }, true), true);
+
+  const olderTs = nowSec - Math.round(8.95 * 86400);
+  const older = { count: 400, timestamp: olderTs };
+  assert.equal(Core.recentCrimesDelta(418, older, nowSec), 18);
+  assert.equal(Core.passesRecentCrimesFilter({
+    estimate: { status: 'ok', tier: 'worth', mid: 800000, version: 'v2', offenses7d: 18 },
+  }, true), false);
+  assert.equal(Core.recentCrimesDelta(485, older, nowSec), null);
+  assert.equal(Core.passesRecentCrimesFilter({
+    estimate: { status: 'ok', tier: 'worth', mid: 800000, version: 'v2', offenses7d: null },
+  }, true), true);
+
+  const olderLookup = {
+    cur: { criminaloffenses: 418 },
+    hasV2: true,
+    version: 'v2',
+    offenses7d: 18,
+    offenses7dNow: 418,
+    offenses7dSnapshotTs: olderTs,
+    offenses7dFetchedAt: nowSec,
+  };
+  assert.equal(Core.recentCrimesNeedsRefresh(olderLookup, nowSec), false);
+  assert.equal(Core.recentCrimesNeedsRefresh(olderLookup, nowSec + 3600), false);
+  assert.equal(Core.recentCrimesNeedsRefresh(olderLookup, nowSec + 86400), true);
 });
 
 

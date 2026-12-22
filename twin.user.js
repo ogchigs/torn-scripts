@@ -1292,19 +1292,21 @@
       if (!snapshot || snapshot.count == null || snapshot.timestamp == null) return null;
       const now = nowSec != null ? Number(nowSec) : Math.floor(Date.now() / 1000);
       const age = now - Number(snapshot.timestamp);
-      if (!Number.isFinite(age) || age < RECENT_CRIMES_MIN_AGE_SEC || age > RECENT_CRIMES_MAX_AGE_SEC) return null;
+      if (!Number.isFinite(age) || age < RECENT_CRIMES_MIN_AGE_SEC) return null;
       const delta = Number(nowCount) - Number(snapshot.count);
       if (!Number.isFinite(delta) || delta < 0) return null;
+      // A longer window can only overstate the 7-day rise. Under 85 still hides.
+      // 85 or more over more than 8 days does not prove the 7-day rise.
+      if (age > RECENT_CRIMES_MAX_AGE_SEC && delta >= RECENT_CRIMES_MIN) return null;
       return delta;
     }
 
     function recentCrimesNeedsRefresh(raw, nowSec) {
       if (!raw || raw.hasV2 === false || raw.version === 'v1') return false;
       const now = nowSec != null ? Number(nowSec) : Math.floor(Date.now() / 1000);
-      if (raw.offenses7d == null || raw.offenses7dSnapshotTs == null) return true;
-      const wantDay = utcDateKey(recentCrimesRequestTimestamp(now));
-      const snapDay = utcDateKey(raw.offenses7dSnapshotTs);
-      if (!wantDay || !snapDay || wantDay !== snapDay) return true;
+      const lookupDay = utcDateKey(raw.offenses7dFetchedAt);
+      const today = utcDateKey(now);
+      if (!lookupDay || !today || lookupDay !== today) return true;
       const curCount = raw.cur && raw.cur.criminaloffenses;
       if (curCount == null || raw.offenses7dNow == null || Number(curCount) !== Number(raw.offenses7dNow)) return true;
       return false;
@@ -2930,10 +2932,9 @@
       const resp = await apiQueue.fetchTorn('/v2/user/' + id + '/personalstats?stat=' + Core.STAT_LIST + '&timestamp=' + ts);
       const snapshot = Core.parseRecentCrimesSnapshot(resp);
       const delta = Core.recentCrimesDelta(nowCount, snapshot, nowSec);
-      if (delta == null || !snapshot) return empty;
       return {
         offenses7d: delta,
-        offenses7dSnapshotTs: snapshot.timestamp,
+        offenses7dSnapshotTs: snapshot ? snapshot.timestamp : null,
         offenses7dNow: Number(nowCount),
         offenses7dFetchedAt: nowSec,
       };
@@ -2949,17 +2950,6 @@
     if (!entry || !entry.raw || entry.raw.hasV2 === false || entry.raw.version === 'v1') return;
     const at = nowSec != null ? nowSec : liveNowSec();
     const recent = await fetchRecentCrimesSnapshot(id, entry.raw.cur, at);
-    if (recent.offenses7d == null) {
-      if (!Core.recentCrimesNeedsRefresh(entry.raw, at)) return;
-      const raw = Object.assign({}, entry.raw, {
-        offenses7d: null,
-        offenses7dSnapshotTs: null,
-        offenses7dNow: null,
-        offenses7dFetchedAt: null,
-      });
-      setCachedEntry(id, { hasPre: !!entry.hasPre, hasSkills: !!entry.hasSkills, raw });
-      return;
-    }
     const raw = Object.assign({}, entry.raw, recent);
     setCachedEntry(id, { hasPre: !!entry.hasPre, hasSkills: !!entry.hasSkills, raw });
   }
