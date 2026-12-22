@@ -79,7 +79,7 @@ test('Ken (2133812) live snapshot matches profit-model.md worked example', () =>
 });
 
 // 3. Skill tiebreaker: Graffiti vs Arson (Vandalism)
-test('Skill tiebreaker lowers Vandalism when Arson <= 5 (Graffiti)', () => {
+test('Skill tiebreaker leaves Graffiti vandalism out of the warrant when Arson <= 5', () => {
   const base = { vandalism: 1000, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 1000 };
   const cur = { vandalism: 1300, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 1300 };
   const nowSec = 1798000000;
@@ -87,12 +87,17 @@ test('Skill tiebreaker lowers Vandalism when Arson <= 5 (Graffiti)', () => {
 
   const noSkill = Core.estimateWarrant({ cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, skills: null, version: 'v2' });
   const graffiti = Core.estimateWarrant({ cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, skills: { arson: 2, graffiti: 100 }, version: 'v2' });
+  const missingArson = Core.estimateWarrant({ cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, skills: { graffiti: 100 }, version: 'v2' });
+  const arson = Core.estimateWarrant({ cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, skills: { arson: 6, graffiti: 100 }, version: 'v2' });
 
-  // 300 * 15875 * 0.2 = 952,500 vs 300 * 1500 * 0.2 = 90,000
+  // 300 * 15875 * 0.2 = 952,500. Missing skills are not treated as graffiti.
   assert.equal(noSkill.mid, 952500);
-  assert.equal(graffiti.mid, 90000);
-  assert.ok(graffiti.notes.some((n) => n.includes('Graffiti')));
+  assert.equal(missingArson.mid, 952500);
+  assert.equal(graffiti.mid, 0);
   assert.equal(graffiti.tier, 'low');
+  assert.ok(graffiti.notes.some((n) => n.includes('Graffiti')));
+  assert.equal(arson.mid, 952500);
+  assert.equal(Core.VANDALISM_GRAFFITI_WEIGHT, 0);
 });
 
 // 4. Skill tiebreaker: Forgery vs Bootlegging (Counterfeiting)
@@ -301,8 +306,8 @@ test('Slider scale includes $500k, $750k, $1M, $2M and labels read correctly', (
 
 
 // ---------- TWIN v1.2.0 ----------
-test('TWIN version is 1.7.0', () => {
-  assert.equal(Core.VERSION, '1.7.0');
+test('TWIN version is 1.7.1', () => {
+  assert.equal(Core.VERSION, '1.7.1');
 });
 test('mergeSettings defaults autoScan on and keeps an explicit off', () => {
   assert.equal(Core.mergeSettings(null).autoScan, true);
@@ -447,8 +452,10 @@ test('minDaysSinceJail filters scanned players and keeps unscanned rows visible'
   assert.equal(Core.passesMinDaysSinceJail(rows[6], '90'), true, 'never-jailed pass day minimums');
   assert.equal(Core.passesMinDaysSinceJail(rows[7], '2'), false, 'currently jailed fail day minimums');
   assert.equal(Core.passesMinDaysSinceJail(rows[8], 'never'), true, 'unscanned stay visible');
-  assert.equal(Core.countActiveUserListFilters({ hideTraveling: true }), 1);
-  assert.equal(Core.countActiveUserListFilters({ hideTraveling: true, okayOnly: true, minDaysSinceJail: '7' }), 3);
+  assert.equal(Core.countActiveUserListFilters({ hideTraveling: true, hideRecentArrests: false, hideInactive30d: false }), 1);
+  assert.equal(Core.countActiveUserListFilters({ hideTraveling: true, hideRecentArrests: false, hideInactive30d: false, okayOnly: true, minDaysSinceJail: '7' }), 3);
+  assert.equal(Core.countActiveUserListFilters({ hideTraveling: false, hideRecentArrests: true, hideInactive30d: false }), 1);
+  assert.equal(Core.countActiveUserListFilters({ hideTraveling: false, hideRecentArrests: false, hideInactive30d: true }), 1);
 
   const diag = JSON.parse(Core.formatDiagnosticsJson({ settings: { minDaysSinceJail: '14' } }));
   assert.equal(diag.settings.minDaysSinceJail, '14');
@@ -498,6 +505,7 @@ test('Skill tiebreaker can drop an auto-deep-checked hit out of the slider range
   const band = { minWarrant: 500000, maxWarrant: 1000000 };
   assert.equal(Core.shouldAutoDeepCheck(fastEst, Object.assign({ enabled: true }, band)), true);
   const deepEst = Core.estimateWarrant({ cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, skills: { arson: 2, graffiti: 90 }, version: 'v2' });
+  assert.equal(deepEst.mid, 0, 'Graffiti-only vandalism is left out of the warrant');
   assert.ok(deepEst.mid < 500000, 'Graffiti-only vandalism drops below $500k');
   const rows = [{ id: '1', origIdx: 0, domStatus: 'Okay', estimate: deepEst }];
   assert.deepEqual(Core.filterAndSortRows(rows, band).visible.map((r) => r.id), [], 'row drops out of range after deep check');
@@ -879,6 +887,64 @@ test('parseCrimesCat reads Crimes 1.0 lifetime category totals', () => {
   assert.equal(withBreakdown.mid, Core.V1_PRIOR_MID, 'lifetime crimes do not change the C1.0 prior');
 });
 
+test('Crimes 1.0 zero lifetime crimes is $0, missing records keep the prior, and old caches must reload the total', () => {
+  const nowSec = 1798000000;
+  const base = {
+    cur: { jailed: 0 },
+    jailedTimestamp: 0,
+    nowSec,
+    hasV2: false,
+    version: 'v1',
+    domStatus: 'Okay',
+  };
+
+  const zero = Core.estimateWarrant(Object.assign({}, base, {
+    v1Crimes: { total: 0, totalKnown: true },
+  }));
+  assert.equal(zero.mid, 0);
+  assert.equal(zero.low, 0);
+  assert.equal(zero.high, 0);
+  assert.equal(zero.v1Prior, false);
+  assert.equal(zero.v1NoCrimes, true);
+  assert.equal(zero.totalOffenses, 0);
+  assert.equal(zero.tier, 'low');
+  assert.ok(zero.notes.some((n) => /no crimes/i.test(n) && /no warrant/i.test(n)));
+
+  const missing = Core.estimateWarrant(Object.assign({}, base, { v1Crimes: null }));
+  assert.equal(missing.mid, Core.V1_PRIOR_MID);
+  assert.equal(missing.v1Prior, true);
+  assert.equal(missing.v1NoCrimes, false);
+
+  const unreadable = Core.estimateWarrant(Object.assign({}, base, {
+    v1Crimes: { theft: 0, total: 'nope' },
+  }));
+  assert.equal(unreadable.mid, Core.V1_PRIOR_MID);
+  assert.equal(Core.readableV1CrimeTotal({ theft: 4 }), null);
+  assert.equal(Core.parseCriminalRecordTotal({ criminalrecord: { version: 'v1' } }), null);
+  assert.equal(Core.parseCriminalRecordTotal({ criminalrecord: { total: 0, version: 'v1' } }), 0);
+
+  const withCrimes = Core.estimateWarrant(Object.assign({}, base, {
+    v1Crimes: { total: 23662, totalKnown: true },
+  }));
+  assert.equal(withCrimes.mid, Core.V1_PRIOR_MID);
+  assert.equal(withCrimes.v1Prior, true);
+  assert.equal(withCrimes.totalOffenses, 23662);
+
+  const rows = [
+    { id: 'valuable', origIdx: 0, domStatus: 'Okay', estimate: withCrimes },
+    { id: 'zero', origIdx: 1, domStatus: 'Okay', estimate: zero },
+  ];
+  const sorted = Core.filterAndSortRows(rows, { sortBy: 'warrant_desc', hideTraveling: false, hideInactive30d: false });
+  assert.deepEqual(sorted.visible.map((r) => r.id), ['valuable', 'zero']);
+  const ranged = Core.filterAndSortRows(rows, { minWarrant: 100000, hideTraveling: false, hideInactive30d: false });
+  assert.deepEqual(ranged.visible.map((r) => r.id), ['valuable'], 'existing warrant filter hides the $0 estimate');
+  const unfiltered = Core.filterAndSortRows(rows, { hideTraveling: false, hideInactive30d: false, hideNotWorthIt: false });
+  assert.equal(unfiltered.visible.length, 2, 'zero-crime rows stay visible unless an existing value filter hides them');
+
+  assert.equal(Core.v1CacheHasReadableCrimeTotal({ version: 'v1', hasV2: false, v1Crimes: null }), false);
+  assert.equal(Core.v1CacheHasReadableCrimeTotal({ version: 'v1', v1Crimes: { total: 0, totalKnown: true } }), true);
+});
+
 test('v1 cache merge keeps a Deep Check cat=crimes breakdown over a later Fast Scan write', () => {
   const deep = { ts: 2, hasPre: false, hasSkills: false, raw: { version: 'v1', hasV2: false, v1Crimes: { total: 10 } } };
   const fast = { ts: 3, hasPre: false, hasSkills: false, raw: { version: 'v1', hasV2: false, v1Crimes: null } };
@@ -993,12 +1059,12 @@ test('Turning Auto-scan off stops an auto-started scan and starts nothing new', 
 
 // ---------- TWIN v1.6.0: Feedback mail & Copy Diagnostics ----------
 test('Feedback opens Torn mail compose to OGChigs [2133812]', () => {
-  assert.equal(Core.VERSION, '1.7.0');
+  assert.equal(Core.VERSION, '1.7.1');
   assert.equal(Core.FEEDBACK_XID, '2133812');
   assert.equal(Core.FEEDBACK_URL, 'https://www.torn.com/messages.php#/p=compose&XID=2133812');
 
   const src = fs.readFileSync(new URL('../twin.user.js', import.meta.url), 'utf8');
-  assert.match(src, /@version\s+1\.7\.0/);
+  assert.match(src, /@version\s+1\.7\.1/);
   assert.match(src, /@updateURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/twin\.user\.js/);
   assert.match(src, /@downloadURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/twin\.user\.js/);
   assert.match(src, /class="twin-btn twin-btn-sm twin-feedback"/);
@@ -1012,7 +1078,7 @@ test('Feedback opens Torn mail compose to OGChigs [2133812]', () => {
 });
 
 test('Diagnostics JSON includes the required structure and fields', () => {
-  assert.equal(Core.VERSION, '1.7.0');
+  assert.equal(Core.VERSION, '1.7.1');
   assert.equal(Core.FEEDBACK_URL, 'https://www.torn.com/messages.php#/p=compose&XID=2133812');
 
   const json = Core.formatDiagnosticsJson({
@@ -1064,7 +1130,7 @@ test('Diagnostics JSON includes the required structure and fields', () => {
 
   const obj = JSON.parse(json);
   assert.equal(obj.script, 'TWIN');
-  assert.equal(obj.version, '1.7.0');
+  assert.equal(obj.version, '1.7.1');
   assert.equal(obj.timestamp, '2026-12-22T18:00:00.000Z');
   assert.equal(obj.env.page, '/page.php?sid=UserList&sid=UserList');
   assert.equal(obj.env.viewport, '390x844');
@@ -1354,7 +1420,7 @@ test('Crimes 1.0 applies the same-day jail guard before the default prior', () =
   assert.equal(guarded.lastJailDate, '2026-12-01');
 });
 
-test('Search-for-Cash theft tier values theft at $2,650 when shop/pick/burglary skills are <= 10', () => {
+test('Search-for-Cash theft is left out of the warrant when shop/pick/burglary skills are <= 10', () => {
   const base = { vandalism: 0, theft: 100, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 100 };
   const cur = { vandalism: 0, theft: 300, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 300 };
   const nowSec = 1798000000;
@@ -1364,10 +1430,12 @@ test('Search-for-Cash theft tier values theft at $2,650 when shop/pick/burglary 
     cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, version: 'v2',
     skills: { shoplifting: 10, pickpocketing: 4, burglary: 0, search_for_cash: 80 },
   });
-  // 200 * 2650 * 0.20 = 106,000
-  assert.equal(sfc.mid, 106000);
+  assert.equal(sfc.mid, 0);
+  assert.equal(sfc.tier, 'low');
   assert.ok(sfc.notes.some((n) => n.includes('Search for Cash')));
+  assert.equal(Core.THEFT_SFC_WEIGHT, 0);
   assert.equal(Core.isSearchForCashTheftProfile({ shoplifting: 10, pickpocketing: 10, burglary: 10 }), true);
+  assert.equal(Core.isSearchForCashTheftProfile({ shoplifting: 10, pickpocketing: 10 }), false);
 
   const skilled = Core.estimateWarrant({
     cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, version: 'v2',
@@ -1440,6 +1508,213 @@ test('shareTelemetry defaults to false and the payload sanitizer strips secrets'
   assert.match(src, /id="twin-share-telemetry"/);
   assert.match(src, /Never your API key, username, or private logs/);
   assert.match(src, /used solely to calibrate TWIN warrant accuracy/);
+});
+
+// ---------- TWIN v1.7.1: recent arrests, last active, slider, routing ----------
+const SYN_NOW = 1797972600; // 2026-12-22 20:50:00 UTC
+const SYN_ARREST_TS = 1797965067;
+
+test('v1.7.1: local Arrest taps are remembered and malformed ids ignored', () => {
+  let idx = Core.recordLocalArrest({}, '1001', SYN_ARREST_TS);
+  idx = Core.recordLocalArrest(idx, '1001', SYN_ARREST_TS - 10);
+  idx = Core.recordLocalArrest(idx, 'abc', SYN_ARREST_TS);
+  idx = Core.recordLocalArrest(idx, '1002', 0);
+  assert.equal(idx['1001'].ts, SYN_ARREST_TS);
+  assert.equal(idx['1001'].source, 'local');
+  assert.equal(idx.abc, undefined);
+  assert.equal(idx['1002'], undefined);
+});
+
+test('v1.7.1: Arrest option detection is tolerant and ignores result text', () => {
+  assert.equal(Core.looksLikeArrestOption({ text: 'Arrest' }), true);
+  assert.equal(Core.looksLikeArrestOption({ ariaLabel: 'Arrest' }), true);
+  assert.equal(Core.looksLikeArrestOption({ title: ' arrest ' }), true);
+  assert.equal(Core.looksLikeArrestOption({ text: 'Arrested' }), false);
+  assert.equal(Core.looksLikeArrestOption({ text: 'Mug' }), false);
+  assert.equal(Core.looksLikeArrestOption({ text: 'Leave' }), false);
+  assert.equal(Core.attackTargetIdFromSearch('?sid=attack&user2ID=1001'), '1001');
+  assert.equal(Core.attackTargetIdFromSearch('?sid=UserList'), null);
+});
+
+test('v1.7.1: Hide Recently Arrested filters search rows and can be turned off', () => {
+  const idx = Core.recordLocalArrest({}, '1001', SYN_ARREST_TS);
+  const rows = [
+    { id: '1001', origIdx: 0, domStatus: 'Okay', estimate: { mid: 338000, status: 'ok', tier: 'maybe', daysSinceJail: 37 } },
+    { id: '1002', origIdx: 1, domStatus: 'Okay', estimate: { mid: 89100, status: 'ok', tier: 'low', daysSinceJail: 31 } },
+  ];
+  const hidden = Core.filterAndSortRows(rows, { recentArrests: idx, nowSec: SYN_NOW, hideTraveling: false, hideInactive30d: false });
+  assert.deepEqual(hidden.visible.map((r) => r.id), ['1002']);
+  const shown = Core.filterAndSortRows(rows, { recentArrests: idx, nowSec: SYN_NOW, hideRecentArrests: false, hideTraveling: false, hideInactive30d: false });
+  assert.equal(shown.visible.length, 2);
+});
+
+test('v1.7.1: recorded arrest stays hidden past the next snapshot window, then expires', () => {
+  const rec = { ts: SYN_ARREST_TS };
+  const nextMidnight = Core.nextUtcMidnightAfter(SYN_ARREST_TS);
+  assert.equal(Core.recentArrestStillActive(rec, SYN_ARREST_TS + 60), true);
+  assert.equal(Core.recentArrestStillActive(rec, nextMidnight + 3600), true);
+  assert.equal(Core.recentArrestStillActive(rec, nextMidnight + 86400 + 3 * 3600), false);
+  assert.equal(Core.recentArrestStillActive(rec, SYN_ARREST_TS + 49 * 3600), false);
+  assert.equal(Core.recentArrestStillActive(rec, SYN_ARREST_TS - 10), false);
+});
+
+test('v1.7.1: local arrest labels do not name a faction mate and expire', () => {
+  const idx = Core.recordLocalArrest({}, '1001', SYN_ARREST_TS);
+  assert.equal(Core.recentArrestLabel(idx['1001']).includes(' by '), false);
+  assert.ok(Core.recentArrestFor(idx, 1001, SYN_NOW));
+  assert.deepEqual(Core.pruneRecentArrestIndex(idx, SYN_NOW + 5 * 86400), {});
+});
+
+test('v1.7.1: last_action parses from combined profile payloads', () => {
+  const parsed = Core.parseLastAction({
+    profile: { last_action: { timestamp: SYN_NOW - 120, status: 'Online', relative: '2 minutes ago' } },
+  });
+  assert.equal(parsed.timestamp, SYN_NOW - 120);
+  assert.equal(parsed.status, 'Online');
+  assert.equal(Core.parseLastAction({ last_action: { timestamp: SYN_NOW - 30 } }).timestamp, SYN_NOW - 30);
+  assert.equal(Core.parseLastAction({}), null);
+  const stats = Core.parsePersonalStatsArray({
+    personalstats: { jailed: 3, criminaloffenses: 10, theft: 10 },
+    profile: { last_action: { timestamp: SYN_NOW - 9 } },
+  });
+  assert.equal(stats.map.criminaloffenses, 10);
+  assert.equal(stats.hasV2, true);
+});
+
+test('v1.7.1: last-active age is live, stale cache is unknown, unknown rows stay visible', () => {
+  const fresh = { lastActionTs: SYN_NOW - 90, lastActionFetchedAt: SYN_NOW - 10 };
+  assert.equal(Core.lastActionAgeSec(fresh, SYN_NOW), 90);
+  assert.equal(Core.formatLastActiveAge(90), 'Last active: 1m ago');
+  const stale = { lastActionTs: SYN_NOW - 90, lastActionFetchedAt: SYN_NOW - Core.LAST_ACTION_FRESH_SEC - 5 };
+  assert.equal(Core.lastActionAgeSec(stale, SYN_NOW), null);
+  assert.equal(Core.lastActiveView(stale, SYN_NOW).label, 'Last active: unknown');
+
+  const day = 86400;
+  const rows = [
+    { id: '1', origIdx: 0, estimate: { status: 'ok', tier: 'worth', mid: 800000, lastActionTs: SYN_NOW - 30, lastActionFetchedAt: SYN_NOW } },
+    { id: '2', origIdx: 1, estimate: { status: 'ok', tier: 'worth', mid: 800000, lastActionTs: SYN_NOW - 31 * day, lastActionFetchedAt: SYN_NOW } },
+    { id: '3', origIdx: 2, estimate: { status: 'ok', tier: 'worth', mid: 800000 } },
+    { id: '4', origIdx: 3, estimate: null },
+    { id: '5', origIdx: 4, estimate: { status: 'ok', tier: 'worth', mid: 800000, lastActionTs: SYN_NOW - 40 * day, lastActionFetchedAt: SYN_NOW - Core.LAST_ACTION_FRESH_SEC - 1 } },
+    { id: '6', origIdx: 5, estimate: { status: 'ok', tier: 'worth', mid: 800000, lastActionTs: SYN_NOW - 30 * day, lastActionFetchedAt: SYN_NOW } },
+  ];
+  const on = Core.filterAndSortRows(rows, {
+    hideTraveling: false, hideInactive30d: true, nowSec: SYN_NOW,
+  });
+  assert.deepEqual(on.visible.map((r) => r.id), ['1', '3', '4', '5', '6']);
+  const off = Core.filterAndSortRows(rows, { hideTraveling: false, hideInactive30d: false, nowSec: SYN_NOW });
+  assert.equal(off.visible.length, 6);
+});
+
+test('v1.7.1: last-active filter combines with warrant slider and other filters', () => {
+  const rows = [
+    { id: '1', origIdx: 0, domStatus: 'Okay', estimate: { status: 'ok', tier: 'worth', mid: 800000, lastActionTs: SYN_NOW - 30, lastActionFetchedAt: SYN_NOW } },
+    { id: '2', origIdx: 1, domStatus: 'Okay', estimate: { status: 'ok', tier: 'worth', mid: 800000, lastActionTs: SYN_NOW - 40 * 86400, lastActionFetchedAt: SYN_NOW } },
+    { id: '3', origIdx: 2, domStatus: 'Hospital', estimate: { status: 'ok', tier: 'worth', mid: 900000, lastActionTs: SYN_NOW - 30, lastActionFetchedAt: SYN_NOW } },
+  ];
+  const res = Core.filterAndSortRows(rows, {
+    hideTraveling: false,
+    okayOnly: true,
+    minWarrant: 500000,
+    maxWarrant: 1000000,
+    hideInactive30d: true,
+    nowSec: SYN_NOW,
+  });
+  assert.deepEqual(res.visible.map((r) => r.id), ['1']);
+});
+
+test('v1.7.1: last-active settings default on and migrate older modes sensibly', () => {
+  assert.equal(Core.mergeSettings(null).hideInactive30d, true);
+  assert.equal(Core.mergeSettings({}).hideInactive30d, true);
+  assert.equal(Core.mergeSettings({ hideInactive30d: false }).hideInactive30d, false);
+  assert.equal(Core.mergeSettings({ lastActiveMode: 'off' }).hideInactive30d, false);
+  assert.equal(Core.mergeSettings({ lastActiveMode: 'hide_recent' }).hideInactive30d, false);
+  assert.equal(Core.mergeSettings({ lastActiveMode: 'hide_inactive', lastActiveCutoff: '1h' }).hideInactive30d, true);
+  assert.equal(Core.mergeSettings(null).hideRecentArrests, true);
+  assert.equal(Core.mergeSettings({ hideRecentArrests: false }).hideRecentArrests, false);
+});
+
+test('v1.7.1: slider hit-testing and stacked-handle choice', () => {
+  assert.equal(Core.rangeIndexFromClientX(14, 0, 280, 16, 28), 0);
+  assert.equal(Core.rangeIndexFromClientX(266, 0, 280, 16, 28), 16);
+  assert.equal(Core.chooseRangeHandle({ lo: 2, hi: 10, idx: 3, lastIdx: 16 }), 'min');
+  assert.equal(Core.chooseRangeHandle({ lo: 2, hi: 10, idx: 9, lastIdx: 16 }), 'max');
+  assert.equal(Core.chooseRangeHandle({ lo: 0, hi: 0, idx: 0, lastIdx: 16 }), 'max');
+  assert.equal(Core.chooseRangeHandle({ lo: 16, hi: 16, idx: 16, lastIdx: 16 }), 'min');
+  assert.equal(Core.chooseRangeHandle({ lo: 8, hi: 8, idx: 8, lastIdx: 16 }), null);
+});
+
+test('v1.7.1: routing stays inert off search, profile, and attack pages', () => {
+  assert.equal(Core.twinSurfaceFromLocation('/page.php', '?sid=UserList'), 'userlist');
+  assert.equal(Core.twinSurfaceFromLocation('/loader.php', '?sid=UserList&foo=1'), 'userlist');
+  assert.equal(Core.twinSurfaceFromLocation('/profiles.php', '?XID=1001'), 'profile');
+  assert.equal(Core.twinSurfaceFromLocation('/loader.php', '?sid=attack&user2ID=1001'), 'attack');
+  assert.equal(Core.twinSurfaceFromLocation('/page.php', '?sid=attack'), 'attack');
+  assert.equal(Core.twinSurfaceFromLocation('/index.php', ''), null);
+  assert.equal(Core.twinSurfaceFromLocation('/gym.php', ''), null);
+  assert.equal(Core.twinSurfaceFromLocation('/page.php', '?sid=crimes'), null);
+
+  const src = fs.readFileSync(new URL('../twin.user.js', import.meta.url), 'utf8');
+  assert.match(src, /@match\s+https:\/\/www\.torn\.com\/\*/);
+  assert.match(src, /@match\s+https:\/\/torn\.com\/\*/);
+  assert.match(src, /id="twin-hide-recent-arrests"/);
+  assert.match(src, /id="twin-hide-inactive-30d"/);
+  assert.equal(src.includes('twin-last-active-mode'), false);
+  assert.equal(src.includes('twin-last-active-cutoff'), false);
+  assert.match(src, /selections=personalstats,profile/);
+  assert.equal(src.includes('/v2/user/attacks'), false);
+  assert.equal(src.includes('/v2/faction/attacks'), false);
+  assert.equal(src.includes('STEALTH_ARREST_NOTE'), false);
+  assert.equal(src.includes('fixture-ken-attacks'), false);
+});
+
+test('Paying crimes still count when graffiti or search-for-cash is excluded', () => {
+  const nowSec = 1798000000;
+  const jailedTs = nowSec - 10 * 86400;
+  const base = { vandalism: 100, theft: 50, counterfeiting: 0, fraud: 10, illicitservices: 0, cybercrime: 0, criminaloffenses: 160 };
+  const cur = { vandalism: 400, theft: 250, counterfeiting: 0, fraud: 30, illicitservices: 0, cybercrime: 0, criminaloffenses: 680 };
+  const mixed = Core.estimateWarrant({
+    cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, version: 'v2',
+    skills: { arson: 2, graffiti: 80, shoplifting: 4, pickpocketing: 3, burglary: 2, search_for_cash: 70, scamming: 40 },
+  });
+  // Vandalism 300 and theft 200 are left out. Fraud 20 * 47365 * 0.20 = 189,460.
+  assert.equal(mixed.mid, 189460);
+  assert.equal(mixed.tier, 'maybe');
+
+  const cached = Core.estimateFromRaw({
+    cur: { vandalism: 400, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 400 },
+    base: { vandalism: 100, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 100 },
+    pre: { vandalism: 100, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 100 },
+    jailedTimestamp: jailedTs, version: 'v2', hasV2: true,
+    skills: { arson: 1, graffiti: 55 },
+  }, 'Okay', nowSec);
+  assert.equal(cached.mid, 0);
+});
+
+test('A $0 graffiti estimate sorts low and Hide Not Worth It can hide it', () => {
+  const nowSec = 1798000000;
+  const jailedTs = nowSec - 10 * 86400;
+  const graffiti = Core.estimateWarrant({
+    cur: { vandalism: 500, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 500 },
+    base: { vandalism: 100, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 100 },
+    pre: { vandalism: 100, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 100 },
+    jailedTimestamp: jailedTs, nowSec, version: 'v2',
+    skills: { arson: 3, graffiti: 90 },
+  });
+  const paying = Core.estimateWarrant({
+    cur: { vandalism: 0, theft: 0, counterfeiting: 0, fraud: 40, illicitservices: 0, cybercrime: 0, criminaloffenses: 40 },
+    base: { vandalism: 0, theft: 0, counterfeiting: 0, fraud: 10, illicitservices: 0, cybercrime: 0, criminaloffenses: 10 },
+    pre: { vandalism: 0, theft: 0, counterfeiting: 0, fraud: 10, illicitservices: 0, cybercrime: 0, criminaloffenses: 10 },
+    jailedTimestamp: jailedTs, nowSec, version: 'v2', skills: { scamming: 40 },
+  });
+  const rows = [
+    { id: 'g', origIdx: 0, domStatus: 'Okay', estimate: graffiti },
+    { id: 'p', origIdx: 1, domStatus: 'Okay', estimate: paying },
+  ];
+  const sorted = Core.filterAndSortRows(rows, { sortBy: 'warrant_desc', hideNotWorthIt: false, hideInactive30d: false, hideTraveling: false });
+  assert.deepEqual(sorted.visible.map((r) => r.id), ['p', 'g']);
+  const hidden = Core.filterAndSortRows(rows, { sortBy: 'warrant_desc', hideNotWorthIt: true, hideInactive30d: false, hideTraveling: false });
+  assert.deepEqual(hidden.visible.map((r) => r.id), ['p']);
 });
 
 
