@@ -301,8 +301,8 @@ test('Slider scale includes $500k, $750k, $1M, $2M and labels read correctly', (
 
 
 // ---------- TWIN v1.2.0 ----------
-test('TWIN version is 1.7.0', () => {
-  assert.equal(Core.VERSION, '1.7.0');
+test('TWIN version is 1.7.1', () => {
+  assert.equal(Core.VERSION, '1.7.1');
 });
 test('mergeSettings defaults autoScan on and keeps an explicit off', () => {
   assert.equal(Core.mergeSettings(null).autoScan, true);
@@ -447,8 +447,10 @@ test('minDaysSinceJail filters scanned players and keeps unscanned rows visible'
   assert.equal(Core.passesMinDaysSinceJail(rows[6], '90'), true, 'never-jailed pass day minimums');
   assert.equal(Core.passesMinDaysSinceJail(rows[7], '2'), false, 'currently jailed fail day minimums');
   assert.equal(Core.passesMinDaysSinceJail(rows[8], 'never'), true, 'unscanned stay visible');
-  assert.equal(Core.countActiveUserListFilters({ hideTraveling: true }), 1);
-  assert.equal(Core.countActiveUserListFilters({ hideTraveling: true, okayOnly: true, minDaysSinceJail: '7' }), 3);
+  assert.equal(Core.countActiveUserListFilters({ hideTraveling: true, hideRecentArrests: false }), 1);
+  assert.equal(Core.countActiveUserListFilters({ hideTraveling: true, hideRecentArrests: false, okayOnly: true, minDaysSinceJail: '7' }), 3);
+  assert.equal(Core.countActiveUserListFilters({ hideTraveling: false, hideRecentArrests: true }), 1);
+  assert.equal(Core.countActiveUserListFilters({ hideTraveling: false, hideRecentArrests: false, lastActiveMode: 'hide_inactive' }), 1);
 
   const diag = JSON.parse(Core.formatDiagnosticsJson({ settings: { minDaysSinceJail: '14' } }));
   assert.equal(diag.settings.minDaysSinceJail, '14');
@@ -993,12 +995,12 @@ test('Turning Auto-scan off stops an auto-started scan and starts nothing new', 
 
 // ---------- TWIN v1.6.0: Feedback mail & Copy Diagnostics ----------
 test('Feedback opens Torn mail compose to OGChigs [2133812]', () => {
-  assert.equal(Core.VERSION, '1.7.0');
+  assert.equal(Core.VERSION, '1.7.1');
   assert.equal(Core.FEEDBACK_XID, '2133812');
   assert.equal(Core.FEEDBACK_URL, 'https://www.torn.com/messages.php#/p=compose&XID=2133812');
 
   const src = fs.readFileSync(new URL('../twin.user.js', import.meta.url), 'utf8');
-  assert.match(src, /@version\s+1\.7\.0/);
+  assert.match(src, /@version\s+1\.7\.1/);
   assert.match(src, /@updateURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/twin\.user\.js/);
   assert.match(src, /@downloadURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/twin\.user\.js/);
   assert.match(src, /class="twin-btn twin-btn-sm twin-feedback"/);
@@ -1012,7 +1014,7 @@ test('Feedback opens Torn mail compose to OGChigs [2133812]', () => {
 });
 
 test('Diagnostics JSON includes the required structure and fields', () => {
-  assert.equal(Core.VERSION, '1.7.0');
+  assert.equal(Core.VERSION, '1.7.1');
   assert.equal(Core.FEEDBACK_URL, 'https://www.torn.com/messages.php#/p=compose&XID=2133812');
 
   const json = Core.formatDiagnosticsJson({
@@ -1064,7 +1066,7 @@ test('Diagnostics JSON includes the required structure and fields', () => {
 
   const obj = JSON.parse(json);
   assert.equal(obj.script, 'TWIN');
-  assert.equal(obj.version, '1.7.0');
+  assert.equal(obj.version, '1.7.1');
   assert.equal(obj.timestamp, '2026-12-22T18:00:00.000Z');
   assert.equal(obj.env.page, '/page.php?sid=UserList&sid=UserList');
   assert.equal(obj.env.viewport, '390x844');
@@ -1440,6 +1442,189 @@ test('shareTelemetry defaults to false and the payload sanitizer strips secrets'
   assert.match(src, /id="twin-share-telemetry"/);
   assert.match(src, /Never your API key, username, or private logs/);
   assert.match(src, /used solely to calibrate TWIN warrant accuracy/);
+});
+
+// ---------- TWIN v1.7.1: recent arrests, last active, slider, routing ----------
+const SYN_NOW = 1797972600; // 2026-12-22 20:50:00 UTC
+const SYN_ARREST_TS = 1797965067;
+
+function synAttack( partial ) {
+  return Object.assign({
+    result: 'Arrested',
+    started: SYN_ARREST_TS - 5,
+    ended: SYN_ARREST_TS,
+    attacker: { id: 11, name: 'Self' },
+    defender: { id: 1001, name: 'TargetA' },
+  }, partial || {});
+}
+
+test('v1.7.1: recent-arrest index uses synthetic Arrested results only', () => {
+  const idx = Core.buildRecentArrestIndex([{
+    source: 'own',
+    attacks: [
+      synAttack(),
+      synAttack({ result: 'Hospitalized', defender: { id: 1002, name: 'TargetB' }, ended: SYN_ARREST_TS + 10 }),
+      synAttack({ defender: { id: 1003, name: 'TargetC' }, ended: SYN_ARREST_TS + 20 }),
+    ],
+  }]);
+  assert.deepEqual(Object.keys(idx).sort(), ['1001', '1003']);
+  assert.equal(idx['1001'].ts, SYN_ARREST_TS);
+  assert.equal(idx['1002'], undefined);
+});
+
+test('v1.7.1: attacks object maps are accepted and malformed rows ignored', () => {
+  const idx = Core.buildRecentArrestIndex([{
+    source: 'own',
+    attacks: {
+      a1: synAttack({ defender: { id: 2001 } }),
+      a2: { result: 'Arrested' },
+      a3: null,
+    },
+  }]);
+  assert.equal(idx['2001'].ts, SYN_ARREST_TS);
+  assert.deepEqual(Core.buildRecentArrestIndex(null), {});
+  assert.deepEqual(Core.normalizeAttacksList(null), []);
+});
+
+test('v1.7.1: Hide Recently Arrested filters search rows and can be turned off', () => {
+  const idx = Core.buildRecentArrestIndex([{ source: 'own', attacks: [synAttack()] }]);
+  const rows = [
+    { id: '1001', origIdx: 0, domStatus: 'Okay', estimate: { mid: 338000, status: 'ok', tier: 'maybe', daysSinceJail: 37 } },
+    { id: '1002', origIdx: 1, domStatus: 'Okay', estimate: { mid: 89100, status: 'ok', tier: 'low', daysSinceJail: 31 } },
+  ];
+  const hidden = Core.filterAndSortRows(rows, { recentArrests: idx, nowSec: SYN_NOW, hideTraveling: false });
+  assert.deepEqual(hidden.visible.map((r) => r.id), ['1002']);
+  const shown = Core.filterAndSortRows(rows, { recentArrests: idx, nowSec: SYN_NOW, hideRecentArrests: false, hideTraveling: false });
+  assert.equal(shown.visible.length, 2);
+});
+
+test('v1.7.1: recorded arrest stays hidden past the next snapshot window, then expires', () => {
+  const rec = { ts: SYN_ARREST_TS };
+  const nextMidnight = Core.nextUtcMidnightAfter(SYN_ARREST_TS);
+  assert.equal(Core.recentArrestStillActive(rec, SYN_ARREST_TS + 60), true);
+  assert.equal(Core.recentArrestStillActive(rec, nextMidnight + 3600), true);
+  assert.equal(Core.recentArrestStillActive(rec, nextMidnight + 86400 + 3 * 3600), false);
+  assert.equal(Core.recentArrestStillActive(rec, SYN_ARREST_TS + 49 * 3600), false);
+  assert.equal(Core.recentArrestStillActive(rec, SYN_ARREST_TS - 10), false);
+});
+
+test('v1.7.1: faction arrests merge by latest timestamp and label the arrester', () => {
+  const own = Core.buildRecentArrestIndex([{ source: 'own', attacks: [synAttack()] }]);
+  const fac = Core.buildRecentArrestIndex([{
+    source: 'faction',
+    attacks: [
+      synAttack({ ended: SYN_ARREST_TS + 40, attacker: { id: 22, name: 'Mate' } }),
+      synAttack({ ended: SYN_ARREST_TS + 50, attacker: { id: 23, name: 'Other' }, defender: { id: 3001 } }),
+      synAttack({ result: 'Mugged', defender: { id: 3002 }, ended: SYN_ARREST_TS + 60 }),
+    ],
+  }]);
+  const merged = Core.mergeRecentArrestIndexes(own, fac);
+  assert.equal(merged['1001'].source, 'faction');
+  assert.ok(Core.recentArrestLabel(merged['1001']).includes('by Mate'));
+  assert.ok(Core.recentArrestFor(merged, 3001, SYN_NOW));
+  assert.equal(Core.recentArrestFor(merged, 3002, SYN_NOW), null);
+  assert.deepEqual(Core.pruneRecentArrestIndex(merged, SYN_NOW + 5 * 86400), {});
+});
+
+test('v1.7.1: last_action parses from combined profile payloads', () => {
+  const parsed = Core.parseLastAction({
+    profile: { last_action: { timestamp: SYN_NOW - 120, status: 'Online', relative: '2 minutes ago' } },
+  });
+  assert.equal(parsed.timestamp, SYN_NOW - 120);
+  assert.equal(parsed.status, 'Online');
+  assert.equal(Core.parseLastAction({ last_action: { timestamp: SYN_NOW - 30 } }).timestamp, SYN_NOW - 30);
+  assert.equal(Core.parseLastAction({}), null);
+  const stats = Core.parsePersonalStatsArray({
+    personalstats: { jailed: 3, criminaloffenses: 10, theft: 10 },
+    profile: { last_action: { timestamp: SYN_NOW - 9 } },
+  });
+  assert.equal(stats.map.criminaloffenses, 10);
+  assert.equal(stats.hasV2, true);
+});
+
+test('v1.7.1: last-active age is live, stale cache is unknown, unknown rows stay visible', () => {
+  const fresh = { lastActionTs: SYN_NOW - 90, lastActionFetchedAt: SYN_NOW - 10 };
+  assert.equal(Core.lastActionAgeSec(fresh, SYN_NOW), 90);
+  assert.equal(Core.formatLastActiveAge(90), 'Last active: 1m ago');
+  const stale = { lastActionTs: SYN_NOW - 90, lastActionFetchedAt: SYN_NOW - Core.LAST_ACTION_FRESH_SEC - 5 };
+  assert.equal(Core.lastActionAgeSec(stale, SYN_NOW), null);
+  assert.equal(Core.lastActiveView(stale, SYN_NOW).label, 'Last active: unknown');
+
+  const rows = [
+    { id: '1', origIdx: 0, estimate: { status: 'ok', tier: 'worth', mid: 800000, lastActionTs: SYN_NOW - 30, lastActionFetchedAt: SYN_NOW } },
+    { id: '2', origIdx: 1, estimate: { status: 'ok', tier: 'worth', mid: 800000, lastActionTs: SYN_NOW - 7200, lastActionFetchedAt: SYN_NOW } },
+    { id: '3', origIdx: 2, estimate: { status: 'ok', tier: 'worth', mid: 800000 } },
+    { id: '4', origIdx: 3, estimate: null },
+    { id: '5', origIdx: 4, estimate: { status: 'ok', tier: 'worth', mid: 800000, lastActionTs: SYN_NOW - 30, lastActionFetchedAt: SYN_NOW - Core.LAST_ACTION_FRESH_SEC - 1 } },
+  ];
+  const inactive = Core.filterAndSortRows(rows, {
+    hideTraveling: false, lastActiveMode: 'hide_inactive', lastActiveCutoff: '1h', nowSec: SYN_NOW,
+  });
+  assert.deepEqual(inactive.visible.map((r) => r.id), ['1', '3', '4', '5']);
+  const recent = Core.filterAndSortRows(rows, {
+    hideTraveling: false, lastActiveMode: 'hide_recent', lastActiveCutoff: '1h', nowSec: SYN_NOW,
+  });
+  assert.deepEqual(recent.visible.map((r) => r.id), ['2', '3', '4', '5']);
+  const off = Core.filterAndSortRows(rows, { hideTraveling: false, lastActiveMode: 'off', nowSec: SYN_NOW });
+  assert.equal(off.visible.length, 5);
+});
+
+test('v1.7.1: last-active filter combines with warrant slider and other filters', () => {
+  const rows = [
+    { id: '1', origIdx: 0, domStatus: 'Okay', estimate: { status: 'ok', tier: 'worth', mid: 800000, lastActionTs: SYN_NOW - 30, lastActionFetchedAt: SYN_NOW } },
+    { id: '2', origIdx: 1, domStatus: 'Okay', estimate: { status: 'ok', tier: 'worth', mid: 1200000, lastActionTs: SYN_NOW - 7200, lastActionFetchedAt: SYN_NOW } },
+    { id: '3', origIdx: 2, domStatus: 'Hospital', estimate: { status: 'ok', tier: 'worth', mid: 900000, lastActionTs: SYN_NOW - 7200, lastActionFetchedAt: SYN_NOW } },
+  ];
+  const res = Core.filterAndSortRows(rows, {
+    hideTraveling: false,
+    okayOnly: true,
+    minWarrant: 500000,
+    maxWarrant: 1000000,
+    lastActiveMode: 'hide_inactive',
+    lastActiveCutoff: '1h',
+    nowSec: SYN_NOW,
+  });
+  assert.deepEqual(res.visible.map((r) => r.id), ['1']);
+});
+
+test('v1.7.1: last-active settings default off and persist valid modes', () => {
+  assert.equal(Core.mergeSettings(null).lastActiveMode, 'off');
+  assert.equal(Core.mergeSettings({}).lastActiveCutoff, '1h');
+  assert.equal(Core.mergeSettings({ lastActiveMode: 'hide_recent', lastActiveCutoff: '15m' }).lastActiveMode, 'hide_recent');
+  assert.equal(Core.mergeSettings({ lastActiveMode: 'nope' }).lastActiveMode, 'off');
+  assert.equal(Core.mergeSettings(null).hideRecentArrests, true);
+  assert.equal(Core.mergeSettings({ hideRecentArrests: false }).hideRecentArrests, false);
+});
+
+test('v1.7.1: slider hit-testing and stacked-handle choice', () => {
+  assert.equal(Core.rangeIndexFromClientX(14, 0, 280, 16, 28), 0);
+  assert.equal(Core.rangeIndexFromClientX(266, 0, 280, 16, 28), 16);
+  assert.equal(Core.chooseRangeHandle({ lo: 2, hi: 10, idx: 3, lastIdx: 16 }), 'min');
+  assert.equal(Core.chooseRangeHandle({ lo: 2, hi: 10, idx: 9, lastIdx: 16 }), 'max');
+  assert.equal(Core.chooseRangeHandle({ lo: 0, hi: 0, idx: 0, lastIdx: 16 }), 'max');
+  assert.equal(Core.chooseRangeHandle({ lo: 16, hi: 16, idx: 16, lastIdx: 16 }), 'min');
+  assert.equal(Core.chooseRangeHandle({ lo: 8, hi: 8, idx: 8, lastIdx: 16 }), null);
+});
+
+test('v1.7.1: routing stays inert off search, profile, and attack pages', () => {
+  assert.equal(Core.twinSurfaceFromLocation('/page.php', '?sid=UserList'), 'userlist');
+  assert.equal(Core.twinSurfaceFromLocation('/loader.php', '?sid=UserList&foo=1'), 'userlist');
+  assert.equal(Core.twinSurfaceFromLocation('/profiles.php', '?XID=1001'), 'profile');
+  assert.equal(Core.twinSurfaceFromLocation('/loader.php', '?sid=attack&user2ID=1001'), 'attack');
+  assert.equal(Core.twinSurfaceFromLocation('/page.php', '?sid=attack'), 'attack');
+  assert.equal(Core.twinSurfaceFromLocation('/index.php', ''), null);
+  assert.equal(Core.twinSurfaceFromLocation('/gym.php', ''), null);
+  assert.equal(Core.twinSurfaceFromLocation('/page.php', '?sid=crimes'), null);
+
+  const src = fs.readFileSync(new URL('../twin.user.js', import.meta.url), 'utf8');
+  assert.match(src, /@match\s+https:\/\/www\.torn\.com\/\*/);
+  assert.match(src, /@match\s+https:\/\/torn\.com\/\*/);
+  assert.match(src, /id="twin-hide-recent-arrests"/);
+  assert.match(src, /id="twin-last-active-mode"/);
+  assert.match(src, /id="twin-last-active-cutoff"/);
+  assert.match(src, /selections=personalstats,profile/);
+  assert.equal(src.includes('STEALTH_ARREST_NOTE'), false);
+  assert.equal(src.includes('fixture-ken-attacks'), false);
 });
 
 

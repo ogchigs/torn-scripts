@@ -10,7 +10,7 @@ TWIN only displays information. It never clicks, attacks, or submits anything on
 
 ## Install
 
-- **Tampermonkey / Violentmonkey (desktop):** open the [raw script](https://raw.githubusercontent.com/ogchigs/torn-scripts/main/twin.user.js) and accept the install. Updates arrive automatically from this repository. Then open Advanced Search, any player profile, or an attack page. Click **⚙ Settings** and paste your own **Public** Torn API key.
+- **Tampermonkey / Violentmonkey (desktop):** open the [raw script](https://raw.githubusercontent.com/ogchigs/torn-scripts/main/twin.user.js) and accept the install. Updates arrive automatically from this repository. Then open Advanced Search, any player profile, or an attack page. Click **⚙ Settings** and paste your own Torn API key. A **Public** key is enough for warrant estimates and last-active data. **Hide Recently Arrested** also reads your attack history, which needs **Limited** access (or a custom key with `user/attacks` and `faction/attacks`).
 - **Torn PDA (phone):** go to **Settings → Advanced Browser Settings → Manage Scripts → +**, paste `twin.user.js` (or the raw script text) and save. Leave the key field in TWIN's Settings blank. If Torn PDA fills in its API key placeholder, TWIN uses that key. Otherwise, paste a key in Settings.
 
 Your key is stored only in your browser or Torn PDA (userscript storage, or localStorage as a fallback). It is sent only to `api.torn.com`. The script has no external dependencies and loads nothing from a CDN.
@@ -25,15 +25,17 @@ If you tried an earlier build under its previous name, TWIN copies your saved se
 - **Stop** during Auto-scan (or a manual scan) blocks Auto-scan for the current list. It starts again after **Scan Visible**, or when the list changes to a new page or filter (a new set of player IDs), or on reload. **Pause** holds Auto-scan the same way it holds a manual scan.
 - Slider, sort, and filter changes never start API calls. TWIN's own re-sort of the same player IDs does not retrigger Auto-scan.
 - **Fast Scan** (default) uses 2 API calls per Crimes 2.0 player. Uncheck it for a Full Scan, which uses 4 calls per Crimes 2.0 player. **Skip <1d Jail** uses only 1 call for Crimes 2.0 players jailed within the last day. Crimes 1.0 Fast Scan stays at 1 call.
-- **Warrant range slider** with two handles and stepped stops: $0, $50k, $100k, $150k, $200k, $250k, $350k, $500k, $750k, $1M, $1.5M, $2M, $3M, $5M, $7.5M, $10M, Any. For example, you can set **$500k – $1M** or **$750k – $2M**. A live readout shows the current range, and **Reset** returns it to Any. Players you haven't scanned yet stay visible while a range is set. Scanned Crimes 1.0 players with a mid estimate take part in the slider. Players in Jail or Federal are hidden while a range is set.
+- **Warrant range slider** with two handles and stepped stops: $0, $50k, $100k, $150k, $200k, $250k, $350k, $500k, $750k, $1M, $1.5M, $2M, $3M, $5M, $7.5M, $10M, Any. For example, you can set **$500k – $1M** or **$750k – $2M**. A live readout shows the current range, and **Reset** returns it to Any. Players you haven't scanned yet stay visible while a range is set. Scanned Crimes 1.0 players with a mid estimate take part in the slider. Players in Jail or Federal are hidden while a range is set. On phones, a tap or drag anywhere on the slider track moves the nearest handle. If both handles sit on the same stop, drag direction chooses which handle moves.
 - **Sort**: Original order, Est. Warrant (high to low or low to high), Days Since Jail, Offenses Since Jail. Crimes 1.0 rows with a mid estimate sort with everyone else.
 - **Filters ▾**: a compact toolbar button opens a mobile-friendly dropdown. The button shows **Filters (N)** when N filters are active. The panel closes when you tap **Filters ▾** again or click outside it. Changing a filter never starts API calls.
-- Inside **Filters**: **Okay Only**, **Hide Traveling / Abroad** (default on), **Hide Not Worth It**, **Hide Crimes 1.0**, and **Time since last jail**. Hide Not Worth It uses the tier, including Crimes 1.0 recent-jail rows. **Reset Filters** restores the defaults in one tap. Filter choices are saved in Settings.
+- Inside **Filters**: **Okay Only**, **Hide Traveling / Abroad** (default on), **Hide Not Worth It**, **Hide Crimes 1.0**, **Hide Recently Arrested** (default on), **Time since last jail**, and **Last active** (default off). Hide Not Worth It uses the tier, including Crimes 1.0 recent-jail rows. **Reset Filters** restores the defaults in one tap. Filter choices are saved in Settings and combine with the warrant slider.
+- **Hide Recently Arrested**: a script cannot see another player's warrant, but an arrest resets it. TWIN reads your recent attack history and your faction's (at most 2 extra API calls every 3 minutes, and only while a TWIN page is open) and hides players you or your faction arrested recently. Those rows are also skipped before per-player scan calls while the filter is on. If the key cannot read attacks, the filter hides nobody. Turn the filter off to see the arrest note on the row instead.
 - **Time since last jail**: Any, 2+, 7+, 14+, 30+, 60+, 90+, or Never jailed only. It uses days since the last jail reset from Torn's jailed snapshot. Never-jailed players pass every day minimum. Unscanned rows stay visible until scanned. Currently jailed players drop out when a day minimum or Never jailed only is set.
+- **Last active**: Off, **Hide if inactive longer than**, or **Hide if active more recently than**, with cutoffs of 5 minutes, 15 minutes, 1 hour, 6 hours, 1 day, 3 days, or 7 days. It uses Torn `last_action` from the same scan call that already loads personal stats, so it does not add a call per player. Each scanned row shows the last-active age, recomputed from the stored timestamp. Unscanned players stay visible. If last activity is unknown, or the cached fetch is older than 15 minutes, the badge says **Last active: unknown** and the filter does not hide that player. Rescan to refresh.
 - **Pre-filter before API calls**: players shown as Jail or Federal are never called (their warrant has reset). When **Hide Traveling / Abroad** is on, Traveling and Abroad rows are skipped before any API call and hidden from the list, even if Okay Only is off. When **Okay Only** is checked, Hospital, Traveling, Abroad, Jail, Federal, Fallen, and other non-Okay rows are also skipped before any API call, and the skipped counts appear in the progress line. Click a skipped row's badge to scan it anyway.
 - **Auto-Deep-Check hits** (on by default): during Fast Scan, when a Crimes 2.0 player's first estimate falls inside the slider range (or is at least $100k when the slider is Any), TWIN automatically makes the 2 extra calls. These load the reset-day crimes and all 13 Crimes 2.0 skill levels. The estimate is then recomputed with the skill tiebreakers, and the list is filtered and sorted again. For example, a player whose Vandalism is really Graffiti can drop out of the range. Crimes 1.0 rows are never queued for Auto-Deep-Check.
 - **Saved Targets**: each scanned row, and the profile card, has a ☆/★ button. The **★ Saved Targets (N)** drawer in the toolbar lists saved players across search pages and reloads. Each entry shows the tier, a **C1.0 est.** marker for Crimes 1.0, name (linked to the profile), an **Attack** link, the estimated range, days since jail, offenses since jail, and when it was saved. Each entry has a × to remove it, and **Clear All** empties the list. Entries are sorted by estimated warrant, highest first.
-- Each row's badge shows the tier, the range and mid estimate, days since jail, and offenses since jail. Crimes 1.0 badges also show **C1.0 est.** Click a row to open the breakdown and use **Deep Check** or **Rescan**. On a Crimes 1.0 row, Deep Check / Rescan loads the live Crimes 1.0 lifetime category totals.
+- Each row's badge shows the tier, the range and mid estimate, days since jail, offenses since jail, and last-active age. Crimes 1.0 badges also show **C1.0 est.** Click a row to open the breakdown and use **Deep Check** or **Rescan**. On a Crimes 1.0 row, Deep Check / Rescan loads the live Crimes 1.0 lifetime category totals.
 - **Feedback** and **Copy Diag** sit in the User List toolbar header, on profile and attack cards, and in ⚙ Settings. Feedback copies a sanitized JSON snapshot to the clipboard, flashes **Diag copied!**, and opens Torn mail compose to `OGChigs [2133812]` in a new tab. Copy Diag copies the same snapshot without opening mail and flashes **Copied!**; the snapshot is never shown on screen. The Torn API key is never included.
 
 ## How the estimate works
@@ -59,7 +61,8 @@ On a profile, or after you click Deep Check / Rescan on a Crimes 1.0 row, TWIN a
 
 ## API usage and limits
 
-- Fast Scan: 2 calls per Crimes 2.0 player. Crimes 1.0 Fast Scan uses 1 call. Jail/Federal rows use 0 calls. Auto-Deep-Check adds 2 calls, only for Crimes 2.0 hits that are still visible under the current filters.
+- Fast Scan: 2 calls per Crimes 2.0 player. The first of those calls also requests `profile` so TWIN can read `last_action` without an extra per-player call. Crimes 1.0 Fast Scan stays at 1 call, also combined with `profile`. Jail/Federal rows use 0 calls. Auto-Deep-Check adds 2 calls, only for Crimes 2.0 hits that are still visible under the current filters.
+- Hide Recently Arrested: at most 2 extra calls (`user/attacks` and `faction/attacks`) every 3 minutes while a search, profile, or attack page is open.
 - Full Scan: up to 4 calls per Crimes 2.0 player. Crimes 1.0 stays at 1 call unless you click Deep Check or Rescan.
 - Deep Check / Rescan on Crimes 1.0: 1 extra `cat=crimes` call for the lifetime breakdown.
 - Profiles: Crimes 2.0 up to 4 calls, plus 1 call for bounties, plus 1 `cat=crimes` call. Crimes 1.0 profiles use the jail snapshot call, the `cat=crimes` breakdown, and bounties.
@@ -79,7 +82,7 @@ On a profile, or after you click Deep Check / Rescan on a Crimes 1.0 row, TWIN a
 | Data Sharing | Nobody by default. Optional anonymous arrest telemetry only if you turn sharing on. |
 | Purpose | Personal use — estimating Detective Agency warrant rewards. Optional telemetry is used solely to calibrate TWIN warrant accuracy. TWIN may automatically scan the visible User List; you can turn Auto-scan off. |
 | Key Storage | Stored locally only; sent only to `api.torn.com` |
-| Key Access Level | Public |
+| Key Access Level | Public for estimates and last-active. Hide Recently Arrested needs Limited access, or a custom key with attack-history selections. |
 
 The same table is shown in TWIN Settings, where the API key is entered.
 
@@ -98,10 +101,18 @@ TWIN calls `api.torn.com` for Torn data. It does not click, attack, or submit an
 - "Latest" stats come from the last daily snapshot, so crimes from roughly the last day may be missing.
 - Calibration used high-value listed targets ($1.5M–$10.7M). Accuracy for small warrants is unknown.
 - Status detection on the User List relies on Torn's status icons. Check it on live Torn, including touch-dragging the slider in Torn PDA.
+- TWIN matches every `torn.com` page so desktop Tampermonkey can still inject when query-string `@match` rules fail, and so in-page navigation can start the panel. Outside Advanced Search, profiles, and attack pages it shows nothing and makes no API calls.
 
 ## Feedback and Copy Diagnostics
 
 **Feedback** copies a JSON diagnostics snapshot (version, page, viewport, settings, list counts, scan state, and the last 10 sanitized errors) to the clipboard, flashes **Diag copied!** for about 2 seconds, and opens Torn mail compose to `OGChigs [2133812]` at `https://www.torn.com/messages.php#/p=compose&XID=2133812` in a new tab. Paste the snapshot into the mail, add your note, and send it yourself. **Copy Diag** copies the same snapshot without opening mail. The snapshot stays hidden: there is no diagnostics text box. `hasApiKey` is a boolean only. The key value, `key=` query parameters, and `Authorization: ApiKey` tokens are stripped before copy.
+
+## 1.7.1 changes
+
+- **Hide Recently Arrested** (default on) hides players you or your faction arrested recently, using at most 2 extra API calls every 3 minutes. A Limited key is required for attack history. Public keys still estimate warrants; this filter simply hides nobody if attacks cannot be read.
+- Warrant slider: the whole track accepts touch and mouse drags, not only the 28px handles. Stacked handles pick a direction from the drag, so a phone drag is less likely to stick.
+- Desktop search-page load: the script matches all `torn.com` pages, routes by the current URL, follows in-page URL changes, falls back to alternate User List markup, and puts the toolbar back if the page removes it. Off search, profile, and attack pages it stays inert.
+- **Last active** filter (default off) with inactive-longer-than and active-more-recently-than modes. Last-active age is shown on scanned rows. Unknown or stale cached last-action values are not treated as current and are not silently hidden.
 
 ## 1.7.0 changes
 
@@ -148,5 +159,5 @@ TWIN calls `api.torn.com` for Torn data. It does not click, attack, or submit an
 
 - `../twin.user.js`: the userscript (source of truth; the update URL points here).
 - `twin/README.md`: this documentation.
-- `twin/test-model.mjs`: Node tests for the model, filters, range slider, pre-filter, Hide Traveling, Time since last jail, Auto-Deep-Check, Saved Targets, Crimes 1.0, Auto-scan, diagnostics sanitizing, Feedback mail URL, User List sort stability, v1.3.0 scan/cache/rate-limit rules, the same-day jail guard, Search-for-Cash theft tier, calibrated 0.55×–2.0× band, and telemetry sanitizer (`node twin/test-model.mjs` from the repository root). Calibration checks that need local research files skip cleanly when those files are absent.
+- `twin/test-model.mjs`: Node tests for the model, filters, range slider, pre-filter, Hide Traveling, Time since last jail, Auto-Deep-Check, Saved Targets, Crimes 1.0, Auto-scan, diagnostics sanitizing, Feedback mail URL, User List sort stability, v1.3.0 scan/cache/rate-limit rules, the same-day jail guard, Search-for-Cash theft tier, calibrated 0.55×–2.0× band, telemetry sanitizer, Hide Recently Arrested, Last active, slider hit-testing, and page routing (`node twin/test-model.mjs` from the repository root). Calibration checks that need local research files skip cleanly when those files are absent. Recent-arrest tests use synthetic attack rows only.
 - `twin/collector/`: optional Cloudflare Worker + D1 collector template (`worker.js`, `schema.sql`, `wrangler.toml.example`, `README.md`) for the opt-in arrest telemetry endpoint.
