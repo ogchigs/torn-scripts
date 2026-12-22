@@ -53,15 +53,15 @@ The Crimes 2.0 model was calibrated on real warrants, then re-checked against a 
    - Fraud with Scamming ≤ 5 is lowered to $6,000.
    - Theft with Shoplifting, Pickpocketing, **and** Burglary all ≤ 10 is treated as Search for Cash ($2,650 per offense). Any of those three skills above 10 keeps the default $10,215 theft average.
 
-**Crimes 1.0:** if call 1 has no Crimes 2.0 categories (`criminaloffenses` / v2 stats), TWIN treats the player as Crimes 1.0. The same-day jail guard runs first. Days since jail then uses live now minus the resolved jail timestamp. Jail or Federal is RESET at $0. Jailed less than 2 days ago is **RECENT JAIL** with mid $0. Otherwise the mid is the typical warrant of Crimes 1.0 players listed on Most Wanted: **$2,342,926**, with low **$1,569,760** (0.67×) and high **$4,053,268** (1.73×). That mid lands in **HIGH VALUE**. The badge shows **C1.0 est.** This prior is **not** based on that player's crimes.
+**Crimes 1.0:** if call 1 has no Crimes 2.0 categories (`criminaloffenses` / v2 stats), TWIN treats the player as Crimes 1.0. The same-day jail guard runs first. Days since jail then uses live now minus the resolved jail timestamp. Jail or Federal is RESET at $0. Jailed less than 2 days ago is **RECENT JAIL** with mid $0. TWIN also reads the Public `criminalrecord` total. If that total is readable and **0**, the estimate is **$0**, the badge says **No crimes / no warrant**, and warrant sort puts the row at the bottom. A missing or unreadable crime record is **not** treated as zero. Otherwise the mid is the typical warrant of Crimes 1.0 players listed on Most Wanted: **$2,342,926**, with low **$1,569,760** (0.67×) and high **$4,053,268** (1.73×). That mid lands in **HIGH VALUE**. The badge shows **C1.0 est.** Crimes 1.0 players who do have crimes still use this prior, because they can hold warrants. Cached Crimes 1.0 rows from before this check are not reused until the crime total is known.
 
-On a profile, or after you click Deep Check / Rescan on a Crimes 1.0 row, TWIN also calls `GET /v2/user/{id}/personalstats?cat=crimes` (1 Public call) and shows lifetime totals as pills: `total`, `sell_illegal_goods`, `theft`, `auto_theft`, `drug_deals`, `computer`, `fraud`, `murder`, `other`, `organized_crimes`. Those lifetime totals do not change the warrant prior.
+On a profile, or after you click Deep Check / Rescan on a Crimes 1.0 row, TWIN also calls `GET /v2/user/{id}/personalstats?cat=crimes` (1 Public call) and shows lifetime totals as pills: `total`, `sell_illegal_goods`, `theft`, `auto_theft`, `drug_deals`, `computer`, `fraud`, `murder`, `other`, `organized_crimes`. A non-zero lifetime total does not change the warrant prior.
 
 **Tiers:** RESET (in Jail or Federal), NOT WORTH IT (mid under $100k, or jailed less than 2 days ago), MAYBE ($100k–$500k), WORTH IT ($500k–$2M), HIGH VALUE (over $2M). A warning appears when a Crimes 2.0 player hasn't been jailed for more than 90 days.
 
 ## API usage and limits
 
-- Fast Scan: 2 calls per Crimes 2.0 player. The first of those calls also requests `profile` so TWIN can read `last_action` without an extra per-player call. Crimes 1.0 Fast Scan stays at 1 call, also combined with `profile`. Jail/Federal rows use 0 calls. Auto-Deep-Check adds 2 calls, only for Crimes 2.0 hits that are still visible under the current filters.
+- Fast Scan: 2 calls per Crimes 2.0 player. The first of those calls also requests `profile` so TWIN can read `last_action` without an extra per-player call. Crimes 1.0 Fast Scan stays at 1 call when the combined request can also read `criminalrecord`; if that combined call fails, TWIN falls back and may use 1 extra Public `criminalrecord` call. Jail/Federal rows use 0 calls. Auto-Deep-Check adds 2 calls, only for Crimes 2.0 hits that are still visible under the current filters.
 - Hide Recently Arrested: no extra API calls. It uses Arrest taps remembered on this device.
 - Full Scan: up to 4 calls per Crimes 2.0 player. Crimes 1.0 stays at 1 call unless you click Deep Check or Rescan.
 - Deep Check / Rescan on Crimes 1.0: 1 extra `cat=crimes` call for the lifetime breakdown.
@@ -114,6 +114,7 @@ TWIN calls `api.torn.com` for Torn data. It does not click, attack, or submit an
 - Warrant slider: the whole track accepts touch and mouse drags, not only the 28px handles. Stacked handles pick a direction from the drag, so a phone drag is less likely to stick.
 - Desktop search-page load: the script matches all `torn.com` pages, routes by the current URL, follows in-page URL changes, falls back to alternate User List markup, and puts the toolbar back if the page removes it. Off search, profile, and attack pages it stays inert.
 - **Hide inactive over 30 days** (default on) hides only scanned players inactive for more than 30 days. Last-active age is shown on scanned rows. Unknown or stale cached last-action values are not treated as current and are not silently hidden.
+- Crimes 1.0 players with a readable lifetime crime total of 0 are estimated at $0 and labeled **No crimes / no warrant**. Missing crime records keep the prior. Old cached Crimes 1.0 ratings are refreshed until that total is known.
 
 ## 1.7.0 changes
 

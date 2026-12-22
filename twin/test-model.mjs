@@ -881,6 +881,64 @@ test('parseCrimesCat reads Crimes 1.0 lifetime category totals', () => {
   assert.equal(withBreakdown.mid, Core.V1_PRIOR_MID, 'lifetime crimes do not change the C1.0 prior');
 });
 
+test('Crimes 1.0 zero lifetime crimes is $0, missing records keep the prior, and old caches must reload the total', () => {
+  const nowSec = 1798000000;
+  const base = {
+    cur: { jailed: 0 },
+    jailedTimestamp: 0,
+    nowSec,
+    hasV2: false,
+    version: 'v1',
+    domStatus: 'Okay',
+  };
+
+  const zero = Core.estimateWarrant(Object.assign({}, base, {
+    v1Crimes: { total: 0, totalKnown: true },
+  }));
+  assert.equal(zero.mid, 0);
+  assert.equal(zero.low, 0);
+  assert.equal(zero.high, 0);
+  assert.equal(zero.v1Prior, false);
+  assert.equal(zero.v1NoCrimes, true);
+  assert.equal(zero.totalOffenses, 0);
+  assert.equal(zero.tier, 'low');
+  assert.ok(zero.notes.some((n) => /no crimes/i.test(n) && /no warrant/i.test(n)));
+
+  const missing = Core.estimateWarrant(Object.assign({}, base, { v1Crimes: null }));
+  assert.equal(missing.mid, Core.V1_PRIOR_MID);
+  assert.equal(missing.v1Prior, true);
+  assert.equal(missing.v1NoCrimes, false);
+
+  const unreadable = Core.estimateWarrant(Object.assign({}, base, {
+    v1Crimes: { theft: 0, total: 'nope' },
+  }));
+  assert.equal(unreadable.mid, Core.V1_PRIOR_MID);
+  assert.equal(Core.readableV1CrimeTotal({ theft: 4 }), null);
+  assert.equal(Core.parseCriminalRecordTotal({ criminalrecord: { version: 'v1' } }), null);
+  assert.equal(Core.parseCriminalRecordTotal({ criminalrecord: { total: 0, version: 'v1' } }), 0);
+
+  const withCrimes = Core.estimateWarrant(Object.assign({}, base, {
+    v1Crimes: { total: 23662, totalKnown: true },
+  }));
+  assert.equal(withCrimes.mid, Core.V1_PRIOR_MID);
+  assert.equal(withCrimes.v1Prior, true);
+  assert.equal(withCrimes.totalOffenses, 23662);
+
+  const rows = [
+    { id: 'valuable', origIdx: 0, domStatus: 'Okay', estimate: withCrimes },
+    { id: 'zero', origIdx: 1, domStatus: 'Okay', estimate: zero },
+  ];
+  const sorted = Core.filterAndSortRows(rows, { sortBy: 'warrant_desc', hideTraveling: false, hideInactive30d: false });
+  assert.deepEqual(sorted.visible.map((r) => r.id), ['valuable', 'zero']);
+  const ranged = Core.filterAndSortRows(rows, { minWarrant: 100000, hideTraveling: false, hideInactive30d: false });
+  assert.deepEqual(ranged.visible.map((r) => r.id), ['valuable'], 'existing warrant filter hides the $0 estimate');
+  const unfiltered = Core.filterAndSortRows(rows, { hideTraveling: false, hideInactive30d: false, hideNotWorthIt: false });
+  assert.equal(unfiltered.visible.length, 2, 'zero-crime rows stay visible unless an existing value filter hides them');
+
+  assert.equal(Core.v1CacheHasReadableCrimeTotal({ version: 'v1', hasV2: false, v1Crimes: null }), false);
+  assert.equal(Core.v1CacheHasReadableCrimeTotal({ version: 'v1', v1Crimes: { total: 0, totalKnown: true } }), true);
+});
+
 test('v1 cache merge keeps a Deep Check cat=crimes breakdown over a later Fast Scan write', () => {
   const deep = { ts: 2, hasPre: false, hasSkills: false, raw: { version: 'v1', hasV2: false, v1Crimes: { total: 10 } } };
   const fast = { ts: 3, hasPre: false, hasSkills: false, raw: { version: 'v1', hasV2: false, v1Crimes: null } };

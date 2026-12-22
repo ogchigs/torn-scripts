@@ -253,9 +253,41 @@
       const out = {};
       for (let i = 0; i < V1_CRIME_KEYS.length; i++) {
         const k = V1_CRIME_KEYS[i];
+        if (k === 'total') {
+          if (crimes.total != null && crimes.total !== '' && Number.isFinite(Number(crimes.total))) {
+            out.total = Number(crimes.total);
+            out.totalKnown = true;
+          }
+          continue;
+        }
         out[k] = crimes[k] != null ? Number(crimes[k]) || 0 : 0;
       }
       return out;
+    }
+
+    function readableV1CrimeTotal(v1Crimes) {
+      if (!v1Crimes || typeof v1Crimes !== 'object') return null;
+      if (v1Crimes.totalKnown !== true && !Object.prototype.hasOwnProperty.call(v1Crimes, 'total')) return null;
+      if (v1Crimes.total == null || v1Crimes.total === '') return null;
+      const n = Number(v1Crimes.total);
+      return Number.isFinite(n) ? n : null;
+    }
+
+    function parseCriminalRecordTotal(resp) {
+      const rec = resp && (resp.criminalrecord || resp.criminalRecord);
+      if (!rec || typeof rec !== 'object') return null;
+      if (!Object.prototype.hasOwnProperty.call(rec, 'total') || rec.total == null || rec.total === '') return null;
+      const n = Number(rec.total);
+      return Number.isFinite(n) ? n : null;
+    }
+
+    function v1CrimesFromTotal(total) {
+      if (total == null || !Number.isFinite(Number(total))) return null;
+      return { total: Number(total), totalKnown: true };
+    }
+
+    function v1CacheHasReadableCrimeTotal(raw) {
+      return readableV1CrimeTotal(raw && raw.v1Crimes) != null;
     }
 
     /**
@@ -550,6 +582,15 @@
           v1Prior = false;
           notes.length = 0;
           notes.push('Jailed less than ' + V1_MIN_DAYS + ' days ago — warrant treated as recent jail.');
+        } else if (readableV1CrimeTotal(v1Crimes) === 0) {
+          tier = 'low';
+          tierLabel = 'NOT WORTH IT';
+          mid = 0;
+          low = 0;
+          high = 0;
+          v1Prior = false;
+          notes.length = 0;
+          notes.push('No crimes / no warrant. Lifetime crime total is 0.');
         } else {
           if (mid < 100000) {
             tier = 'low';
@@ -577,7 +618,8 @@
           high,
           flatMid: mid,
           rawCatMid: mid,
-          totalOffenses: v1Crimes && v1Crimes.total != null ? Number(v1Crimes.total) || 0 : 0,
+          totalOffenses: readableV1CrimeTotal(v1Crimes) != null ? readableV1CrimeTotal(v1Crimes) : 0,
+          v1NoCrimes: readableV1CrimeTotal(v1Crimes) === 0,
           byCategory: {},
           daysSinceJail,
           lastJailDate,
@@ -1844,6 +1886,10 @@
       TELEMETRY_FIELDS,
       isCrimesV1Estimate,
       v1PriorRange,
+      readableV1CrimeTotal,
+      parseCriminalRecordTotal,
+      v1CrimesFromTotal,
+      v1CacheHasReadableCrimeTotal,
       utcDateKey,
       utcDayStart,
       isSameUtcDay,
@@ -2477,18 +2523,23 @@
     const fetchedAt = liveNowSec();
     try {
       const combined = await apiQueue.fetchTorn(
-        '/v2/user/' + id + '?selections=personalstats,profile&stat=' + Core.STAT_LIST
+        '/v2/user/' + id + '?selections=personalstats,profile,criminalrecord&stat=' + Core.STAT_LIST
       );
       const parsed = Core.parsePersonalStatsArray(combined);
       if (parsed && (parsed.hasV2 || Object.keys(parsed.map || {}).length)) {
-        return { parsed, lastAction: Core.parseLastAction(combined), fetchedAt };
+        return {
+          parsed,
+          lastAction: Core.parseLastAction(combined),
+          criminalRecordTotal: Core.parseCriminalRecordTotal(combined),
+          fetchedAt,
+        };
       }
     } catch (e) {
       if (e && (e.code === 'ABORTED' || Core.isFatalApiCode(e.code))) throw e;
-      recordDiagEvent('scan', e && e.code, 'combined personalstats+profile failed, falling back');
+      recordDiagEvent('scan', e && e.code, 'combined personalstats+profile+criminalrecord failed, falling back');
     }
     const r1 = await apiQueue.fetchTorn('/v2/user/' + id + '/personalstats?stat=' + Core.STAT_LIST);
-    return { parsed: Core.parsePersonalStatsArray(r1), lastAction: null, fetchedAt };
+    return { parsed: Core.parsePersonalStatsArray(r1), lastAction: null, criminalRecordTotal: null, fetchedAt };
   }
 
   async function fetchPlayerEstimateUncached(id, o) {
@@ -2496,8 +2547,9 @@
     const nowSec = liveNowSec();
     if (cached && cached.raw) {
       const cachedV1 = cached.raw.version === 'v1' || cached.raw.hasV2 === false;
+      const cachedV1Breakdown = !!(cached.raw.v1Crimes && (cached.raw.v1Crimes.theft != null || cached.raw.v1Crimes.sell_illegal_goods != null));
       const satisfies = cachedV1
-        ? (!o.v1Crimes || !!cached.raw.v1Crimes)
+        ? (Core.v1CacheHasReadableCrimeTotal(cached.raw) && (!o.v1Crimes || cachedV1Breakdown))
         : (!o.deep || (cached.hasPre && cached.hasSkills));
       const staleSameDay = Core.shouldStepBackSameDayJail(
         cached.raw.originalJailedTimestamp || cached.raw.jailedTimestamp,
@@ -2544,6 +2596,9 @@
           lastActionFetchedAt = latest.fetchedAt;
           lastActionStatus = latest.lastAction.status;
         }
+        if (!hasV2 && !v1Crimes && latest.criminalRecordTotal != null) {
+          v1Crimes = Core.v1CrimesFromTotal(latest.criminalRecordTotal);
+        }
         writePartialCache(id, Object.assign({
           cur, base, pre, jailedTimestamp: jailedTs, originalJailedTimestamp: originalJailedTs, nowSec, skills, version, hasV2, organizedCrimes, v1Crimes,
         }, lastActionBits()), { hasPre: !!pre, hasSkills: !!skills });
@@ -2563,13 +2618,25 @@
         jailedTs = Number(previousJailedTs) || 0;
       }
 
-      // Crimes 1.0: Fast Scan stays at 1 call. Profile / explicit Deep Check add cat=crimes.
+      // Crimes 1.0: read the lifetime crime total so a true zero is not rated as the prior.
+      // A missing or unreadable record is left unknown and keeps the prior.
       if (!hasV2) {
-        if (o.v1Crimes && !v1Crimes) {
+        if (Core.readableV1CrimeTotal(v1Crimes) == null) {
+          try {
+            throwIfAborted();
+            const rec = await apiQueue.fetchTorn('/v2/user/' + id + '/criminalrecord');
+            const total = Core.parseCriminalRecordTotal(rec);
+            if (total != null) v1Crimes = Core.v1CrimesFromTotal(total);
+          } catch (e) {
+            if (e && e.code === 'ABORTED') throw e;
+            recordDiagEvent('scan', e && e.code, 'criminalrecord unreadable');
+          }
+        }
+        if (o.v1Crimes && !(v1Crimes && (v1Crimes.theft != null || v1Crimes.sell_illegal_goods != null))) {
           throwIfAborted();
           const rV1 = await apiQueue.fetchTorn('/v2/user/' + id + '/personalstats?cat=crimes');
           const pV1 = Core.parseCrimesCat(rV1);
-          v1Crimes = pV1.v1Crimes;
+          if (pV1.v1Crimes) v1Crimes = pV1.v1Crimes;
           version = pV1.version || 'v1';
           if (pV1.organizedCrimes != null) organizedCrimes = pV1.organizedCrimes;
         }
@@ -4417,7 +4484,9 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         const isV1 = Core.isCrimesV1Estimate(est);
         const modeTag = isV1 ? c10MarkerHtml() : (est.hasSkills ? '' : '<span class="twin-sub">[fast]</span>');
         const crimeMeta = isV1
-          ? '· ' + Core.formatDays(est.daysSinceJail) + ' since jail'
+          ? (est.v1NoCrimes
+            ? '· No crimes / no warrant'
+            : '· ' + Core.formatDays(est.daysSinceJail) + ' since jail' + (Core.readableV1CrimeTotal(est.v1Crimes) != null ? ' · ' + Core.formatNum(est.totalOffenses) + ' crimes' : ''))
           : '· ' + Core.formatDays(est.daysSinceJail) + ' · ' + Core.formatNum(est.totalOffenses) + ' crimes';
         pillHtml = tierBadgeHtml(est.tier, est.tierLabel) +
           '<span class="twin-row-val">' + rangeStr + '</span>' +
@@ -4430,7 +4499,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
           ? '<ul class="twin-note-list">' + est.notes.map((n) => '<li>' + escapeHtml(n) + '</li>').join('') + '</ul>'
           : '';
         const deepLabel = isV1 ? 'Deep Check (Crimes 1.0)' : 'Deep Check (Skills + Reset Day)';
-        const showDeep = isV1 ? !est.v1Crimes : !est.hasSkills;
+        const showDeep = isV1 ? !(est.v1Crimes && (est.v1Crimes.theft != null || est.v1Crimes.sell_illegal_goods != null)) : !est.hasSkills;
         drawerHtml = isV1 ? `
           <div class="twin-row" style="justify-content:space-between;margin-bottom:4px;">
             <span><strong>C1.0 estimate:</strong> ${Core.formatMoney(est.mid)} (${Core.formatMoney(est.low)}–${Core.formatMoney(est.high)})</span>
