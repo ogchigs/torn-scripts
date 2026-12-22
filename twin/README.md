@@ -117,11 +117,12 @@ TWIN calls `api.torn.com` for Torn data. It does not click, attack, or submit an
 - Desktop search-page load: the script matches all `torn.com` pages, routes by the current URL, follows in-page URL changes, falls back to alternate User List markup, and puts the toolbar back if the page removes it. Off search, profile, and attack pages it stays inert.
 - **Hide inactive over 30 days** (default on) hides only scanned players inactive for more than 30 days. Last-active age is shown on scanned rows. Unknown or stale cached last-action values are not treated as current and are not silently hidden.
 - Crimes 1.0 players with a readable lifetime crime total of 0 are estimated at $0 and labeled **No crimes / no warrant**. Missing crime records keep the prior. Old cached Crimes 1.0 ratings are refreshed until that total is known.
+- Once Crimes 2.0 skills are loaded, Vandalism that looks like Graffiti and Theft that looks like Search for Cash add $0 to the warrant. This replaces the 1.7.0 $1,500 Graffiti and $2,650 Search-for-Cash weights. Fast Scan without skills still uses the category averages. Cached rows are re-estimated from stored raw stats.
 
 ## 1.7.0 changes
 
 - Same-day UTC jail-snapshot guard: if the newest `jailed` increment is on the current UTC day and the player is not currently in Jail or Federal, TWIN uses the previous jail date as the baseline instead of a false `<2d` / **NOT WORTH IT** ($0) reset. Currently jailed or federal players still **RESET** at $0. Crimes 1.0 applies this guard before the $2,342,926 prior.
-- Search-for-Cash theft tier: Crimes 2.0 players whose Shoplifting, Pickpocketing, and Burglary skills are all ≤ 10 value theft at $2,650 per offense. Higher theft skills keep the $10,215 default.
+- Search-for-Cash theft tier (replaced in 1.7.1): Crimes 2.0 players whose Shoplifting, Pickpocketing, and Burglary skills are all ≤ 10 used to value theft at $2,650 per offense. 1.7.1 leaves those theft offenses out of the warrant instead.
 - Crimes 2.0 estimate band is now **0.55×–2.0×** mid, matching the 69-arrest 10th–90th percentile backtest.
 - Opt-in anonymous arrest telemetry (`shareTelemetry`, default off) with a configurable collector URL, allowlisted payload sanitizer, and a Cloudflare Worker + D1 template in `twin/collector/`.
 
