@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         TWIN
 // @namespace    twin
-// @version      1.6.0
-// @description  Torn Detective Agency wanted-reward estimator with Advanced Search range slider, auto-Deep-Check, Crimes 1.0 estimates, Auto-scan, Feedback, and Copy Diagnostics.
+// @version      1.7.0
+// @description  Torn Detective Agency wanted-reward estimator with Advanced Search range slider, auto-Deep-Check, Crimes 1.0 estimates, Auto-scan, Feedback, Copy Diagnostics, and optional arrest telemetry.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/ogchigs/torn-scripts/main/twin.user.js
 // @downloadURL  https://raw.githubusercontent.com/ogchigs/torn-scripts/main/twin.user.js
@@ -10,12 +10,14 @@
 // @match        https://www.torn.com/loader.php?sid=UserList*
 // @match        https://www.torn.com/profiles.php*
 // @match        https://www.torn.com/loader.php?sid=attack*
+// @match        https://www.torn.com/page.php?sid=attack*
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_deleteValue
 // @grant        GM_xmlhttpRequest
 // @grant        GM_registerMenuCommand
 // @connect      api.torn.com
+// @connect      *
 // @run-at       document-idle
 // ==/UserScript==
 
@@ -30,7 +32,7 @@
   // CORE: pure model, skill tiebreakers, filtering & sorting (Node-tested)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.6.0';
+    const VERSION = '1.7.0';
     const CAT_KEYS = [
       'vandalism',
       'theft',
@@ -55,10 +57,13 @@
       illicitservices: 6666,
       cybercrime: 23310,
     };
+    const THEFT_SFC_WEIGHT = 2650;
+    const THEFT_SFC_SKILL_MAX = 10;
+    const THEFT_SFC_SKILLS = ['shoplifting', 'pickpocketing', 'burglary'];
     const FLAT_WEIGHT = 17761;
     const WARRANT_RATE = 0.20;
-    const RANGE_LOW_MULT = 0.5;
-    const RANGE_HIGH_MULT = 1.7;
+    const RANGE_LOW_MULT = 0.55;
+    const RANGE_HIGH_MULT = 2.0;
     const STAT_LIST = 'jailed,criminaloffenses,vandalism,theft,counterfeiting,fraud,illicitservices,cybercrime';
     const V1_MIN_DAYS = 2;
     const V1_PRIOR_MID = 2342926;
@@ -108,6 +113,8 @@
       hideNotWorthIt: false,
       hideV1: false,
       minDaysSinceJail: 'any',
+      shareTelemetry: false,
+      telemetryEndpoint: '',
     };
 
     function mergeSettings(saved) {
@@ -126,7 +133,17 @@
       s.hideNotWorthIt = !!s.hideNotWorthIt;
       s.hideV1 = !!s.hideV1;
       s.minDaysSinceJail = normalizeMinDaysSinceJail(s.minDaysSinceJail);
+      s.shareTelemetry = s.shareTelemetry === true;
+      s.telemetryEndpoint = normalizeTelemetryEndpoint(s.telemetryEndpoint);
       return s;
+    }
+
+    function normalizeTelemetryEndpoint(v) {
+      const raw = String(v == null ? '' : v).trim();
+      if (!raw) return '';
+      if (!/^https:\/\//i.test(raw)) return '';
+      if (/[\s<>'"]/.test(raw)) return '';
+      return raw.replace(/\/+$/, '');
     }
 
     function clampNum(v, min, max, fallback) {
@@ -261,6 +278,202 @@
       };
     }
 
+    function utcDateKey(sec) {
+      const n = Number(sec) || 0;
+      if (n <= 0) return null;
+      return new Date(n * 1000).toISOString().slice(0, 10);
+    }
+
+    function utcDayStart(sec) {
+      const key = utcDateKey(sec);
+      if (!key) return 0;
+      return Math.floor(new Date(key + 'T00:00:00Z').getTime() / 1000);
+    }
+
+    function isSameUtcDay(a, b) {
+      const da = utcDateKey(a);
+      const db = utcDateKey(b);
+      return !!(da && db && da === db);
+    }
+
+    function isCurrentlyJailed(domStatus) {
+      return domStatus === 'Jail' || domStatus === 'Federal';
+    }
+
+    /**
+     * Torn's daily jailed snapshot can increment on the current UTC day even when
+     * the player is already free. That false increment would otherwise look like a
+     * <2d recent jail and zero the warrant.
+     */
+    function shouldStepBackSameDayJail(jailedTimestamp, nowSec, domStatus) {
+      const ts = Number(jailedTimestamp) || 0;
+      const now = Number(nowSec) || 0;
+      if (ts <= 0 || now <= 0) return false;
+      if (isCurrentlyJailed(domStatus)) return false;
+      return isSameUtcDay(ts, now);
+    }
+
+    function previousJailLookupTimestamp(jailedTimestamp) {
+      const ts = Number(jailedTimestamp) || 0;
+      return ts > 1 ? ts - 1 : 0;
+    }
+
+    function resolveJailBaseline(input) {
+      const src = input && typeof input === 'object' ? input : {};
+      const original = Number(src.jailedTimestamp) || 0;
+      const nowSec = src.nowSec != null ? Number(src.nowSec) : Math.floor(Date.now() / 1000);
+      const domStatus = src.domStatus || 'Okay';
+      const hasPrev = src.previousJailedTimestamp != null && src.previousJailedTimestamp !== '';
+      const prev = hasPrev ? Number(src.previousJailedTimestamp) : null;
+
+      if (!shouldStepBackSameDayJail(original, nowSec, domStatus)) {
+        return {
+          jailedTimestamp: original,
+          originalJailedTimestamp: original,
+          previousJailedTimestamp: hasPrev && Number.isFinite(prev) ? prev : null,
+          steppedBack: false,
+          needsPreviousLookup: false,
+        };
+      }
+
+      if (!hasPrev || !Number.isFinite(prev)) {
+        return {
+          jailedTimestamp: original,
+          originalJailedTimestamp: original,
+          previousJailedTimestamp: null,
+          steppedBack: false,
+          needsPreviousLookup: true,
+        };
+      }
+
+      const resolved = prev > 0 ? prev : 0;
+      return {
+        jailedTimestamp: resolved,
+        originalJailedTimestamp: original,
+        previousJailedTimestamp: resolved,
+        steppedBack: true,
+        needsPreviousLookup: false,
+      };
+    }
+
+    function isSearchForCashTheftProfile(skills) {
+      if (!skills || typeof skills !== 'object') return false;
+      for (let i = 0; i < THEFT_SFC_SKILLS.length; i++) {
+        const key = THEFT_SFC_SKILLS[i];
+        if (skills[key] == null || skills[key] === '') return false;
+        const n = Number(skills[key]);
+        if (!Number.isFinite(n) || n > THEFT_SFC_SKILL_MAX) return false;
+      }
+      return true;
+    }
+
+    const TELEMETRY_FIELDS = [
+      'target_id',
+      'arrest_ts',
+      'actual_payout',
+      'pre_arrest_crime_deltas',
+      'days_since_jail',
+      'skills',
+      'crime_version',
+      'script_version',
+    ];
+    const TELEMETRY_SECRET_KEY = /^(api[_-]?key|key|authorization|auth|username|user[_-]?name|password|passwd|secret|token|cookie|session|logs?|private.*|diagnostics?)$/i;
+
+    function sanitizeNumericMap(value) {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+      const out = {};
+      const keys = Object.keys(value);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (!k || TELEMETRY_SECRET_KEY.test(k)) continue;
+        if (!/^[a-z0-9_]+$/i.test(k)) continue;
+        const n = Number(value[k]);
+        if (!Number.isFinite(n)) continue;
+        out[k] = n;
+      }
+      return out;
+    }
+
+    /**
+     * Allowlist-only arrest calibration payload. Secret / identity fields are dropped.
+     * Returns null when required calibration fields are missing or invalid.
+     */
+    function buildTelemetryPayload(input) {
+      const src = input && typeof input === 'object' ? input : {};
+      const targetId = Number(src.target_id != null ? src.target_id : src.targetId);
+      const arrestTs = Number(src.arrest_ts != null ? src.arrest_ts : src.arrestTs);
+      const payout = Number(src.actual_payout != null ? src.actual_payout : src.actualPayout);
+      if (!Number.isFinite(targetId) || targetId <= 0) return null;
+      if (!Number.isFinite(arrestTs) || arrestTs <= 0) return null;
+      if (!Number.isFinite(payout) || payout < 0) return null;
+
+      const crimeVersion = String(src.crime_version != null ? src.crime_version : (src.crimeVersion || '')).trim();
+      const scriptVersion = String(src.script_version != null ? src.script_version : (src.scriptVersion || VERSION)).trim();
+      const daysRaw = src.days_since_jail != null ? src.days_since_jail : src.daysSinceJail;
+      const days = daysRaw == null || daysRaw === '' ? null : Number(daysRaw);
+
+      const payload = {
+        target_id: Math.round(targetId),
+        arrest_ts: Math.round(arrestTs),
+        actual_payout: Math.round(payout),
+        pre_arrest_crime_deltas: sanitizeNumericMap(src.pre_arrest_crime_deltas || src.preArrestCrimeDeltas) || {},
+        days_since_jail: days != null && Number.isFinite(days) ? days : null,
+        skills: sanitizeNumericMap(src.skills) || {},
+        crime_version: crimeVersion === 'v1' || crimeVersion === 'v2' ? crimeVersion : 'v2',
+        script_version: scriptVersion || VERSION,
+      };
+
+      const leaked = Object.keys(src);
+      for (let i = 0; i < leaked.length; i++) {
+        if (TELEMETRY_SECRET_KEY.test(leaked[i])) {
+          // stripped by allowlist; keep scanning so callers can still send a clean payload
+        }
+      }
+      return payload;
+    }
+
+    function telemetryPayloadHasOnlyAllowlistedKeys(payload) {
+      if (!payload || typeof payload !== 'object') return false;
+      const keys = Object.keys(payload);
+      if (keys.length !== TELEMETRY_FIELDS.length) return false;
+      for (let i = 0; i < keys.length; i++) {
+        if (TELEMETRY_FIELDS.indexOf(keys[i]) === -1) return false;
+      }
+      return true;
+    }
+
+    function telemetryShouldSend(settings) {
+      const s = settings && typeof settings === 'object' ? settings : {};
+      return s.shareTelemetry === true && !!normalizeTelemetryEndpoint(s.telemetryEndpoint);
+    }
+
+    function parseArrestPayout(text) {
+      const s = String(text || '');
+      if (!/(you (have )?arrested|arrested you|wanted reward)/i.test(s)) return null;
+      const money = /\$\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{3,})(?:\.[0-9]+)?(?![kKmMbB])/;
+      const patterns = [
+        /\$\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{3,})(?:\.[0-9]+)?(?![kKmMbB])\s*(?:wanted\s+)?reward/i,
+        /(?:wanted\s+reward|you (?:have )?arrested|arrested you)[\s\S]{0,80}?\$\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{3,})(?:\.[0-9]+)?(?![kKmMbB])/i,
+        /claimed\s+(?:your\s+)?\$\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{3,})(?:\.[0-9]+)?(?![kKmMbB])/i,
+      ];
+      for (let i = 0; i < patterns.length; i++) {
+        const m = s.match(patterns[i]);
+        if (!m) continue;
+        const payout = Number(String(m[1]).replace(/,/g, ''));
+        if (Number.isFinite(payout) && payout > 0) {
+          return { arrested: true, actual_payout: Math.round(payout) };
+        }
+      }
+      const fallback = s.match(money);
+      if (fallback && /wanted reward/i.test(s)) {
+        const payout = Number(String(fallback[1]).replace(/,/g, ''));
+        if (Number.isFinite(payout) && payout > 0) {
+          return { arrested: true, actual_payout: Math.round(payout) };
+        }
+      }
+      return null;
+    }
+
     /**
      * Estimate warrant from cur, base, optional pre, jailedTimestamp, optional skills, version, domStatus.
      */
@@ -268,7 +481,7 @@
       const cur = (input && input.cur) || {};
       const base = (input && input.base) || null;
       const pre = (input && input.pre) || null;
-      const jailedTs = input && input.jailedTimestamp ? Number(input.jailedTimestamp) : 0;
+      const jailedTsRaw = input && input.jailedTimestamp ? Number(input.jailedTimestamp) : 0;
       const nowSec = input && input.nowSec ? Number(input.nowSec) : Math.floor(Date.now() / 1000);
       const skills = (input && input.skills && typeof input.skills === 'object') ? input.skills : null;
       const version = (input && input.version) || null;
@@ -277,6 +490,15 @@
         ? !!input.hasV2
         : (Object.prototype.hasOwnProperty.call(cur, 'criminaloffenses') || CAT_KEYS.some((k) => Object.prototype.hasOwnProperty.call(cur, k)));
 
+      const jailResolved = resolveJailBaseline({
+        jailedTimestamp: jailedTsRaw,
+        previousJailedTimestamp: input && Object.prototype.hasOwnProperty.call(input, 'previousJailedTimestamp')
+          ? input.previousJailedTimestamp
+          : undefined,
+        nowSec,
+        domStatus,
+      });
+      const jailedTs = jailResolved.jailedTimestamp;
       const daysSinceJail = jailedTs > 0 ? Math.max(0, (nowSec - jailedTs) / 86400) : null;
       const lastJailDate = jailedTs > 0 ? new Date(jailedTs * 1000).toISOString().slice(0, 10) : null;
 
@@ -421,6 +643,10 @@
         if (byCategory.fraud > 0 && skills.scamming != null && Number(skills.scamming) <= 5) {
           effWeights.fraud = 6000;
           notes.push('Fraud without Scamming (Scamming skill ' + skills.scamming + ')');
+        }
+        if (byCategory.theft > 0 && isSearchForCashTheftProfile(skills)) {
+          effWeights.theft = THEFT_SFC_WEIGHT;
+          notes.push('Theft looks like Search for Cash (Shoplifting, Pickpocketing, and Burglary all ≤ 10)');
         }
       }
 
@@ -1271,6 +1497,7 @@
           hideV1: !!setIn.hideV1,
           hideTraveling: setIn.hideTraveling !== false,
           minDaysSinceJail: normalizeMinDaysSinceJail(setIn.minDaysSinceJail),
+          shareTelemetry: setIn.shareTelemetry === true,
           sortBy: String(setIn.sortBy || 'original'),
           sliderRange: {
             minWarrant: jsonSafeNumber(minRaw, 0),
@@ -1326,8 +1553,27 @@
       V1_PRIOR_NOTE,
       V1_CRIME_KEYS,
       V1_CRIME_LABELS,
+      RANGE_LOW_MULT,
+      RANGE_HIGH_MULT,
+      THEFT_SFC_WEIGHT,
+      THEFT_SFC_SKILL_MAX,
+      TELEMETRY_FIELDS,
       isCrimesV1Estimate,
       v1PriorRange,
+      utcDateKey,
+      utcDayStart,
+      isSameUtcDay,
+      isCurrentlyJailed,
+      shouldStepBackSameDayJail,
+      previousJailLookupTimestamp,
+      resolveJailBaseline,
+      isSearchForCashTheftProfile,
+      normalizeTelemetryEndpoint,
+      sanitizeNumericMap,
+      buildTelemetryPayload,
+      telemetryPayloadHasOnlyAllowlistedKeys,
+      telemetryShouldSend,
+      parseArrestPayout,
       parseV1CrimesBreakdown,
       normalizePlayerIdSet,
       playerIdSetChanged,
@@ -1635,6 +1881,46 @@
       .finally(() => clearTimeout(timer));
   }
 
+  function httpPostJson(url, body, timeoutMs) {
+    const timeout = timeoutMs || REQUEST_TIMEOUT_MS;
+    const payload = typeof body === 'string' ? body : JSON.stringify(body || {});
+    const hdrs = { Accept: 'application/json', 'Content-Type': 'application/json' };
+    if (gmXhr) {
+      return new Promise((resolve, reject) => {
+        gmXhr({
+          method: 'POST',
+          url,
+          timeout,
+          anonymous: true,
+          headers: hdrs,
+          data: payload,
+          onload(res) {
+            resolve({ status: res.status, data: res.responseText || '' });
+          },
+          onerror: () => reject(new Error('Network error')),
+          ontimeout: () => reject(new Error('Request timed out')),
+        });
+      });
+    }
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = setTimeout(() => { if (ctrl) ctrl.abort(); }, timeout);
+    return window.fetch(url, {
+      method: 'POST',
+      headers: hdrs,
+      body: payload,
+      signal: ctrl ? ctrl.signal : undefined,
+      credentials: 'omit',
+    })
+      .then((r) => r.text().then((data) => ({ status: r.status, data })))
+      .catch((e) => {
+        if (e && (e.name === 'AbortError' || /abort/i.test(String(e.message || '')))) {
+          throw new Error('Request timed out');
+        }
+        throw e;
+      })
+      .finally(() => clearTimeout(timer));
+  }
+
   function readSharedRpm() {
     try {
       const raw = window.localStorage.getItem(RPM_STORE_KEY);
@@ -1793,6 +2079,51 @@
     });
   }
 
+  async function resolveScanJailBaseline(id, jailedTs, domStatus, nowSec) {
+    const original = Number(jailedTs) || 0;
+    if (!Core.shouldStepBackSameDayJail(original, nowSec, domStatus)) {
+      return {
+        jailedTimestamp: original,
+        originalJailedTimestamp: original,
+        previousJailedTimestamp: null,
+        jailGuardApplied: false,
+      };
+    }
+    let lookupTs = Core.previousJailLookupTimestamp(original);
+    if (lookupTs <= 0) {
+      return {
+        jailedTimestamp: 0,
+        originalJailedTimestamp: original,
+        previousJailedTimestamp: 0,
+        jailGuardApplied: true,
+      };
+    }
+    throwIfAborted();
+    let prevTs = 0;
+    const rPrev = await apiQueue.fetchTorn('/v2/user/' + id + '/personalstats?stat=' + Core.STAT_LIST + '&timestamp=' + lookupTs);
+    prevTs = Core.parsePersonalStatsArray(rPrev).timestamps.jailed || 0;
+    if (prevTs > 0 && Core.isSameUtcDay(prevTs, nowSec)) {
+      lookupTs = Core.previousJailLookupTimestamp(Core.utcDayStart(nowSec));
+      if (lookupTs > 0) {
+        throwIfAborted();
+        const rOlder = await apiQueue.fetchTorn('/v2/user/' + id + '/personalstats?stat=' + Core.STAT_LIST + '&timestamp=' + lookupTs);
+        prevTs = Core.parsePersonalStatsArray(rOlder).timestamps.jailed || 0;
+      }
+    }
+    const resolved = Core.resolveJailBaseline({
+      jailedTimestamp: original,
+      previousJailedTimestamp: prevTs,
+      nowSec,
+      domStatus,
+    });
+    return {
+      jailedTimestamp: resolved.jailedTimestamp,
+      originalJailedTimestamp: original,
+      previousJailedTimestamp: resolved.previousJailedTimestamp,
+      jailGuardApplied: true,
+    };
+  }
+
   /**
    * Fetch & compute a player's warrant estimate, reusing cache when fresh & deep enough.
    * opts: { deep: boolean, v1Crimes: boolean, domStatus: string, forceRefresh: boolean, fastSkipRecentJail: boolean }
@@ -1838,14 +2169,24 @@
       const satisfies = cachedV1
         ? (!o.v1Crimes || !!cached.raw.v1Crimes)
         : (!o.deep || (cached.hasPre && cached.hasSkills));
-      if (satisfies) {
+      const staleSameDay = Core.shouldStepBackSameDayJail(
+        cached.raw.originalJailedTimestamp || cached.raw.jailedTimestamp,
+        nowSec,
+        o.domStatus
+      ) && cached.raw.jailGuardApplied !== true;
+      if (satisfies && !staleSameDay) {
         const est = Core.estimateFromRaw(cached.raw, o.domStatus, nowSec);
         return { estimate: est, fromCache: true };
       }
     }
 
     let cur = cached && cached.raw ? cached.raw.cur : null;
-    let jailedTs = cached && cached.raw ? cached.raw.jailedTimestamp : 0;
+    let jailedTs = cached && cached.raw ? (cached.raw.originalJailedTimestamp || cached.raw.jailedTimestamp) : 0;
+    let previousJailedTs = cached && cached.raw && cached.raw.previousJailedTimestamp != null
+      ? cached.raw.previousJailedTimestamp
+      : null;
+    let jailGuardApplied = !!(cached && cached.raw && cached.raw.jailGuardApplied);
+    let originalJailedTs = jailedTs;
     let hasV2 = cached && cached.raw ? cached.raw.hasV2 : true;
     let base = cached && cached.raw ? cached.raw.base : null;
     let pre = cached && cached.raw ? cached.raw.pre : null;
@@ -1862,10 +2203,25 @@
         const p1 = Core.parsePersonalStatsArray(r1);
         cur = p1.map;
         jailedTs = p1.timestamps.jailed || 0;
+        originalJailedTs = jailedTs;
         hasV2 = p1.hasV2;
         writePartialCache(id, {
-          cur, base, pre, jailedTimestamp: jailedTs, nowSec, skills, version, hasV2, organizedCrimes, v1Crimes,
+          cur, base, pre, jailedTimestamp: jailedTs, originalJailedTimestamp: originalJailedTs, nowSec, skills, version, hasV2, organizedCrimes, v1Crimes,
         }, { hasPre: !!pre, hasSkills: !!skills });
+      }
+
+      if (!jailGuardApplied) {
+        const guarded = await resolveScanJailBaseline(id, originalJailedTs || jailedTs, o.domStatus, nowSec);
+        jailedTs = guarded.jailedTimestamp;
+        originalJailedTs = guarded.originalJailedTimestamp;
+        previousJailedTs = guarded.previousJailedTimestamp;
+        jailGuardApplied = guarded.jailGuardApplied;
+        if (jailGuardApplied) {
+          base = null;
+          pre = null;
+        }
+      } else if (previousJailedTs != null) {
+        jailedTs = Number(previousJailedTs) || 0;
       }
 
       // Crimes 1.0: Fast Scan stays at 1 call. Profile / explicit Deep Check add cat=crimes.
@@ -1879,7 +2235,8 @@
           if (pV1.organizedCrimes != null) organizedCrimes = pV1.organizedCrimes;
         }
         const raw = {
-          cur, base: null, pre: null, jailedTimestamp: jailedTs, nowSec, skills: null,
+          cur, base: null, pre: null, jailedTimestamp: jailedTs, originalJailedTimestamp: originalJailedTs,
+          previousJailedTimestamp: previousJailedTs, jailGuardApplied, nowSec, skills: null,
           version: 'v1', hasV2: false, organizedCrimes: organizedCrimes, v1Crimes: v1Crimes || null,
         };
         const est = Core.estimateFromRaw(raw, o.domStatus, nowSec);
@@ -1890,7 +2247,10 @@
       // Optional fast-skip if jailed within last 24h (1 call!)
       const daysSince = jailedTs > 0 ? Math.max(0, (nowSec - jailedTs) / 86400) : null;
       if (!o.deep && o.fastSkipRecentJail && daysSince !== null && daysSince < 1) {
-        const raw = { cur, base: null, pre: null, jailedTimestamp: jailedTs, nowSec, skills: null, version: 'v2', hasV2: true, fastSkipped: true, organizedCrimes };
+        const raw = {
+          cur, base: null, pre: null, jailedTimestamp: jailedTs, originalJailedTimestamp: originalJailedTs,
+          previousJailedTimestamp: previousJailedTs, jailGuardApplied, nowSec, skills: null, version: 'v2', hasV2: true, fastSkipped: true, organizedCrimes,
+        };
         const est = Core.estimateFromRaw(raw, o.domStatus, nowSec);
         setCachedEntry(id, { hasPre: false, hasSkills: false, raw });
         return { estimate: est, fromCache: false };
@@ -1902,7 +2262,8 @@
         const r2 = await apiQueue.fetchTorn('/v2/user/' + id + '/personalstats?stat=' + Core.STAT_LIST + '&timestamp=' + (jailedTs + 3600));
         base = Core.parsePersonalStatsArray(r2).map;
         writePartialCache(id, {
-          cur, base, pre, jailedTimestamp: jailedTs, nowSec, skills, version: version || 'v2', hasV2, organizedCrimes,
+          cur, base, pre, jailedTimestamp: jailedTs, originalJailedTimestamp: originalJailedTs,
+          previousJailedTimestamp: previousJailedTs, jailGuardApplied, nowSec, skills, version: version || 'v2', hasV2, organizedCrimes,
         }, { hasPre: !!pre, hasSkills: !!skills });
       } else if (!base) {
         base = {};
@@ -1914,7 +2275,8 @@
         const r3 = await apiQueue.fetchTorn('/v2/user/' + id + '/personalstats?stat=' + Core.STAT_LIST + '&timestamp=' + (jailedTs - 86400 + 3600));
         pre = Core.parsePersonalStatsArray(r3).map;
         writePartialCache(id, {
-          cur, base, pre, jailedTimestamp: jailedTs, nowSec, skills, version: version || 'v2', hasV2, organizedCrimes,
+          cur, base, pre, jailedTimestamp: jailedTs, originalJailedTimestamp: originalJailedTs,
+          previousJailedTimestamp: previousJailedTs, jailGuardApplied, nowSec, skills, version: version || 'v2', hasV2, organizedCrimes,
         }, { hasPre: !!pre, hasSkills: !!skills });
       }
 
@@ -1934,6 +2296,9 @@
         base,
         pre,
         jailedTimestamp: jailedTs,
+        originalJailedTimestamp: originalJailedTs,
+        previousJailedTimestamp: previousJailedTs,
+        jailGuardApplied,
         nowSec,
         skills,
         version: version || 'v2',
@@ -1948,7 +2313,8 @@
     } catch (err) {
       if (cur) {
         writePartialCache(id, {
-          cur, base, pre, jailedTimestamp: jailedTs, nowSec, skills, version, hasV2, organizedCrimes, v1Crimes,
+          cur, base, pre, jailedTimestamp: jailedTs, originalJailedTimestamp: originalJailedTs,
+          previousJailedTimestamp: previousJailedTs, jailGuardApplied, nowSec, skills, version, hasV2, organizedCrimes, v1Crimes,
         }, { hasPre: !!pre, hasSkills: !!skills });
       }
       throw err;
@@ -2390,11 +2756,21 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
           </label>
           <span class="twin-sub">Starts when the list loads or the result rows change. Turn off to scan only when you click Scan Visible. Saved immediately.</span>
         </div>
+        <div class="twin-field">
+          <label class="twin-check">
+            <input id="twin-share-telemetry" type="checkbox" ${settings.shareTelemetry ? 'checked' : ''} />
+            Share anonymous arrest calibration data (off by default)
+          </label>
+          <span class="twin-sub">Data shared: only anonymized arrest calibration payloads (<code>target_id</code>, <code>arrest_ts</code>, <code>actual_payout</code>, <code>pre_arrest_crime_deltas</code>, <code>days_since_jail</code>, <code>skills</code>, <code>crime_version</code>, <code>script_version</code>). Never your API key, username, or private logs.</span>
+          <span class="twin-sub">Data storage &amp; purpose: used solely to calibrate TWIN warrant accuracy. Nothing is sent unless this is on and a collector URL is set.</span>
+          <label for="twin-telemetry-endpoint">Telemetry collector URL (optional, https)</label>
+          <input id="twin-telemetry-endpoint" class="twin-input" type="url" autocomplete="off" placeholder="https://your-worker.example.workers.dev/v1/arrests" value="${escapeHtml(settings.telemetryEndpoint || '')}" />
+        </div>
         <table class="twin-tos">
           <caption>API Terms of Service (required when a key is stored)</caption>
-          <tr><th>Data Storage</th><td>Local only (browser/Torn PDA storage for cache &amp; saved targets)</td></tr>
-          <tr><th>Data Sharing</th><td>Nobody</td></tr>
-          <tr><th>Purpose</th><td>Personal use — estimating Detective Agency warrant rewards. May automatically scan the visible User List; you can turn Auto-scan off.</td></tr>
+          <tr><th>Data Storage</th><td>Local by default (browser/Torn PDA storage for cache &amp; saved targets). If you opt in and set a collector URL, anonymized arrest calibration payloads are stored on that collector.</td></tr>
+          <tr><th>Data Sharing</th><td>Nobody by default. Optional anonymous arrest telemetry only if you turn sharing on.</td></tr>
+          <tr><th>Purpose</th><td>Personal use — estimating Detective Agency warrant rewards. Optional telemetry is used solely to calibrate TWIN warrant accuracy. May automatically scan the visible User List; you can turn Auto-scan off.</td></tr>
           <tr><th>Key Storage</th><td>Stored locally only; sent only to api.torn.com</td></tr>
           <tr><th>Key Access Level</th><td>Public</td></tr>
         </table>
@@ -2433,6 +2809,8 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
       setApiKey(k);
       const pdaCb = backdrop.querySelector('#twin-pda-key');
       const autoScanCb = backdrop.querySelector('#twin-auto-scan-settings');
+      const telemetryCb = backdrop.querySelector('#twin-share-telemetry');
+      const telemetryIn = backdrop.querySelector('#twin-telemetry-endpoint');
       settings = Core.mergeSettings({
         usePdaKey: pdaCb ? pdaCb.checked : settings.usePdaKey,
         reqPerMin: Number(backdrop.querySelector('#twin-rpm-in').value),
@@ -2448,6 +2826,8 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         hideNotWorthIt: settings.hideNotWorthIt,
         hideV1: settings.hideV1,
         minDaysSinceJail: settings.minDaysSinceJail,
+        shareTelemetry: telemetryCb ? !!telemetryCb.checked : settings.shareTelemetry,
+        telemetryEndpoint: telemetryIn ? telemetryIn.value : settings.telemetryEndpoint,
       });
       store.set('twin_settings', settings);
       backdrop.remove();
@@ -2546,6 +2926,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         hideV1: ul ? !!ul.hideV1 : false,
         hideTraveling: ul ? ul.hideTraveling !== false : settings.hideTraveling !== false,
         minDaysSinceJail: ul ? ul.minDaysSinceJail : settings.minDaysSinceJail,
+        shareTelemetry: settings.shareTelemetry === true,
         sortBy: ul ? ul.sortBy : 'original',
         sliderRange: {
           minWarrant: ul ? ul.minWarrant : 0,
@@ -4265,10 +4646,57 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
   // =====================================================================
   // SURFACE 3: ATTACK PAGE (loader.php?sid=attack&user2ID=...)
   // =====================================================================
+  let lastAttackEstimate = null;
+  const telemetrySentKeys = {};
+
+  function maybeSendArrestTelemetry(targetId) {
+    if (!Core.telemetryShouldSend(settings)) return;
+    const parsed = Core.parseArrestPayout(document.body ? document.body.innerText || document.body.textContent || '' : '');
+    if (!parsed) return;
+    const est = lastAttackEstimate && String(lastAttackEstimate.targetId) === String(targetId)
+      ? lastAttackEstimate.estimate
+      : null;
+    const payload = Core.buildTelemetryPayload({
+      target_id: Number(targetId),
+      arrest_ts: Math.floor(Date.now() / 1000),
+      actual_payout: parsed.actual_payout,
+      pre_arrest_crime_deltas: est && est.byCategory ? est.byCategory : {},
+      days_since_jail: est ? est.daysSinceJail : null,
+      skills: est && est.skills ? est.skills : {},
+      crime_version: est && est.version ? est.version : 'v2',
+      script_version: Core.VERSION,
+    });
+    if (!payload || !Core.telemetryPayloadHasOnlyAllowlistedKeys(payload)) return;
+    const dedupe = String(targetId) + ':' + String(payload.actual_payout);
+    if (telemetrySentKeys[dedupe]) return;
+    telemetrySentKeys[dedupe] = true;
+    const endpoint = Core.normalizeTelemetryEndpoint(settings.telemetryEndpoint);
+    if (!endpoint) return;
+    try {
+      httpPostJson(endpoint, payload, REQUEST_TIMEOUT_MS).catch(() => { /* fire-and-forget */ });
+    } catch (e) { /* never block the attack page */ }
+  }
+
+  function watchAttackArrestTelemetry(targetId) {
+    maybeSendArrestTelemetry(targetId);
+    if (typeof MutationObserver !== 'function' || !document.body) return;
+    let scheduled = false;
+    const obs = new MutationObserver(() => {
+      if (scheduled) return;
+      scheduled = true;
+      setTimeout(() => {
+        scheduled = false;
+        maybeSendArrestTelemetry(targetId);
+      }, 250);
+    });
+    obs.observe(document.body, { childList: true, subtree: true, characterData: true });
+  }
+
   function initAttackPage() {
     const m = window.location.search.match(/[?&]user2ID=(\d+)/i);
     if (!m) return;
     const targetId = m[1];
+    watchAttackArrestTelemetry(targetId);
 
     function mountBanner() {
       if (document.getElementById('twin-attack-banner')) return true;
@@ -4302,6 +4730,8 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
       try {
         const res = await fetchPlayerEstimate(targetId, { deep: true, domStatus: detectAttackDomStatus(), forceRefresh });
         const est = res.estimate;
+        lastAttackEstimate = { targetId: String(targetId), estimate: est };
+        maybeSendArrestTelemetry(targetId);
         let text = '';
         if (est.tier === 'reset') {
           text = 'Warrant reset · ' + Core.formatDays(est.daysSinceJail) + ' since jail';
@@ -4354,7 +4784,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
     initUserListPage();
   } else if (path === '/profiles.php') {
     initProfilePage();
-  } else if (path === '/loader.php' && /[?&]sid=attack\b/i.test(search)) {
+  } else if ((path === '/loader.php' || path === '/page.php') && /[?&]sid=attack\b/i.test(search)) {
     initAttackPage();
   }
 })();

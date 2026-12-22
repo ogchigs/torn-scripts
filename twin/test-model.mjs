@@ -301,8 +301,8 @@ test('Slider scale includes $500k, $750k, $1M, $2M and labels read correctly', (
 
 
 // ---------- TWIN v1.2.0 ----------
-test('TWIN version is 1.6.0', () => {
-  assert.equal(Core.VERSION, '1.6.0');
+test('TWIN version is 1.7.0', () => {
+  assert.equal(Core.VERSION, '1.7.0');
 });
 test('mergeSettings defaults autoScan on and keeps an explicit off', () => {
   assert.equal(Core.mergeSettings(null).autoScan, true);
@@ -993,12 +993,14 @@ test('Turning Auto-scan off stops an auto-started scan and starts nothing new', 
 
 // ---------- TWIN v1.6.0: Feedback mail & Copy Diagnostics ----------
 test('Feedback opens Torn mail compose to OGChigs [2133812]', () => {
-  assert.equal(Core.VERSION, '1.6.0');
+  assert.equal(Core.VERSION, '1.7.0');
   assert.equal(Core.FEEDBACK_XID, '2133812');
   assert.equal(Core.FEEDBACK_URL, 'https://www.torn.com/messages.php#/p=compose&XID=2133812');
 
   const src = fs.readFileSync(new URL('../twin.user.js', import.meta.url), 'utf8');
-  assert.match(src, /@version\s+1\.6\.0/);
+  assert.match(src, /@version\s+1\.7\.0/);
+  assert.match(src, /@updateURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/twin\.user\.js/);
+  assert.match(src, /@downloadURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/twin\.user\.js/);
   assert.match(src, /class="twin-btn twin-btn-sm twin-feedback"/);
   assert.match(src, /href="' \+ Core\.FEEDBACK_URL \+ '" target="_blank" rel="noopener noreferrer"/);
   assert.match(src, /Diag copied!/);
@@ -1010,7 +1012,7 @@ test('Feedback opens Torn mail compose to OGChigs [2133812]', () => {
 });
 
 test('Diagnostics JSON includes the required structure and fields', () => {
-  assert.equal(Core.VERSION, '1.6.0');
+  assert.equal(Core.VERSION, '1.7.0');
   assert.equal(Core.FEEDBACK_URL, 'https://www.torn.com/messages.php#/p=compose&XID=2133812');
 
   const json = Core.formatDiagnosticsJson({
@@ -1062,7 +1064,7 @@ test('Diagnostics JSON includes the required structure and fields', () => {
 
   const obj = JSON.parse(json);
   assert.equal(obj.script, 'TWIN');
-  assert.equal(obj.version, '1.6.0');
+  assert.equal(obj.version, '1.7.0');
   assert.equal(obj.timestamp, '2026-12-22T18:00:00.000Z');
   assert.equal(obj.env.page, '/page.php?sid=UserList&sid=UserList');
   assert.equal(obj.env.viewport, '390x844');
@@ -1244,6 +1246,202 @@ test('Sort stays stable for tied Crimes 1.0, unscanned rows, and mixed tiers', (
   ], { sortBy: 'warrant_desc' });
   assert.deepEqual(tiedOrig.visible.map((r) => r.id), ['8', '9'], 'id is the final tiebreaker');
 });
+
+// ---------- TWIN v1.7.0: jail guard, SFC theft, calibrated band, telemetry ----------
+test('Same-day UTC jail-snapshot guard steps back when the player is not currently jailed', () => {
+  const nowSec = Math.floor(new Date('2026-12-22T15:00:00Z').getTime() / 1000);
+  const sameDayTs = Math.floor(new Date('2026-12-22T00:00:00Z').getTime() / 1000);
+  const previousTs = Math.floor(new Date('2026-12-10T00:00:00Z').getTime() / 1000);
+
+  assert.equal(Core.shouldStepBackSameDayJail(sameDayTs, nowSec, 'Okay'), true);
+  assert.equal(Core.shouldStepBackSameDayJail(sameDayTs, nowSec, 'Hospital'), true);
+  assert.equal(Core.shouldStepBackSameDayJail(sameDayTs, nowSec, 'Jail'), false);
+  assert.equal(Core.shouldStepBackSameDayJail(sameDayTs, nowSec, 'Federal'), false);
+
+  const resolved = Core.resolveJailBaseline({
+    jailedTimestamp: sameDayTs,
+    previousJailedTimestamp: previousTs,
+    nowSec,
+    domStatus: 'Okay',
+  });
+  assert.equal(resolved.steppedBack, true);
+  assert.equal(resolved.jailedTimestamp, previousTs);
+
+  const cur = { vandalism: 0, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 400, criminaloffenses: 400 };
+  const base = { vandalism: 0, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 200, criminaloffenses: 200 };
+  const guarded = Core.estimateWarrant({
+    cur, base, pre: base,
+    jailedTimestamp: sameDayTs,
+    previousJailedTimestamp: previousTs,
+    nowSec,
+    version: 'v2',
+    domStatus: 'Okay',
+  });
+  assert.ok(guarded.daysSinceJail >= 12, 'baseline uses the previous jail date');
+  assert.ok(guarded.mid > 0);
+  assert.notEqual(guarded.tierLabel, 'NOT WORTH IT');
+  assert.equal(guarded.lastJailDate, '2026-12-10');
+
+  const unguarded = Core.estimateWarrant({
+    cur, base, pre: base,
+    jailedTimestamp: sameDayTs,
+    nowSec,
+    version: 'v2',
+    domStatus: 'Okay',
+  });
+  assert.equal(unguarded.tier, 'low');
+  assert.equal(unguarded.tierLabel, 'NOT WORTH IT');
+});
+
+test('Same-day UTC jail snapshot still RESETs when the player is currently in Jail or Federal', () => {
+  const nowSec = Math.floor(new Date('2026-12-22T15:00:00Z').getTime() / 1000);
+  const sameDayTs = Math.floor(new Date('2026-12-22T00:00:00Z').getTime() / 1000);
+  const previousTs = Math.floor(new Date('2026-12-10T00:00:00Z').getTime() / 1000);
+  const cur = { vandalism: 0, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 400, criminaloffenses: 400 };
+
+  const jail = Core.estimateWarrant({
+    cur, base: cur, pre: cur,
+    jailedTimestamp: sameDayTs,
+    previousJailedTimestamp: previousTs,
+    nowSec,
+    version: 'v2',
+    domStatus: 'Jail',
+  });
+  assert.equal(jail.tier, 'reset');
+  assert.equal(jail.tierLabel, 'RESET');
+  assert.equal(jail.mid, 0);
+
+  const fed = Core.estimateWarrant({
+    cur: { jailed: 9 },
+    jailedTimestamp: sameDayTs,
+    previousJailedTimestamp: previousTs,
+    nowSec,
+    hasV2: false,
+    version: 'v1',
+    domStatus: 'Federal',
+  });
+  assert.equal(fed.tier, 'reset');
+  assert.equal(fed.mid, 0);
+});
+
+test('Crimes 1.0 applies the same-day jail guard before the default prior', () => {
+  const nowSec = Math.floor(new Date('2026-12-22T15:00:00Z').getTime() / 1000);
+  const sameDayTs = Math.floor(new Date('2026-12-22T00:00:00Z').getTime() / 1000);
+  const previousTs = Math.floor(new Date('2026-12-01T00:00:00Z').getTime() / 1000);
+
+  const recentFalse = Core.estimateWarrant({
+    cur: { jailed: 4 },
+    jailedTimestamp: sameDayTs,
+    nowSec,
+    hasV2: false,
+    version: 'v1',
+    domStatus: 'Okay',
+  });
+  assert.equal(recentFalse.tierLabel, 'RECENT JAIL');
+  assert.equal(recentFalse.mid, 0);
+
+  const guarded = Core.estimateWarrant({
+    cur: { jailed: 4 },
+    jailedTimestamp: sameDayTs,
+    previousJailedTimestamp: previousTs,
+    nowSec,
+    hasV2: false,
+    version: 'v1',
+    domStatus: 'Okay',
+  });
+  assert.equal(guarded.mid, 2342926);
+  assert.equal(guarded.v1Prior, true);
+  assert.equal(guarded.lastJailDate, '2026-12-01');
+});
+
+test('Search-for-Cash theft tier values theft at $2,650 when shop/pick/burglary skills are <= 10', () => {
+  const base = { vandalism: 0, theft: 100, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 100 };
+  const cur = { vandalism: 0, theft: 300, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 300 };
+  const nowSec = 1798000000;
+  const jailedTs = nowSec - 10 * 86400;
+
+  const sfc = Core.estimateWarrant({
+    cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, version: 'v2',
+    skills: { shoplifting: 10, pickpocketing: 4, burglary: 0, search_for_cash: 80 },
+  });
+  // 200 * 2650 * 0.20 = 106,000
+  assert.equal(sfc.mid, 106000);
+  assert.ok(sfc.notes.some((n) => n.includes('Search for Cash')));
+  assert.equal(Core.isSearchForCashTheftProfile({ shoplifting: 10, pickpocketing: 10, burglary: 10 }), true);
+
+  const skilled = Core.estimateWarrant({
+    cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, version: 'v2',
+    skills: { shoplifting: 11, pickpocketing: 4, burglary: 2, search_for_cash: 80 },
+  });
+  // 200 * 10215 * 0.20 = 408,600
+  assert.equal(skilled.mid, 408600);
+  assert.equal(skilled.notes.some((n) => n.includes('Search for Cash')), false);
+  assert.equal(Core.isSearchForCashTheftProfile({ shoplifting: 11, pickpocketing: 4, burglary: 2 }), false);
+
+  const noSkills = Core.estimateWarrant({
+    cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, version: 'v2', skills: null,
+  });
+  assert.equal(noSkills.mid, 408600);
+});
+
+test('Crimes 2.0 calibrated band is 0.55x–2.0x around mid', () => {
+  assert.equal(Core.RANGE_LOW_MULT, 0.55);
+  assert.equal(Core.RANGE_HIGH_MULT, 2.0);
+  const base = { vandalism: 1000, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 1000 };
+  const cur = { vandalism: 1300, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 1300 };
+  const nowSec = 1798000000;
+  const jailedTs = nowSec - 10 * 86400;
+  const est = Core.estimateWarrant({ cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, skills: null, version: 'v2' });
+  assert.equal(est.mid, 952500);
+  assert.equal(est.low, Math.round(est.mid * 0.55));
+  assert.equal(est.high, Math.round(est.mid * 2.0));
+});
+
+test('shareTelemetry defaults to false and the payload sanitizer strips secrets', () => {
+  assert.equal(Core.DEFAULT_SETTINGS.shareTelemetry, false);
+  assert.equal(Core.DEFAULT_SETTINGS.telemetryEndpoint, '');
+  assert.equal(Core.mergeSettings(null).shareTelemetry, false);
+  assert.equal(Core.mergeSettings({}).shareTelemetry, false);
+  assert.equal(Core.mergeSettings({ shareTelemetry: true }).shareTelemetry, true);
+  assert.equal(Core.mergeSettings({ shareTelemetry: 'yes' }).shareTelemetry, false);
+  assert.equal(Core.telemetryShouldSend({ shareTelemetry: false, telemetryEndpoint: 'https://example.workers.dev/v1/arrests' }), false);
+  assert.equal(Core.telemetryShouldSend({ shareTelemetry: true, telemetryEndpoint: '' }), false);
+  assert.equal(Core.telemetryShouldSend({ shareTelemetry: true, telemetryEndpoint: 'https://example.workers.dev/v1/arrests' }), true);
+
+  const clean = Core.buildTelemetryPayload({
+    target_id: 2133812,
+    arrest_ts: 1798000000,
+    actual_payout: 1801629,
+    pre_arrest_crime_deltas: { theft: 12, fraud: 3, api_key: 1 },
+    days_since_jail: 14.5,
+    skills: { burglary: 40, shoplifting: 8, key: 99 },
+    crime_version: 'v2',
+    script_version: '1.7.0',
+    api_key: 'SHOULD_NOT_LEAK_KEY',
+    apiKey: 'SHOULD_NOT_LEAK_KEY',
+    username: 'SomePlayer',
+    logs: ['private'],
+    diagnostics: { hasApiKey: true },
+    extra: 'drop-me',
+  });
+  assert.ok(clean);
+  assert.equal(Core.telemetryPayloadHasOnlyAllowlistedKeys(clean), true);
+  assert.deepEqual(Object.keys(clean).sort(), Core.TELEMETRY_FIELDS.slice().sort());
+  assert.equal(clean.target_id, 2133812);
+  assert.equal(clean.actual_payout, 1801629);
+  assert.equal(JSON.stringify(clean).includes('SHOULD_NOT_LEAK_KEY'), false);
+  assert.equal(JSON.stringify(clean).includes('SomePlayer'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(clean, 'api_key'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(clean, 'username'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(clean.skills, 'key'), false);
+  assert.equal(clean.skills.burglary, 40);
+
+  const src = fs.readFileSync(new URL('../twin.user.js', import.meta.url), 'utf8');
+  assert.match(src, /id="twin-share-telemetry"/);
+  assert.match(src, /Never your API key, username, or private logs/);
+  assert.match(src, /used solely to calibrate TWIN warrant accuracy/);
+});
+
 
 for (const t of queuedTests) {
   await t.fn();

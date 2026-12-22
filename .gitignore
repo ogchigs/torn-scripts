@@ -1,2 +1,4 @@
 company-desk/dist/
 node_modules/
+twin/collector/wrangler.toml
+twin/collector/.wrangler/

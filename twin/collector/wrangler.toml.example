@@ -1,0 +1,15 @@
+# Copy to wrangler.toml and fill in the D1 database id from:
+#   npx wrangler d1 create twin-arrest-telemetry
+#
+# Then:
+#   npx wrangler d1 execute twin-arrest-telemetry --remote --file=./schema.sql
+#   npx wrangler deploy
+
+name = "twin-arrest-telemetry"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "twin-arrest-telemetry"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"

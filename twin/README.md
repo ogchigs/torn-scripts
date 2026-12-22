@@ -38,18 +38,20 @@ If you tried an earlier build under its previous name, TWIN copies your saved se
 
 ## How the estimate works
 
-The Crimes 2.0 model was calibrated on 39 real warrants from saved 10★ Most Wanted reports.
+The Crimes 2.0 model was calibrated on real warrants, then re-checked against a 69-arrest calibration backtest.
 
 1. The `jailed` personal stat carries the date of the daily snapshot (00:00 UTC) when it last changed. That gives the last-jail snapshot **J**, accurate to about ±1 day.
-2. Offenses since jail, per category: `n_c = max(0, now_c − J_c) + 0.5 × max(0, J_c − (J−1 day)_c)`. Fast Scan leaves out the reset-day half.
-3. Mid estimate: `0.20 × Σ n_c × P_c`, with profit per offense of Vandalism $15,875, Theft $10,215, Counterfeiting $10,325, Fraud $47,365, Illicit Services $6,666, and Cybercrime $23,310. The flat fallback is `0.20 × $17,761 × total offenses`.
-4. Range: **low = 0.5 × mid**, **high = 1.7 × mid**. In calibration, the typical estimate was within about 26–29% of the real warrant.
-5. Skill tiebreakers, once skills are loaded:
+2. **Same-day UTC jail-snapshot guard:** if the newest `jailed` increment falls on the current UTC day and the player is **not** currently in Jail or Federal, TWIN steps back to the previous jail date before estimating. That avoids a false `<2d` recent-jail / **NOT WORTH IT** ($0) reset. If the player **is** currently in Jail or Federal, the warrant is still **RESET** at $0.
+3. Offenses since jail, per category: `n_c = max(0, now_c − J_c) + 0.5 × max(0, J_c − (J−1 day)_c)`. Fast Scan leaves out the reset-day half.
+4. Mid estimate: `0.20 × Σ n_c × P_c`, with profit per offense of Vandalism $15,875, Theft $10,215, Counterfeiting $10,325, Fraud $47,365, Illicit Services $6,666, and Cybercrime $23,310. The flat fallback is `0.20 × $17,761 × total offenses`.
+5. Range: **low = 0.55 × mid**, **high = 2.0 × mid**. Those multipliers match the cross-validated 10th–90th percentile across 69 real arrests.
+6. Skill tiebreakers, once skills are loaded:
    - Vandalism with Arson skill ≤ 5 is treated as Graffiti ($1,500 per offense).
    - Counterfeiting with Forgery ≥ 20 and Bootlegging ≤ 10 uses Forgery ($20,000). Forgery ≤ 5 and Bootlegging ≥ 20 uses Bootlegging ($800).
    - Fraud with Scamming ≤ 5 is lowered to $6,000.
+   - Theft with Shoplifting, Pickpocketing, **and** Burglary all ≤ 10 is treated as Search for Cash ($2,650 per offense). Any of those three skills above 10 keeps the default $10,215 theft average.
 
-**Crimes 1.0:** if call 1 has no Crimes 2.0 categories (`criminaloffenses` / v2 stats), TWIN treats the player as Crimes 1.0. Days since jail uses live now minus `timestamps.jailed`. Jail or Federal is RESET at $0. Jailed less than 2 days ago is **RECENT JAIL** with mid $0. Otherwise the mid is the typical warrant of Crimes 1.0 players listed on Most Wanted: **$2,342,926**, with low **$1,569,760** (0.67×) and high **$4,053,268** (1.73×). That mid lands in **HIGH VALUE**. The badge shows **C1.0 est.** This prior is **not** based on that player's crimes.
+**Crimes 1.0:** if call 1 has no Crimes 2.0 categories (`criminaloffenses` / v2 stats), TWIN treats the player as Crimes 1.0. The same-day jail guard runs first. Days since jail then uses live now minus the resolved jail timestamp. Jail or Federal is RESET at $0. Jailed less than 2 days ago is **RECENT JAIL** with mid $0. Otherwise the mid is the typical warrant of Crimes 1.0 players listed on Most Wanted: **$2,342,926**, with low **$1,569,760** (0.67×) and high **$4,053,268** (1.73×). That mid lands in **HIGH VALUE**. The badge shows **C1.0 est.** This prior is **not** based on that player's crimes.
 
 On a profile, or after you click Deep Check / Rescan on a Crimes 1.0 row, TWIN also calls `GET /v2/user/{id}/personalstats?cat=crimes` (1 Public call) and shows lifetime totals as pills: `total`, `sell_illegal_goods`, `theft`, `auto_theft`, `drug_deals`, `computer`, `fraud`, `murder`, `other`, `organized_crimes`. Those lifetime totals do not change the warrant prior.
 
@@ -61,7 +63,8 @@ On a profile, or after you click Deep Check / Rescan on a Crimes 1.0 row, TWIN a
 - Full Scan: up to 4 calls per Crimes 2.0 player. Crimes 1.0 stays at 1 call unless you click Deep Check or Rescan.
 - Deep Check / Rescan on Crimes 1.0: 1 extra `cat=crimes` call for the lifetime breakdown.
 - Profiles: Crimes 2.0 up to 4 calls, plus 1 call for bounties, plus 1 `cat=crimes` call. Crimes 1.0 profiles use the jail snapshot call, the `cat=crimes` breakdown, and bounties.
-- Attack page: same Crimes 1.0 estimate as the list (live Jail/Federal status still RESETS). Crimes 2.0 uses up to 4 calls.
+- Attack page: same Crimes 1.0 estimate as the list (live Jail/Federal status still RESETS). Crimes 2.0 uses up to 4 calls. A same-day jail snapshot on a player who is not currently jailed adds 1 lookup call so TWIN can step back to the previous jail date.
+- Optional arrest telemetry: off by default. When enabled, a fire-and-forget POST runs only after an arrest payout is detected on the attack result page.
 - Auto-scan uses the same Fast/Deep setting, 6h cache, Hide Traveling / Okay Only / Jail-Federal pre-filter, Auto-Deep-Check rules, and the shared cross-tab rolling-minute limiter (max 3 in flight).
 - Requests use a rolling 60-second window shared across tabs, with 2–3 calls in flight, capped by the configured rate (45 requests/min by default, adjustable from 10 to 90). If Torn returns error code 5, TWIN retries inside the same task with bounded backoff. Fatal API codes stop the scan. No request is dispatched while the tab is in the background.
 - The API key is sent in the `Authorization: ApiKey` header. A query-string fallback is used only if the transport rejects the header. The key is never logged.
@@ -72,15 +75,20 @@ On a profile, or after you click Deep Check / Rescan on a Crimes 1.0 row, TWIN a
 
 | Topic | TWIN |
 | --- | --- |
-| Data Storage | Local only (browser/Torn PDA storage for cache & saved targets) |
-| Data Sharing | Nobody |
-| Purpose | Personal use — estimating Detective Agency warrant rewards. TWIN may automatically scan the visible User List; you can turn Auto-scan off. |
+| Data Storage | Local by default (browser/Torn PDA storage for cache & saved targets). If you opt in and set a collector URL, anonymized arrest calibration payloads are stored on that collector. |
+| Data Sharing | Nobody by default. Optional anonymous arrest telemetry only if you turn sharing on. |
+| Purpose | Personal use — estimating Detective Agency warrant rewards. Optional telemetry is used solely to calibrate TWIN warrant accuracy. TWIN may automatically scan the visible User List; you can turn Auto-scan off. |
 | Key Storage | Stored locally only; sent only to `api.torn.com` |
 | Key Access Level | Public |
 
 The same table is shown in TWIN Settings, where the API key is entered.
 
-TWIN only calls `api.torn.com` for data. It does not click, attack, or submit anything on Torn. **Feedback** opens Torn's in-game mail compose page in a new tab when you click it.
+**Optional anonymous telemetry (off by default):** Settings includes `shareTelemetry` (default off) and `telemetryEndpoint` (default empty). The disclosure next to the toggle states:
+
+- **Data shared:** only anonymized arrest calibration payloads (`target_id`, `arrest_ts`, `actual_payout`, `pre_arrest_crime_deltas`, `days_since_jail`, `skills`, `crime_version`, `script_version`). Never the user's API key, username, or private logs.
+- **Data storage & purpose:** used solely to calibrate TWIN warrant accuracy.
+
+TWIN calls `api.torn.com` for Torn data. It does not click, attack, or submit anything on Torn. **Feedback** opens Torn's in-game mail compose page in a new tab when you click it. A collector template for the optional telemetry endpoint is in `twin/collector/`.
 
 ## Caveats
 
@@ -94,6 +102,13 @@ TWIN only calls `api.torn.com` for data. It does not click, attack, or submit an
 ## Feedback and Copy Diagnostics
 
 **Feedback** copies a JSON diagnostics snapshot (version, page, viewport, settings, list counts, scan state, and the last 10 sanitized errors) to the clipboard, flashes **Diag copied!** for about 2 seconds, and opens Torn mail compose to `OGChigs [2133812]` at `https://www.torn.com/messages.php#/p=compose&XID=2133812` in a new tab. Paste the snapshot into the mail, add your note, and send it yourself. **Copy Diag** copies the same snapshot without opening mail. The snapshot stays hidden: there is no diagnostics text box. `hasApiKey` is a boolean only. The key value, `key=` query parameters, and `Authorization: ApiKey` tokens are stripped before copy.
+
+## 1.7.0 changes
+
+- Same-day UTC jail-snapshot guard: if the newest `jailed` increment is on the current UTC day and the player is not currently in Jail or Federal, TWIN uses the previous jail date as the baseline instead of a false `<2d` / **NOT WORTH IT** ($0) reset. Currently jailed or federal players still **RESET** at $0. Crimes 1.0 applies this guard before the $2,342,926 prior.
+- Search-for-Cash theft tier: Crimes 2.0 players whose Shoplifting, Pickpocketing, and Burglary skills are all ≤ 10 value theft at $2,650 per offense. Higher theft skills keep the $10,215 default.
+- Crimes 2.0 estimate band is now **0.55×–2.0×** mid, matching the 69-arrest 10th–90th percentile backtest.
+- Opt-in anonymous arrest telemetry (`shareTelemetry`, default off) with a configurable collector URL, allowlisted payload sanitizer, and a Cloudflare Worker + D1 template in `twin/collector/`.
 
 ## 1.6.0 changes
 
@@ -133,4 +148,5 @@ TWIN only calls `api.torn.com` for data. It does not click, attack, or submit an
 
 - `../twin.user.js`: the userscript (source of truth; the update URL points here).
 - `twin/README.md`: this documentation.
-- `twin/test-model.mjs`: Node tests for the model, filters, range slider, pre-filter, Hide Traveling, Time since last jail, Auto-Deep-Check, Saved Targets, Crimes 1.0, Auto-scan, diagnostics sanitizing, Feedback mail URL, User List sort stability, and v1.3.0 scan/cache/rate-limit rules (`node twin/test-model.mjs` from the repository root). Calibration checks that need local research files skip cleanly when those files are absent.
+- `twin/test-model.mjs`: Node tests for the model, filters, range slider, pre-filter, Hide Traveling, Time since last jail, Auto-Deep-Check, Saved Targets, Crimes 1.0, Auto-scan, diagnostics sanitizing, Feedback mail URL, User List sort stability, v1.3.0 scan/cache/rate-limit rules, the same-day jail guard, Search-for-Cash theft tier, calibrated 0.55×–2.0× band, and telemetry sanitizer (`node twin/test-model.mjs` from the repository root). Calibration checks that need local research files skip cleanly when those files are absent.
+- `twin/collector/`: optional Cloudflare Worker + D1 collector template (`worker.js`, `schema.sql`, `wrangler.toml.example`, `README.md`) for the opt-in arrest telemetry endpoint.
