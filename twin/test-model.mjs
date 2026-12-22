@@ -79,7 +79,7 @@ test('Ken (2133812) live snapshot matches profit-model.md worked example', () =>
 });
 
 // 3. Skill tiebreaker: Graffiti vs Arson (Vandalism)
-test('Skill tiebreaker lowers Vandalism when Arson <= 5 (Graffiti)', () => {
+test('Skill tiebreaker leaves Graffiti vandalism out of the warrant when Arson <= 5', () => {
   const base = { vandalism: 1000, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 1000 };
   const cur = { vandalism: 1300, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 1300 };
   const nowSec = 1798000000;
@@ -87,12 +87,17 @@ test('Skill tiebreaker lowers Vandalism when Arson <= 5 (Graffiti)', () => {
 
   const noSkill = Core.estimateWarrant({ cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, skills: null, version: 'v2' });
   const graffiti = Core.estimateWarrant({ cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, skills: { arson: 2, graffiti: 100 }, version: 'v2' });
+  const missingArson = Core.estimateWarrant({ cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, skills: { graffiti: 100 }, version: 'v2' });
+  const arson = Core.estimateWarrant({ cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, skills: { arson: 6, graffiti: 100 }, version: 'v2' });
 
-  // 300 * 15875 * 0.2 = 952,500 vs 300 * 1500 * 0.2 = 90,000
+  // 300 * 15875 * 0.2 = 952,500. Missing skills are not treated as graffiti.
   assert.equal(noSkill.mid, 952500);
-  assert.equal(graffiti.mid, 90000);
-  assert.ok(graffiti.notes.some((n) => n.includes('Graffiti')));
+  assert.equal(missingArson.mid, 952500);
+  assert.equal(graffiti.mid, 0);
   assert.equal(graffiti.tier, 'low');
+  assert.ok(graffiti.notes.some((n) => n.includes('Graffiti')));
+  assert.equal(arson.mid, 952500);
+  assert.equal(Core.VANDALISM_GRAFFITI_WEIGHT, 0);
 });
 
 // 4. Skill tiebreaker: Forgery vs Bootlegging (Counterfeiting)
@@ -500,6 +505,7 @@ test('Skill tiebreaker can drop an auto-deep-checked hit out of the slider range
   const band = { minWarrant: 500000, maxWarrant: 1000000 };
   assert.equal(Core.shouldAutoDeepCheck(fastEst, Object.assign({ enabled: true }, band)), true);
   const deepEst = Core.estimateWarrant({ cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, skills: { arson: 2, graffiti: 90 }, version: 'v2' });
+  assert.equal(deepEst.mid, 0, 'Graffiti-only vandalism is left out of the warrant');
   assert.ok(deepEst.mid < 500000, 'Graffiti-only vandalism drops below $500k');
   const rows = [{ id: '1', origIdx: 0, domStatus: 'Okay', estimate: deepEst }];
   assert.deepEqual(Core.filterAndSortRows(rows, band).visible.map((r) => r.id), [], 'row drops out of range after deep check');
@@ -1414,7 +1420,7 @@ test('Crimes 1.0 applies the same-day jail guard before the default prior', () =
   assert.equal(guarded.lastJailDate, '2026-12-01');
 });
 
-test('Search-for-Cash theft tier values theft at $2,650 when shop/pick/burglary skills are <= 10', () => {
+test('Search-for-Cash theft is left out of the warrant when shop/pick/burglary skills are <= 10', () => {
   const base = { vandalism: 0, theft: 100, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 100 };
   const cur = { vandalism: 0, theft: 300, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 300 };
   const nowSec = 1798000000;
@@ -1424,10 +1430,12 @@ test('Search-for-Cash theft tier values theft at $2,650 when shop/pick/burglary 
     cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, version: 'v2',
     skills: { shoplifting: 10, pickpocketing: 4, burglary: 0, search_for_cash: 80 },
   });
-  // 200 * 2650 * 0.20 = 106,000
-  assert.equal(sfc.mid, 106000);
+  assert.equal(sfc.mid, 0);
+  assert.equal(sfc.tier, 'low');
   assert.ok(sfc.notes.some((n) => n.includes('Search for Cash')));
+  assert.equal(Core.THEFT_SFC_WEIGHT, 0);
   assert.equal(Core.isSearchForCashTheftProfile({ shoplifting: 10, pickpocketing: 10, burglary: 10 }), true);
+  assert.equal(Core.isSearchForCashTheftProfile({ shoplifting: 10, pickpocketing: 10 }), false);
 
   const skilled = Core.estimateWarrant({
     cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, version: 'v2',
@@ -1658,6 +1666,55 @@ test('v1.7.1: routing stays inert off search, profile, and attack pages', () => 
   assert.equal(src.includes('/v2/faction/attacks'), false);
   assert.equal(src.includes('STEALTH_ARREST_NOTE'), false);
   assert.equal(src.includes('fixture-ken-attacks'), false);
+});
+
+test('Paying crimes still count when graffiti or search-for-cash is excluded', () => {
+  const nowSec = 1798000000;
+  const jailedTs = nowSec - 10 * 86400;
+  const base = { vandalism: 100, theft: 50, counterfeiting: 0, fraud: 10, illicitservices: 0, cybercrime: 0, criminaloffenses: 160 };
+  const cur = { vandalism: 400, theft: 250, counterfeiting: 0, fraud: 30, illicitservices: 0, cybercrime: 0, criminaloffenses: 680 };
+  const mixed = Core.estimateWarrant({
+    cur, base, pre: base, jailedTimestamp: jailedTs, nowSec, version: 'v2',
+    skills: { arson: 2, graffiti: 80, shoplifting: 4, pickpocketing: 3, burglary: 2, search_for_cash: 70, scamming: 40 },
+  });
+  // Vandalism 300 and theft 200 are left out. Fraud 20 * 47365 * 0.20 = 189,460.
+  assert.equal(mixed.mid, 189460);
+  assert.equal(mixed.tier, 'maybe');
+
+  const cached = Core.estimateFromRaw({
+    cur: { vandalism: 400, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 400 },
+    base: { vandalism: 100, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 100 },
+    pre: { vandalism: 100, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 100 },
+    jailedTimestamp: jailedTs, version: 'v2', hasV2: true,
+    skills: { arson: 1, graffiti: 55 },
+  }, 'Okay', nowSec);
+  assert.equal(cached.mid, 0);
+});
+
+test('A $0 graffiti estimate sorts low and Hide Not Worth It can hide it', () => {
+  const nowSec = 1798000000;
+  const jailedTs = nowSec - 10 * 86400;
+  const graffiti = Core.estimateWarrant({
+    cur: { vandalism: 500, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 500 },
+    base: { vandalism: 100, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 100 },
+    pre: { vandalism: 100, theft: 0, counterfeiting: 0, fraud: 0, illicitservices: 0, cybercrime: 0, criminaloffenses: 100 },
+    jailedTimestamp: jailedTs, nowSec, version: 'v2',
+    skills: { arson: 3, graffiti: 90 },
+  });
+  const paying = Core.estimateWarrant({
+    cur: { vandalism: 0, theft: 0, counterfeiting: 0, fraud: 40, illicitservices: 0, cybercrime: 0, criminaloffenses: 40 },
+    base: { vandalism: 0, theft: 0, counterfeiting: 0, fraud: 10, illicitservices: 0, cybercrime: 0, criminaloffenses: 10 },
+    pre: { vandalism: 0, theft: 0, counterfeiting: 0, fraud: 10, illicitservices: 0, cybercrime: 0, criminaloffenses: 10 },
+    jailedTimestamp: jailedTs, nowSec, version: 'v2', skills: { scamming: 40 },
+  });
+  const rows = [
+    { id: 'g', origIdx: 0, domStatus: 'Okay', estimate: graffiti },
+    { id: 'p', origIdx: 1, domStatus: 'Okay', estimate: paying },
+  ];
+  const sorted = Core.filterAndSortRows(rows, { sortBy: 'warrant_desc', hideNotWorthIt: false, hideInactive30d: false, hideTraveling: false });
+  assert.deepEqual(sorted.visible.map((r) => r.id), ['p', 'g']);
+  const hidden = Core.filterAndSortRows(rows, { sortBy: 'warrant_desc', hideNotWorthIt: true, hideInactive30d: false, hideTraveling: false });
+  assert.deepEqual(hidden.visible.map((r) => r.id), ['p']);
 });
 
 

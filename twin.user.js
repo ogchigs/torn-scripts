@@ -56,8 +56,12 @@
       illicitservices: 6666,
       cybercrime: 23310,
     };
-    const THEFT_SFC_WEIGHT = 2650;
+    // Search for Cash cannot be counted separately. When skills say the theft
+    // record is Search for Cash, those theft offenses add $0 to the warrant.
+    const THEFT_SFC_WEIGHT = 0;
     const THEFT_SFC_SKILL_MAX = 10;
+    const VANDALISM_GRAFFITI_WEIGHT = 0;
+    const VANDALISM_GRAFFITI_ARSON_MAX = 5;
     const THEFT_SFC_SKILLS = ['shoplifting', 'pickpocketing', 'burglary'];
     const FLAT_WEIGHT = 17761;
     const WARRANT_RATE = 0.20;
@@ -683,9 +687,9 @@
       const notes = [];
 
       if (skills) {
-        if (byCategory.vandalism > 0 && skills.arson != null && Number(skills.arson) <= 5) {
-          effWeights.vandalism = 1500;
-          notes.push('Vandalism looks like Graffiti (Arson skill ' + skills.arson + ')');
+        if (byCategory.vandalism > 0 && skills.arson != null && Number(skills.arson) <= VANDALISM_GRAFFITI_ARSON_MAX) {
+          effWeights.vandalism = VANDALISM_GRAFFITI_WEIGHT;
+          notes.push('Vandalism looks like Graffiti (Arson skill ' + skills.arson + '); graffiti offenses are left out of the warrant estimate');
         }
         if (byCategory.counterfeiting > 0 && skills.forgery != null && skills.bootlegging != null) {
           const forg = Number(skills.forgery);
@@ -704,7 +708,7 @@
         }
         if (byCategory.theft > 0 && isSearchForCashTheftProfile(skills)) {
           effWeights.theft = THEFT_SFC_WEIGHT;
-          notes.push('Theft looks like Search for Cash (Shoplifting, Pickpocketing, and Burglary all ≤ 10)');
+          notes.push('Theft looks like Search for Cash (Shoplifting, Pickpocketing, and Burglary all ≤ 10); those theft offenses are left out of the warrant estimate');
         }
       }
 
@@ -1883,6 +1887,8 @@
       RANGE_HIGH_MULT,
       THEFT_SFC_WEIGHT,
       THEFT_SFC_SKILL_MAX,
+      VANDALISM_GRAFFITI_WEIGHT,
+      VANDALISM_GRAFFITI_ARSON_MAX,
       TELEMETRY_FIELDS,
       isCrimesV1Estimate,
       v1PriorRange,
