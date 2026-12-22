@@ -1,0 +1,4360 @@
+// ==UserScript==
+// @name         TWIN
+// @namespace    twin
+// @version      1.6.0
+// @description  Torn Detective Agency wanted-reward estimator with Advanced Search range slider, auto-Deep-Check, Crimes 1.0 estimates, Auto-scan, Feedback, and Copy Diagnostics.
+// @author       OGChigs
+// @updateURL    https://raw.githubusercontent.com/ogchigs/torn-scripts/main/twin.user.js
+// @downloadURL  https://raw.githubusercontent.com/ogchigs/torn-scripts/main/twin.user.js
+// @match        https://www.torn.com/page.php?sid=UserList*
+// @match        https://www.torn.com/loader.php?sid=UserList*
+// @match        https://www.torn.com/profiles.php*
+// @match        https://www.torn.com/loader.php?sid=attack*
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_deleteValue
+// @grant        GM_xmlhttpRequest
+// @grant        GM_registerMenuCommand
+// @connect      api.torn.com
+// @run-at       document-idle
+// ==/UserScript==
+
+// Calibrated Detective Agency Wanted Reward (warrant) estimator.
+// Display & analysis only: never clicks, attacks, or submits anything on Torn.
+// Compatible with Tampermonkey / Violentmonkey and Torn PDA (GM_* shims or PDA_httpGet + localStorage).
+
+(function () {
+  'use strict';
+
+  // =====================================================================
+  // CORE: pure model, skill tiebreakers, filtering & sorting (Node-tested)
+  // =====================================================================
+  const Core = (function () {
+    const VERSION = '1.6.0';
+    const CAT_KEYS = [
+      'vandalism',
+      'theft',
+      'counterfeiting',
+      'fraud',
+      'illicitservices',
+      'cybercrime',
+    ];
+    const CAT_LABELS = {
+      vandalism: 'Vandalism',
+      theft: 'Theft',
+      counterfeiting: 'Counterfeiting',
+      fraud: 'Fraud',
+      illicitservices: 'Illicit',
+      cybercrime: 'Cybercrime',
+    };
+    const CAT_WEIGHTS = {
+      vandalism: 15875,
+      theft: 10215,
+      counterfeiting: 10325,
+      fraud: 47365,
+      illicitservices: 6666,
+      cybercrime: 23310,
+    };
+    const FLAT_WEIGHT = 17761;
+    const WARRANT_RATE = 0.20;
+    const RANGE_LOW_MULT = 0.5;
+    const RANGE_HIGH_MULT = 1.7;
+    const STAT_LIST = 'jailed,criminaloffenses,vandalism,theft,counterfeiting,fraud,illicitservices,cybercrime';
+    const V1_MIN_DAYS = 2;
+    const V1_PRIOR_MID = 2342926;
+    const V1_PRIOR_LOW_MULT = 0.67;
+    const V1_PRIOR_HIGH_MULT = 1.73;
+    const V1_PRIOR_LOW = 1569760;
+    const V1_PRIOR_HIGH = 4053268;
+    const V1_PRIOR_NOTE = "Low confidence: Torn's API has no Crimes 1.0 crime history, so this is the typical warrant of Crimes 1.0 players listed on Most Wanted (8 listings, leave-one-out median error 26%, range 0.67×–1.73×). Not based on this player's crimes.";
+    const V1_CRIME_KEYS = [
+      'total',
+      'sell_illegal_goods',
+      'theft',
+      'auto_theft',
+      'drug_deals',
+      'computer',
+      'fraud',
+      'murder',
+      'other',
+      'organized_crimes',
+    ];
+    const V1_CRIME_LABELS = {
+      total: 'Total',
+      sell_illegal_goods: 'Sell illegal goods',
+      theft: 'Theft',
+      auto_theft: 'Auto theft',
+      drug_deals: 'Drug deals',
+      computer: 'Computer',
+      fraud: 'Fraud',
+      murder: 'Murder',
+      other: 'Other',
+      organized_crimes: 'Organized crimes',
+    };
+    const AUTO_SCAN_DEBOUNCE_MS = 700;
+
+    const DEFAULT_SETTINGS = {
+      usePdaKey: true,
+      cacheTtlHours: 6,
+      reqPerMin: 45,
+      fastScan: true,
+      fastSkipRecentJail: false,
+      barCollapsed: false,
+      autoDeepCheck: true,
+      autoScan: true,
+      savedOpen: false,
+      hideTraveling: true,
+      okayOnly: false,
+      hideNotWorthIt: false,
+      hideV1: false,
+      minDaysSinceJail: 'any',
+    };
+
+    function mergeSettings(saved) {
+      const s = Object.assign({}, DEFAULT_SETTINGS, saved && typeof saved === 'object' ? saved : {});
+      s.cacheTtlHours = clampNum(s.cacheTtlHours, 0.5, 72, DEFAULT_SETTINGS.cacheTtlHours);
+      s.reqPerMin = clampNum(s.reqPerMin, 10, 90, DEFAULT_SETTINGS.reqPerMin);
+      s.usePdaKey = !!s.usePdaKey;
+      s.fastScan = !!s.fastScan;
+      s.fastSkipRecentJail = !!s.fastSkipRecentJail;
+      s.barCollapsed = !!s.barCollapsed;
+      s.autoDeepCheck = s.autoDeepCheck !== false;
+      s.autoScan = s.autoScan !== false;
+      s.savedOpen = !!s.savedOpen;
+      s.hideTraveling = s.hideTraveling !== false;
+      s.okayOnly = !!s.okayOnly;
+      s.hideNotWorthIt = !!s.hideNotWorthIt;
+      s.hideV1 = !!s.hideV1;
+      s.minDaysSinceJail = normalizeMinDaysSinceJail(s.minDaysSinceJail);
+      return s;
+    }
+
+    function clampNum(v, min, max, fallback) {
+      const n = Number(v);
+      if (!Number.isFinite(n)) return fallback;
+      return Math.min(max, Math.max(min, n));
+    }
+
+    function formatMoney(n) {
+      if (n == null || !Number.isFinite(n)) return '—';
+      const abs = Math.abs(n);
+      const sign = n < 0 ? '-' : '';
+      if (abs >= 1e9) return sign + '$' + (abs / 1e9).toFixed(2) + 'B';
+      if (abs >= 1e6) return sign + '$' + (abs / 1e6).toFixed(2) + 'M';
+      if (abs >= 1e3) return sign + '$' + Math.round(abs / 1e3) + 'k';
+      return sign + '$' + Math.round(abs);
+    }
+
+    // Stepped warrant scale for the dual-handle range slider (last stop = no upper cap).
+    const WARRANT_SCALE = [0, 50000, 100000, 150000, 200000, 250000, 350000, 500000, 750000, 1000000, 1500000, 2000000, 3000000, 5000000, 7500000, 10000000, Infinity];
+
+    function formatScaleValue(v) {
+      if (v === Infinity || v == null || !Number.isFinite(Number(v))) return v === 0 ? '$0' : 'Any';
+      const n = Number(v);
+      if (n === 0) return '$0';
+      if (n >= 1e6) return '$' + String(Math.round((n / 1e6) * 100) / 100) + 'M';
+      if (n >= 1e3) return '$' + String(Math.round(n / 1e3)) + 'k';
+      return '$' + Math.round(n);
+    }
+
+    /** Clamp two slider indices so 0 <= lo <= hi <= last. Returns dollar values too. */
+    function normalizeRangeIndices(loIdx, hiIdx) {
+      const last = WARRANT_SCALE.length - 1;
+      let lo = Math.round(Number(loIdx));
+      let hi = Math.round(Number(hiIdx));
+      if (!Number.isFinite(lo)) lo = 0;
+      if (!Number.isFinite(hi)) hi = last;
+      lo = Math.min(last, Math.max(0, lo));
+      hi = Math.min(last, Math.max(0, hi));
+      if (lo > hi) { const t = lo; lo = hi; hi = t; }
+      return { loIdx: lo, hiIdx: hi, minWarrant: WARRANT_SCALE[lo], maxWarrant: WARRANT_SCALE[hi] };
+    }
+
+    function formatRangeLabel(minWarrant, maxWarrant) {
+      const lo = Number(minWarrant) > 0 ? Number(minWarrant) : 0;
+      const hi = maxWarrant === Infinity || maxWarrant == null || !Number.isFinite(Number(maxWarrant)) ? Infinity : Number(maxWarrant);
+      if (lo === 0 && hi === Infinity) return 'Warrant: Any';
+      if (hi === Infinity) return 'Warrant: ' + formatScaleValue(lo) + '+';
+      if (lo === 0) return 'Warrant: up to ' + formatScaleValue(hi);
+      return 'Warrant: ' + formatScaleValue(lo) + ' – ' + formatScaleValue(hi);
+    }
+
+    function formatDays(d) {
+      if (d == null || !Number.isFinite(d)) return '—';
+      if (d < 1) return d.toFixed(1) + 'd';
+      if (d < 10) return d.toFixed(1) + 'd';
+      return Math.round(d) + 'd';
+    }
+
+    function formatNum(n) {
+      if (n == null || !Number.isFinite(n)) return '0';
+      const rounded = Math.round(n * 10) / 10;
+      return rounded.toLocaleString('en-US');
+    }
+
+    /**
+     * Parse /v2/user/{id}/personalstats?stat=... response into { map, timestamps, hasV2 }.
+     */
+    function parsePersonalStatsArray(resp) {
+      const map = {};
+      const timestamps = {};
+      const list = resp && Array.isArray(resp.personalstats) ? resp.personalstats : [];
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i];
+        if (!item || typeof item.name !== 'string') continue;
+        map[item.name] = Number(item.value) || 0;
+        if (item.timestamp != null) {
+          timestamps[item.name] = Number(item.timestamp) || 0;
+        }
+      }
+      const hasV2 = Object.prototype.hasOwnProperty.call(map, 'criminaloffenses') ||
+        CAT_KEYS.some((k) => Object.prototype.hasOwnProperty.call(map, k));
+      return { map, timestamps, hasV2 };
+    }
+
+    function parseV1CrimesBreakdown(crimes) {
+      if (!crimes || typeof crimes !== 'object') return null;
+      const looksV1 = crimes.version === 'v1' ||
+        (crimes.sell_illegal_goods != null && !crimes.offenses && !crimes.skills);
+      if (!looksV1) return null;
+      const out = {};
+      for (let i = 0; i < V1_CRIME_KEYS.length; i++) {
+        const k = V1_CRIME_KEYS[i];
+        out[k] = crimes[k] != null ? Number(crimes[k]) || 0 : 0;
+      }
+      return out;
+    }
+
+    /**
+     * Parse /v2/user/{id}/personalstats?cat=crimes response.
+     * Crimes 2.0: { offenses, skills, version }.
+     * Crimes 1.0: lifetime category totals on the crimes object itself.
+     */
+    function parseCrimesCat(resp) {
+      const crimes = resp && resp.personalstats && resp.personalstats.crimes;
+      if (!crimes || typeof crimes !== 'object') {
+        return { version: null, skills: null, organizedCrimes: null, v1Crimes: null };
+      }
+      const v1Crimes = parseV1CrimesBreakdown(crimes);
+      const version = crimes.version || (v1Crimes ? 'v1' : null);
+      const skills = crimes.skills && typeof crimes.skills === 'object' ? Object.assign({}, crimes.skills) : null;
+      let organizedCrimes = null;
+      if (crimes.offenses && crimes.offenses.organized_crimes != null) {
+        organizedCrimes = Number(crimes.offenses.organized_crimes);
+      } else if (v1Crimes && v1Crimes.organized_crimes != null) {
+        organizedCrimes = Number(v1Crimes.organized_crimes);
+      } else if (crimes.organized_crimes != null) {
+        organizedCrimes = Number(crimes.organized_crimes);
+      }
+      return { version, skills, organizedCrimes, v1Crimes };
+    }
+
+    function isCrimesV1Estimate(est) {
+      return !!(est && (est.version === 'v1' || est.v1Prior || est.tier === 'v1' || est.status === 'v1'));
+    }
+
+    function v1PriorRange() {
+      return {
+        mid: V1_PRIOR_MID,
+        low: V1_PRIOR_LOW,
+        high: V1_PRIOR_HIGH,
+      };
+    }
+
+    /**
+     * Estimate warrant from cur, base, optional pre, jailedTimestamp, optional skills, version, domStatus.
+     */
+    function estimateWarrant(input) {
+      const cur = (input && input.cur) || {};
+      const base = (input && input.base) || null;
+      const pre = (input && input.pre) || null;
+      const jailedTs = input && input.jailedTimestamp ? Number(input.jailedTimestamp) : 0;
+      const nowSec = input && input.nowSec ? Number(input.nowSec) : Math.floor(Date.now() / 1000);
+      const skills = (input && input.skills && typeof input.skills === 'object') ? input.skills : null;
+      const version = (input && input.version) || null;
+      const domStatus = (input && input.domStatus) || 'Okay';
+      const hasV2 = input && input.hasV2 !== undefined
+        ? !!input.hasV2
+        : (Object.prototype.hasOwnProperty.call(cur, 'criminaloffenses') || CAT_KEYS.some((k) => Object.prototype.hasOwnProperty.call(cur, k)));
+
+      const daysSinceJail = jailedTs > 0 ? Math.max(0, (nowSec - jailedTs) / 86400) : null;
+      const lastJailDate = jailedTs > 0 ? new Date(jailedTs * 1000).toISOString().slice(0, 10) : null;
+
+      // Crimes 1.0: no v2 offense history. Estimate from jail timing + a Most Wanted prior.
+      if (version === 'v1' || !hasV2) {
+        const v1Crimes = input && input.v1Crimes && typeof input.v1Crimes === 'object' ? input.v1Crimes : null;
+        const organizedCrimes = input && input.organizedCrimes != null
+          ? Number(input.organizedCrimes)
+          : (v1Crimes && v1Crimes.organized_crimes != null ? Number(v1Crimes.organized_crimes) : null);
+        const notes = [V1_PRIOR_NOTE];
+        let tier = 'high';
+        let tierLabel = 'HIGH VALUE';
+        let mid = V1_PRIOR_MID;
+        let low = V1_PRIOR_LOW;
+        let high = V1_PRIOR_HIGH;
+        let v1Prior = true;
+
+        if (domStatus === 'Jail' || domStatus === 'Federal') {
+          tier = 'reset';
+          tierLabel = 'RESET';
+          mid = 0;
+          low = 0;
+          high = 0;
+          v1Prior = false;
+          notes.length = 0;
+          notes.push('Player is currently in ' + domStatus + '. Warrant resets on jail.');
+        } else if (daysSinceJail !== null && daysSinceJail < V1_MIN_DAYS) {
+          tier = 'low';
+          tierLabel = 'RECENT JAIL';
+          mid = 0;
+          low = 0;
+          high = 0;
+          v1Prior = false;
+          notes.length = 0;
+          notes.push('Jailed less than ' + V1_MIN_DAYS + ' days ago — warrant treated as recent jail.');
+        } else {
+          if (mid < 100000) {
+            tier = 'low';
+            tierLabel = 'NOT WORTH IT';
+          } else if (mid < 500000) {
+            tier = 'maybe';
+            tierLabel = 'MAYBE';
+          } else if (mid < 2000000) {
+            tier = 'worth';
+            tierLabel = 'WORTH IT';
+          } else {
+            tier = 'high';
+            tierLabel = 'HIGH VALUE';
+          }
+        }
+
+        return {
+          status: 'ok',
+          version: 'v1',
+          v1Prior,
+          tier,
+          tierLabel,
+          mid,
+          low,
+          high,
+          flatMid: mid,
+          rawCatMid: mid,
+          totalOffenses: v1Crimes && v1Crimes.total != null ? Number(v1Crimes.total) || 0 : 0,
+          byCategory: {},
+          daysSinceJail,
+          lastJailDate,
+          domStatus,
+          skills: null,
+          notes,
+          longStreakCaution: false,
+          hasPre: false,
+          hasSkills: false,
+          fastSkipped: false,
+          organizedCrimes,
+          v1Crimes,
+        };
+      }
+
+      // Fast-skip recently jailed (<1 day)
+      if (input && input.fastSkipped) {
+        const isReset = domStatus === 'Jail' || domStatus === 'Federal';
+        return {
+          status: 'ok',
+          version: 'v2',
+          tier: isReset ? 'reset' : 'low',
+          tierLabel: isReset ? 'RESET' : 'RECENT JAIL',
+          mid: 0,
+          low: 0,
+          high: 0,
+          flatMid: 0,
+          rawCatMid: 0,
+          totalOffenses: 0,
+          byCategory: {},
+          daysSinceJail,
+          lastJailDate,
+          domStatus,
+          skills,
+          notes: ['Recently jailed (<1d) — skipped baseline call in Fast Scan'],
+          longStreakCaution: false,
+          hasPre: false,
+          hasSkills: !!skills,
+          fastSkipped: true,
+          organizedCrimes: input && input.organizedCrimes != null ? Number(input.organizedCrimes) : null,
+        };
+      }
+
+      const byCategory = {};
+      let totalOffenses = 0;
+
+      for (let i = 0; i < CAT_KEYS.length; i++) {
+        const c = CAT_KEYS[i];
+        const curVal = Number(cur[c]) || 0;
+        const baseVal = base ? (Number(base[c]) || 0) : curVal;
+        const preVal = pre ? (Number(pre[c]) || 0) : null;
+        const delta = Math.max(0, curVal - baseVal);
+        const reset = preVal !== null ? Math.max(0, baseVal - preVal) : 0;
+        const n = delta + 0.5 * reset;
+        byCategory[c] = n;
+        totalOffenses += n;
+      }
+
+      // Skill tiebreaker adjustments
+      const effWeights = Object.assign({}, CAT_WEIGHTS);
+      const notes = [];
+
+      if (skills) {
+        if (byCategory.vandalism > 0 && skills.arson != null && Number(skills.arson) <= 5) {
+          effWeights.vandalism = 1500;
+          notes.push('Vandalism looks like Graffiti (Arson skill ' + skills.arson + ')');
+        }
+        if (byCategory.counterfeiting > 0 && skills.forgery != null && skills.bootlegging != null) {
+          const forg = Number(skills.forgery);
+          const boot = Number(skills.bootlegging);
+          if (forg >= 20 && boot <= 10) {
+            effWeights.counterfeiting = 20000;
+            notes.push('Counterfeiting looks like Forgery (Forgery ' + forg + ', Bootlegging ' + boot + ')');
+          } else if (forg <= 5 && boot >= 20) {
+            effWeights.counterfeiting = 800;
+            notes.push('Counterfeiting looks like Bootlegging (Bootlegging ' + boot + ', Forgery ' + forg + ')');
+          }
+        }
+        if (byCategory.fraud > 0 && skills.scamming != null && Number(skills.scamming) <= 5) {
+          effWeights.fraud = 6000;
+          notes.push('Fraud without Scamming (Scamming skill ' + skills.scamming + ')');
+        }
+      }
+
+      let weightedProfit = 0;
+      let rawWeightedProfit = 0;
+      for (let i = 0; i < CAT_KEYS.length; i++) {
+        const c = CAT_KEYS[i];
+        weightedProfit += byCategory[c] * effWeights[c];
+        rawWeightedProfit += byCategory[c] * CAT_WEIGHTS[c];
+      }
+
+      const mid = Math.round(WARRANT_RATE * weightedProfit);
+      const rawCatMid = Math.round(WARRANT_RATE * rawWeightedProfit);
+      const flatMid = Math.round(WARRANT_RATE * FLAT_WEIGHT * totalOffenses);
+      const low = Math.round(mid * RANGE_LOW_MULT);
+      const high = Math.round(mid * RANGE_HIGH_MULT);
+
+      // Fraud-heavy spread note
+      if (
+        byCategory.fraud > 0 &&
+        weightedProfit > 0 &&
+        (byCategory.fraud * effWeights.fraud) >= 0.45 * weightedProfit &&
+        Math.abs(mid - flatMid) >= 200000
+      ) {
+        notes.push('Fraud-heavy spread — flat model gives ' + formatMoney(flatMid));
+      }
+
+      const longStreakCaution = daysSinceJail !== null && daysSinceJail > 90;
+      if (longStreakCaution) {
+        notes.push('Long jail-free streak (>90d) — could have hidden crit-fail reset');
+      }
+
+      if (!pre) {
+        notes.push('Fast scan (reset-day half-credit skipped)');
+      }
+
+      // Profitability / arrest-worthiness tier
+      let tier = 'low';
+      let tierLabel = 'NOT WORTH IT';
+      if (domStatus === 'Jail' || domStatus === 'Federal') {
+        tier = 'reset';
+        tierLabel = 'RESET';
+      } else if (mid < 100000 || (daysSinceJail !== null && daysSinceJail < 2)) {
+        tier = 'low';
+        tierLabel = 'NOT WORTH IT';
+      } else if (mid < 500000) {
+        tier = 'maybe';
+        tierLabel = 'MAYBE';
+      } else if (mid < 2000000) {
+        tier = 'worth';
+        tierLabel = 'WORTH IT';
+      } else {
+        tier = 'high';
+        tierLabel = 'HIGH VALUE';
+      }
+
+      return {
+        status: 'ok',
+        version: 'v2',
+        tier,
+        tierLabel,
+        mid,
+        low,
+        high,
+        flatMid,
+        rawCatMid,
+        totalOffenses,
+        byCategory,
+        daysSinceJail,
+        lastJailDate,
+        domStatus,
+        skills,
+        notes,
+        longStreakCaution,
+        hasPre: !!pre,
+        hasSkills: !!skills,
+        fastSkipped: false,
+        organizedCrimes: input && input.organizedCrimes != null ? Number(input.organizedCrimes) : null,
+      };
+    }
+
+    /** Recompute an estimate from cached raw stats using live now + live DOM status. */
+    function estimateFromRaw(raw, domStatus, nowSec) {
+      const src = raw && typeof raw === 'object' ? raw : {};
+      return estimateWarrant(Object.assign({}, src, {
+        domStatus: domStatus || src.domStatus || 'Okay',
+        nowSec: nowSec != null ? Number(nowSec) : Math.floor(Date.now() / 1000),
+      }));
+    }
+
+    function daysSinceJailNow(jailedTimestamp, nowSec) {
+      const jailedTs = Number(jailedTimestamp) || 0;
+      if (jailedTs <= 0) return null;
+      const now = nowSec != null ? Number(nowSec) : Math.floor(Date.now() / 1000);
+      return Math.max(0, (now - jailedTs) / 86400);
+    }
+
+    const FATAL_API_CODES = [1, 2, 5, 8, 9, 10, 13, 14, 16, 17, 18];
+
+    function isFatalApiCode(code) {
+      return FATAL_API_CODES.indexOf(Number(code)) !== -1;
+    }
+
+    function fatalApiMessage(code) {
+      const c = Number(code);
+      if (c === 5) return 'Rate limited (code 5) — scan stopped.';
+      if (c === 1 || c === 2 || c === 10 || c === 13 || c === 18) return 'Invalid API key — check ⚙ Settings.';
+      if (c === 8 || c === 9) return 'Torn API IP block (code ' + c + ') — scan stopped.';
+      if (c === 14 || c === 16) return 'Torn API daily limit (code ' + c + ') — scan stopped.';
+      if (c === 17) return 'Backend error (code 17) — scan stopped.';
+      return 'Torn API error ' + c + ' — scan stopped.';
+    }
+
+    /**
+     * Retry a Torn request on code 5 inside the same task (never re-enqueue).
+     * request() resolves to parsed JSON. shouldAbort() is checked before every try and backoff.
+     */
+    async function retryTornRequest(opts) {
+      const o = opts || {};
+      const request = o.request;
+      const sleepFn = typeof o.sleep === 'function' ? o.sleep : (ms) => new Promise((r) => setTimeout(r, ms));
+      const shouldAbort = typeof o.shouldAbort === 'function' ? o.shouldAbort : () => false;
+      const maxCode5 = o.maxCode5Retries != null ? Number(o.maxCode5Retries) : 2;
+      const maxNetwork = o.maxNetworkRetries != null ? Number(o.maxNetworkRetries) : 1;
+      let code5Tries = 0;
+      let netTries = 0;
+      while (true) {
+        if (shouldAbort()) {
+          const err = new Error('Scan stopped');
+          err.code = 'ABORTED';
+          throw err;
+        }
+        let data;
+        try {
+          data = await request();
+        } catch (e) {
+          if (shouldAbort()) {
+            const err = new Error('Scan stopped');
+            err.code = 'ABORTED';
+            throw err;
+          }
+          if (netTries < maxNetwork) {
+            netTries++;
+            await sleepFn(o.networkBackoffMs != null ? o.networkBackoffMs : 750);
+            continue;
+          }
+          throw e;
+        }
+        if (data && data.error && Number(data.error.code) === 5) {
+          if (shouldAbort()) {
+            const err = new Error('Scan stopped');
+            err.code = 'ABORTED';
+            throw err;
+          }
+          if (code5Tries < maxCode5) {
+            const backoffMs = Math.min(60000, 15000 * Math.pow(2, code5Tries));
+            code5Tries++;
+            await sleepFn(backoffMs);
+            continue;
+          }
+          const err = new Error('Rate limited (code 5) — paused');
+          err.code = 5;
+          throw err;
+        }
+        return data;
+      }
+    }
+
+    /** Rolling 60s window: prune, then either allow or wait until the oldest stamp ages out. */
+    function rollingWindowState(timestamps, now, cap, windowMs) {
+      const win = windowMs != null ? Number(windowMs) : 60000;
+      const limit = Math.max(1, Number(cap) || 1);
+      const tNow = Number(now) || 0;
+      const cutoff = tNow - win;
+      const live = (Array.isArray(timestamps) ? timestamps : [])
+        .map((t) => Number(t))
+        .filter((t) => Number.isFinite(t) && t > cutoff)
+        .sort((a, b) => a - b);
+      if (live.length < limit) return { allowed: true, waitMs: 0, live, count: live.length };
+      const waitMs = Math.max(0, live[0] + win - tNow);
+      return { allowed: waitMs <= 0, waitMs, live, count: live.length };
+    }
+
+    /**
+     * Never let a Fast Scan cache write replace a Deep Check (hasSkills) entry.
+     * Incoming wins when it is at least as deep, or when there is no existing entry.
+     */
+    function mergeCacheEntry(existing, incoming) {
+      if (!incoming) return existing || null;
+      if (!existing) return incoming;
+      if (existing.hasSkills && !incoming.hasSkills) return existing;
+      if (existing.hasPre && existing.hasSkills && !(incoming.hasPre && incoming.hasSkills)) return existing;
+      const existingV1 = existing.raw && (existing.raw.version === 'v1' || existing.raw.hasV2 === false);
+      const incomingV1 = incoming.raw && (incoming.raw.version === 'v1' || incoming.raw.hasV2 === false);
+      if (existingV1 && incomingV1 && existing.raw.v1Crimes && !(incoming.raw && incoming.raw.v1Crimes)) {
+        return existing;
+      }
+      return incoming;
+    }
+
+    /**
+     * Minimal DOM moves: walk the desired id order and record ids that are not already
+     * in place. Runtime inserts only those nodes.
+     */
+    function minimalMovePlan(currentIds, desiredIds) {
+      const current = Array.isArray(currentIds) ? currentIds.slice() : [];
+      const desired = Array.isArray(desiredIds) ? desiredIds.slice() : [];
+      const moves = [];
+      for (let i = 0; i < desired.length; i++) {
+        if (current[i] === desired[i]) continue;
+        moves.push({ id: desired[i], toIndex: i });
+        const from = current.indexOf(desired[i]);
+        if (from >= 0) current.splice(from, 1);
+        current.splice(i, 0, desired[i]);
+      }
+      return moves;
+    }
+
+    function playerIdsFromNodes(nodes) {
+      const list = Array.isArray(nodes) ? nodes : [];
+      const ids = [];
+      for (let i = 0; i < list.length; i++) {
+        if (list[i] && list[i].id) ids.push(String(list[i].id));
+      }
+      return ids;
+    }
+
+    /**
+     * Reorder only player nodes to desiredIds. Non-player children (clear lis,
+     * spacers, ads) stay in place. A second call with the same order makes 0 moves.
+     */
+    function reorderPlayerNodes(nodes, desiredIds) {
+      const list = (Array.isArray(nodes) ? nodes : []).map((n) => Object.assign({}, n));
+      const desired = (Array.isArray(desiredIds) ? desiredIds : []).map((id) => String(id));
+      let moves = 0;
+
+      function playerSlots() {
+        const slots = [];
+        for (let i = 0; i < list.length; i++) {
+          if (list[i] && list[i].id) slots.push(i);
+        }
+        return slots;
+      }
+
+      for (let slot = 0; slot < desired.length; slot++) {
+        const slots = playerSlots();
+        const want = desired[slot];
+        if (slots[slot] != null && String(list[slots[slot]].id) === want) continue;
+        const from = list.findIndex((n) => n && String(n.id) === want);
+        if (from < 0) continue;
+        const node = list.splice(from, 1)[0];
+        const slotsAfter = playerSlots();
+        let insertAt;
+        if (slot < slotsAfter.length) insertAt = slotsAfter[slot];
+        else if (slotsAfter.length) insertAt = slotsAfter[slotsAfter.length - 1] + 1;
+        else insertAt = list.length;
+        list.splice(insertAt, 0, node);
+        moves++;
+      }
+      return { nodes: list, moves };
+    }
+
+    function compareRowIds(a, b) {
+      const orig = (Number(a && a.origIdx) || 0) - (Number(b && b.origIdx) || 0);
+      if (orig) return orig;
+      return (Number(a && a.id) || 0) - (Number(b && b.id) || 0);
+    }
+
+    function rowPassesFilters(row, opts) {
+      const { visible } = filterAndSortRows([row], opts || {});
+      return visible.length === 1;
+    }
+
+    /** Auto-Deep-Check is a scan/button action, never a slider side effect. Hidden rows are skipped. */
+    function shouldAutoDeepCheckRow(row, opts) {
+      const o = opts || {};
+      if (!row || row.scanning || row.deepening || row.error || !row.estimate) return false;
+      if (o.hidden) return false;
+      if (o.filterOpts && !rowPassesFilters(row, o.filterOpts)) return false;
+      return shouldAutoDeepCheck(row.estimate, o);
+    }
+
+    function scanButtonsEnabled(state) {
+      const s = state || {};
+      const busy = !!(s.scanning || s.deepRunning);
+      return { pause: busy, stop: busy, scan: !s.scanning };
+    }
+
+    async function runAbortableLoop(items, worker, control) {
+      const list = Array.isArray(items) ? items : [];
+      const c = control || {};
+      const sleepFn = typeof c.sleep === 'function' ? c.sleep : (ms) => new Promise((r) => setTimeout(r, ms));
+      const done = [];
+      for (let i = 0; i < list.length; i++) {
+        if (c.stopRequested && c.stopRequested()) break;
+        while (c.paused && c.paused() && !(c.stopRequested && c.stopRequested())) {
+          await sleepFn(20);
+        }
+        if (c.stopRequested && c.stopRequested()) break;
+        done.push(await worker(list[i], i));
+      }
+      return { done, stopped: !!(c.stopRequested && c.stopRequested()) };
+    }
+
+    /**
+     * Pure filter & sort for UserList rows.
+     * Each item: { id, origIdx, domStatus, estimate (null if unscanned) }
+     */
+    function filterAndSortRows(items, opts) {
+      const o = Object.assign({
+        sortBy: 'original',
+        minWarrant: 0,
+        maxWarrant: Infinity,
+        hideNotWorthIt: false,
+        hideV1: false,
+        okayOnly: false,
+        hideTraveling: true,
+        minDaysSinceJail: 'any',
+      }, opts || {});
+
+      const visible = [];
+      const hidden = [];
+
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        const est = it.estimate || null;
+        let show = true;
+
+        if (o.hideTraveling && isTravelingOrAbroad(it.domStatus)) {
+          show = false;
+        }
+        if (show && o.okayOnly && it.domStatus && it.domStatus !== 'Okay') {
+          show = false;
+        }
+        if (show && o.hideV1 && isCrimesV1Estimate(est)) {
+          show = false;
+        }
+        if (show && o.hideNotWorthIt && est && (est.tier === 'low' || est.tier === 'reset')) {
+          show = false;
+        }
+        if (show && !passesMinDaysSinceJail(it, o.minDaysSinceJail)) {
+          show = false;
+        }
+        const minW = Number(o.minWarrant) > 0 ? Number(o.minWarrant) : 0;
+        const maxW = o.maxWarrant == null || o.maxWarrant === Infinity || !Number.isFinite(Number(o.maxWarrant))
+          ? Infinity : Number(o.maxWarrant);
+        const rangeActive = minW > 0 || maxW < Infinity;
+        if (show && rangeActive) {
+          if (!est) {
+            // Unscanned (or failed-scan) rows stay visible so they can still be scanned / deep-checked.
+          } else if (est.mid == null) {
+            show = false; // no warrant estimate to compare against the range
+          } else if (est.tier === 'reset') {
+            show = false; // currently in Jail / Federal: warrant reset
+          } else {
+            const mid = Number(est.mid);
+            show = mid >= minW && mid <= maxW;
+          }
+        }
+
+        if (show) visible.push(it);
+        else hidden.push(it);
+      }
+
+      const sortBy = o.sortBy || 'original';
+      const cmp = (a, b) => {
+        if (sortBy === 'original') return compareRowIds(a, b);
+        const ea = a.estimate;
+        const eb = b.estimate;
+        const aHas = ea && ea.mid != null && (ea.status === 'ok' || isCrimesV1Estimate(ea));
+        const bHas = eb && eb.mid != null && (eb.status === 'ok' || isCrimesV1Estimate(eb));
+        if (aHas && !bHas) return -1;
+        if (!aHas && bHas) return 1;
+        if (!aHas && !bHas) return compareRowIds(a, b);
+
+        if (sortBy === 'warrant_desc') {
+          const diff = (eb.mid || 0) - (ea.mid || 0);
+          return diff !== 0 ? diff : compareRowIds(a, b);
+        }
+        if (sortBy === 'warrant_asc') {
+          const diff = (ea.mid || 0) - (eb.mid || 0);
+          return diff !== 0 ? diff : compareRowIds(a, b);
+        }
+        if (sortBy === 'days_desc') {
+          const da = ea.daysSinceJail != null ? ea.daysSinceJail : -1;
+          const db = eb.daysSinceJail != null ? eb.daysSinceJail : -1;
+          return db !== da ? db - da : compareRowIds(a, b);
+        }
+        if (sortBy === 'offenses_desc') {
+          const diff = (eb.totalOffenses || 0) - (ea.totalOffenses || 0);
+          return diff !== 0 ? diff : compareRowIds(a, b);
+        }
+        return compareRowIds(a, b);
+      };
+
+      visible.sort(cmp);
+      hidden.sort(compareRowIds);
+
+      return { visible, hidden };
+    }
+
+    // ---- v1.2.0: pre-filter, auto-Deep-Check, saved targets (pure, Node-tested) ----
+    const AUTO_DEEP_ANY_MIN = 100000;
+
+    function isTravelingOrAbroad(status) {
+      const st = String(status || '');
+      return st === 'Traveling' || st === 'Abroad';
+    }
+
+    /**
+     * Classify Torn travel/abroad labels from icon titles, classes, or status text.
+     * Returns 'Traveling', 'Abroad', or null.
+     */
+    function classifyTravelHint(text) {
+      const t = String(text || '');
+      if (!t) return null;
+      if (/traveling|travelling|in flight|returning(?:\s+to\s+torn)?|\bflying\b/i.test(t)) return 'Traveling';
+      if (/\babroad\b|in mexico|in cayman|in canada|in hawaii|in uk\b|in argentina|in switzerland|in japan|in china|in uae|in south africa/i.test(t)) return 'Abroad';
+      return null;
+    }
+
+    function classifyTravelFromIcon(id, cls, title) {
+      const iconId = String(id || '');
+      const iconCls = String(cls || '');
+      if (/icon71/i.test(iconId) || /icon71/i.test(iconCls) || /\btraveling\b|\btravelling\b/i.test(iconCls)) return 'Traveling';
+      if (/\babroad\b/i.test(iconCls)) return 'Abroad';
+      return classifyTravelHint(title);
+    }
+
+    /**
+     * Decide whether a bulk scan should skip a User List row BEFORE any API call.
+     * Jail / Federal are always skipped (0 calls, warrant reset). When hideTraveling
+     * is on, Traveling / Abroad rows are skipped at 0 calls. When okayOnly is on,
+     * every non-Okay status (Hospital, Traveling, Abroad, Fallen, ...) is skipped too.
+     */
+    function scanSkipDecision(domStatus, okayOnly, hideTraveling) {
+      const st = domStatus || 'Okay';
+      if (st === 'Jail' || st === 'Federal') return { skip: true, reason: 'jail', markReset: true };
+      const hideTravel = hideTraveling !== false;
+      if (hideTravel && isTravelingOrAbroad(st)) return { skip: true, reason: 'traveling', markReset: false };
+      if (okayOnly && st !== 'Okay') return { skip: true, reason: 'non-okay', markReset: false };
+      return { skip: false, reason: '', markReset: false };
+    }
+
+    const MIN_DAYS_SINCE_JAIL_OPTIONS = ['any', '2', '7', '14', '30', '60', '90', 'never'];
+
+    function normalizeMinDaysSinceJail(value) {
+      const raw = value == null || value === '' ? 'any' : String(value);
+      if (MIN_DAYS_SINCE_JAIL_OPTIONS.indexOf(raw) >= 0) return raw;
+      const n = Number(raw);
+      if (n === 2 || n === 7 || n === 14 || n === 30 || n === 60 || n === 90) return String(n);
+      return 'any';
+    }
+
+    function isNeverJailedEstimate(est) {
+      if (!est || est.tier === 'reset') return false;
+      return est.daysSinceJail == null && !est.lastJailDate;
+    }
+
+    /**
+     * Time-since-jail filter. Unscanned rows stay visible. Never-jailed players
+     * pass every day minimum. Currently jailed / reset players fail any active
+     * jail-time filter. `never` keeps only scanned never-jailed players.
+     */
+    function passesMinDaysSinceJail(row, minDaysSinceJail) {
+      const filter = normalizeMinDaysSinceJail(minDaysSinceJail);
+      if (filter === 'any') return true;
+      const est = row && row.estimate;
+      if (!est) return true;
+      if (filter === 'never') return isNeverJailedEstimate(est);
+      if (isNeverJailedEstimate(est)) return true;
+      if (est.tier === 'reset' || (row && (row.domStatus === 'Jail' || row.domStatus === 'Federal'))) return false;
+      const days = Number(est.daysSinceJail);
+      if (!Number.isFinite(days)) return true;
+      return days >= Number(filter);
+    }
+
+    function countActiveUserListFilters(opts) {
+      const o = opts || {};
+      let n = 0;
+      if (o.okayOnly) n++;
+      if (o.hideTraveling !== false) n++;
+      if (o.hideNotWorthIt) n++;
+      if (o.hideV1) n++;
+      if (normalizeMinDaysSinceJail(o.minDaysSinceJail) !== 'any') n++;
+      return n;
+    }
+
+    function normalizeMax(maxWarrant) {
+      return maxWarrant == null || maxWarrant === Infinity || !Number.isFinite(Number(maxWarrant)) ? Infinity : Number(maxWarrant);
+    }
+
+    /**
+     * Is this estimate a hit worth spending the 2 extra Deep Check calls on?
+     * Slider at Any: mid >= $100k. Otherwise: minWarrant <= mid <= maxWarrant.
+     * Only scanned Crimes 2.0 players that are not already deep and not in Jail/Federal.
+     */
+    function shouldAutoDeepCheck(est, opts) {
+      const o = opts || {};
+      if (!o.enabled) return false;
+      if (!est || est.status !== 'ok' || est.tier === 'reset') return false;
+      if (isCrimesV1Estimate(est)) return false;
+      if (est.mid == null || !Number.isFinite(Number(est.mid))) return false;
+      if (est.hasSkills && est.hasPre) return false;
+      if (est.fastSkipped) return false;
+      const mid = Number(est.mid);
+      const minW = Number(o.minWarrant) > 0 ? Number(o.minWarrant) : 0;
+      const maxW = normalizeMax(o.maxWarrant);
+      if (minW <= 0 && maxW === Infinity) return mid >= AUTO_DEEP_ANY_MIN;
+      return mid >= minW && mid <= maxW;
+    }
+
+    function cleanSavedTarget(t) {
+      if (!t || t.id == null) return null;
+      const id = String(t.id);
+      if (!/^\d{1,10}$/.test(id)) return null;
+      const num = (v) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v));
+      return {
+        id,
+        name: String(t.name || ('Player ' + id)).replace(/\s+/g, ' ').trim().slice(0, 40) || ('Player ' + id),
+        savedAt: Number(t.savedAt) || 0,
+        tier: typeof t.tier === 'string' ? t.tier : 'unscanned',
+        tierLabel: typeof t.tierLabel === 'string' ? t.tierLabel : '',
+        mid: num(t.mid),
+        low: num(t.low),
+        high: num(t.high),
+        daysSinceJail: num(t.daysSinceJail),
+        totalOffenses: num(t.totalOffenses),
+        domStatus: typeof t.domStatus === 'string' ? t.domStatus : 'Okay',
+        version: t.version === 'v1' || t.v1Prior ? 'v1' : (typeof t.version === 'string' ? t.version : ''),
+        v1Prior: !!t.v1Prior,
+      };
+    }
+
+    /** Validate, dedupe by id (latest savedAt wins) and sort by mid warrant high -> low. */
+    function normalizeSavedTargets(list) {
+      const byId = {};
+      (Array.isArray(list) ? list : []).forEach((raw) => {
+        const t = cleanSavedTarget(raw);
+        if (!t) return;
+        if (!byId[t.id] || t.savedAt >= byId[t.id].savedAt) byId[t.id] = t;
+      });
+      return sortSavedTargets(Object.keys(byId).map((k) => byId[k]));
+    }
+
+    function sortSavedTargets(list) {
+      return list.slice().sort((a, b) => {
+        const am = a.mid == null ? -1 : a.mid;
+        const bm = b.mid == null ? -1 : b.mid;
+        if (bm !== am) return bm - am;
+        return (b.savedAt || 0) - (a.savedAt || 0);
+      });
+    }
+
+    /** Build a saved-target record from a row/profile estimate. */
+    function savedTargetFromEstimate(id, name, est, domStatus, savedAt) {
+      return cleanSavedTarget({
+        id, name, savedAt: savedAt || Date.now(),
+        tier: est ? est.tier : 'unscanned',
+        tierLabel: est ? est.tierLabel : '',
+        mid: est ? est.mid : null,
+        low: est ? est.low : null,
+        high: est ? est.high : null,
+        daysSinceJail: est ? est.daysSinceJail : null,
+        totalOffenses: est ? est.totalOffenses : null,
+        domStatus: domStatus || (est && est.domStatus) || 'Okay',
+        version: est && est.version ? est.version : '',
+        v1Prior: !!(est && est.v1Prior),
+      });
+    }
+
+    /** Add or update (dedupe by id). Returns a new sorted list. */
+    function addSavedTarget(list, target) {
+      const t = cleanSavedTarget(target);
+      const rest = normalizeSavedTargets(list).filter((x) => !t || x.id !== t.id);
+      return normalizeSavedTargets(t ? rest.concat([t]) : rest);
+    }
+
+    function removeSavedTarget(list, id) {
+      return normalizeSavedTargets(list).filter((x) => x.id !== String(id));
+    }
+
+    function isSavedTarget(list, id) {
+      return normalizeSavedTargets(list).some((x) => x.id === String(id));
+    }
+
+    /** Refresh a saved target's numbers from a newer estimate (keeps savedAt). */
+    function refreshSavedTarget(list, id, est, domStatus) {
+      const cur = normalizeSavedTargets(list).find((x) => x.id === String(id));
+      if (!cur || !est) return normalizeSavedTargets(list);
+      return addSavedTarget(list, savedTargetFromEstimate(id, cur.name, est, domStatus || cur.domStatus, cur.savedAt));
+    }
+
+    // ---- v1.4.0: Auto-scan helpers (pure, Node-tested) ----
+    function normalizePlayerIdSet(ids) {
+      const seen = {};
+      const uniq = [];
+      (Array.isArray(ids) ? ids : []).forEach((id) => {
+        const s = String(id == null ? '' : id);
+        if (!s || seen[s]) return;
+        seen[s] = true;
+        uniq.push(s);
+      });
+      uniq.sort();
+      return uniq.join(',');
+    }
+
+    function playerIdSetChanged(prevIds, nextIds) {
+      return normalizePlayerIdSet(prevIds) !== normalizePlayerIdSet(nextIds);
+    }
+
+    function autoScanCanStart(opts) {
+      const o = opts || {};
+      if (!o.isUserList) return false;
+      if (!o.autoScan) return false;
+      if (!o.hasKey) return false;
+      if (o.hidden) return false;
+      if (o.autoStoppedForView) return false;
+      if (o.scanning) return false;
+      return true;
+    }
+
+    function autoScanShouldPend(opts) {
+      const o = opts || {};
+      return !!(o.isUserList && o.autoScan && o.hasKey && o.hidden && !o.autoStoppedForView);
+    }
+
+    function scanWorkPaused(opts) {
+      const o = opts || {};
+      return !!(o.paused || o.autoPausedByHidden || o.hidden);
+    }
+
+    function apiRequestAllowed(opts) {
+      return !(opts && opts.hidden);
+    }
+
+    function autoScanProgressPrefix(opts) {
+      const o = opts || {};
+      const busy = !!(o.scanning || o.deepRunning);
+      if (o.hidden && (busy || o.pending)) return 'Paused (tab in background)';
+      if (o.paused && busy) return 'Paused';
+      if (o.scanning) return o.autoStarted ? 'Auto-scanning' : 'Scanning';
+      if (o.deepRunning) return 'Deep-checking';
+      return '';
+    }
+
+    function autoScanOnAttach(opts) {
+      const o = Object.assign({ isUserList: true }, opts || {});
+      if (o.hidden && autoScanShouldPend(o)) {
+        return { start: false, pending: true, reason: 'hidden' };
+      }
+      if (autoScanCanStart(o)) return { start: true, pending: false, reason: 'start' };
+      let reason = 'blocked';
+      if (!o.isUserList) reason = 'not-user-list';
+      else if (!o.autoScan) reason = 'disabled';
+      else if (!o.hasKey) reason = 'unkeyed';
+      else if (o.autoStoppedForView) reason = 'stopped';
+      else if (o.scanning) reason = 'busy';
+      return { start: false, pending: false, reason };
+    }
+
+    function autoScanOnVisibility(hidden, state) {
+      const s = state || {};
+      if (hidden) {
+        return {
+          hidden: true,
+          autoPausedByHidden: true,
+          pending: !!(s.pending || s.scanning || autoScanShouldPend(Object.assign({}, s, { hidden: true, isUserList: s.isUserList !== false }))),
+          resume: false,
+          startPending: false,
+        };
+      }
+      const next = Object.assign({}, s, { hidden: false, autoPausedByHidden: false });
+      return {
+        hidden: false,
+        autoPausedByHidden: false,
+        pending: false,
+        resume: !!(s.scanning || s.deepRunning),
+        startPending: !!(s.pending && autoScanCanStart(Object.assign({}, next, { scanning: false }))),
+      };
+    }
+
+    function autoScanOnStop() {
+      return { autoStoppedForView: true, pending: false, start: false };
+    }
+
+    function autoScanOnManualScan() {
+      return { autoStoppedForView: false };
+    }
+
+    function autoScanOnListChange(prevIds, nextIds, applyingDom) {
+      if (applyingDom) {
+        return { retrigger: false, autoStoppedForViewUnchanged: true, viewKey: normalizePlayerIdSet(prevIds) };
+      }
+      const changed = playerIdSetChanged(prevIds, nextIds);
+      return {
+        retrigger: changed,
+        autoStoppedForView: changed ? false : undefined,
+        viewKey: normalizePlayerIdSet(nextIds),
+      };
+    }
+
+    function autoScanOnToggle(enabled, state) {
+      const s = state || {};
+      const on = !!enabled;
+      return {
+        autoScan: on,
+        stopAutoStarted: !on && !!s.autoStarted && !!(s.scanning || s.deepRunning),
+        pending: on ? !!s.pending : false,
+      };
+    }
+
+    const DIAG_RING_MAX = 10;
+    const FEEDBACK_XID = '2133812';
+    const FEEDBACK_URL = 'https://www.torn.com/messages.php#/p=compose&XID=2133812';
+
+    function jsonSafeNumber(v, fallback) {
+      if (v === Infinity || v === 'Infinity') return fallback;
+      if (v == null || v === '') return fallback;
+      const n = Number(v);
+      if (!Number.isFinite(n)) return fallback;
+      return n;
+    }
+
+    /**
+     * Redact API secrets from a string, or recursively from arrays/objects.
+     * Never returns the raw key, key= query values, or ApiKey header tokens.
+     */
+    function sanitizeDiagnosticsText(value, apiKey) {
+      if (value == null) return value;
+      if (Array.isArray(value)) {
+        return value.map((item) => sanitizeDiagnosticsText(item, apiKey));
+      }
+      if (typeof value === 'object') {
+        const out = {};
+        const keys = Object.keys(value);
+        for (let i = 0; i < keys.length; i++) {
+          out[keys[i]] = sanitizeDiagnosticsText(value[keys[i]], apiKey);
+        }
+        return out;
+      }
+      if (typeof value !== 'string') return value;
+
+      let s = value;
+      const secret = String(apiKey || '').trim();
+      if (secret) s = s.split(secret).join('[redacted]');
+      s = s.replace(/([?&])key=[^&#\s]*/gi, '$1key=[redacted]');
+      s = s.replace(/(^|[^A-Za-z0-9_])key=[^&#\s]*/gi, '$1key=[redacted]');
+      s = s.replace(/(Authorization\s*:\s*ApiKey\s+)[^\s]+/gi, '$1[redacted]');
+      s = s.replace(/\bApiKey\s+[A-Za-z0-9._~+/=-]{8,}/g, 'ApiKey [redacted]');
+      return s;
+    }
+
+    /** pathname + query with any key= parameter removed entirely. */
+    function sanitizePageLocation(pathname, search) {
+      let path = String(pathname || '');
+      let query = search == null ? '' : String(search);
+      if (!query && path.indexOf('?') >= 0) {
+        const idx = path.indexOf('?');
+        query = path.slice(idx);
+        path = path.slice(0, idx);
+      }
+      if (query.charAt(0) === '?') query = query.slice(1);
+      const kept = [];
+      if (query) {
+        const parts = query.split('&');
+        for (let i = 0; i < parts.length; i++) {
+          const part = parts[i];
+          if (!part) continue;
+          let name = part.split('=')[0] || '';
+          try { name = decodeURIComponent(name); } catch (e) { /* keep raw name */ }
+          if (String(name).toLowerCase() === 'key') continue;
+          kept.push(part);
+        }
+      }
+      return path + (kept.length ? '?' + kept.join('&') : '');
+    }
+
+    function createDiagRing(limit) {
+      const max = Math.max(1, Number(limit) || DIAG_RING_MAX);
+      const buf = [];
+      return {
+        max,
+        push(entry, apiKey) {
+          const src = entry && typeof entry === 'object' ? entry : { message: String(entry || '') };
+          const clean = {
+            time: src.time ? String(src.time) : new Date().toISOString(),
+            source: sanitizeDiagnosticsText(String(src.source || 'twin'), apiKey),
+            code: src.code == null || src.code === '' ? '' : sanitizeDiagnosticsText(String(src.code), apiKey),
+            message: sanitizeDiagnosticsText(String(src.message || ''), apiKey),
+          };
+          buf.push(clean);
+          while (buf.length > max) buf.shift();
+          return clean;
+        },
+        list() {
+          return buf.slice();
+        },
+        size() {
+          return buf.length;
+        },
+      };
+    }
+
+    function buildDiagnostics(input) {
+      const i = input && typeof input === 'object' ? input : {};
+      const envIn = i.env && typeof i.env === 'object' ? i.env : {};
+      const setIn = i.settings && typeof i.settings === 'object' ? i.settings : {};
+      const rangeIn = setIn.sliderRange && typeof setIn.sliderRange === 'object' ? setIn.sliderRange : {};
+      const domIn = i.dom && typeof i.dom === 'object' ? i.dom : {};
+      const scanIn = i.scan && typeof i.scan === 'object' ? i.scan : {};
+      const statusCounts = {};
+      if (domIn.statusCounts && typeof domIn.statusCounts === 'object') {
+        const sk = Object.keys(domIn.statusCounts);
+        for (let n = 0; n < sk.length; n++) {
+          statusCounts[sk[n]] = Number(domIn.statusCounts[sk[n]]) || 0;
+        }
+      }
+      const sample = Array.isArray(domIn.sampleRowClasses)
+        ? domIn.sampleRowClasses.map((x) => String(x))
+        : [];
+      const recent = Array.isArray(i.recentErrors) ? i.recentErrors.slice(-DIAG_RING_MAX) : [];
+      const cacheHours = setIn.cacheHours != null ? setIn.cacheHours : setIn.cacheTtlHours;
+      const maxRaw = rangeIn.maxWarrant != null ? rangeIn.maxWarrant : setIn.maxWarrant;
+      const minRaw = rangeIn.minWarrant != null ? rangeIn.minWarrant : setIn.minWarrant;
+
+      return {
+        script: 'TWIN',
+        version: VERSION,
+        timestamp: i.timestamp || new Date().toISOString(),
+        env: {
+          page: sanitizePageLocation(envIn.page || '', ''),
+          viewport: String(envIn.viewport || ''),
+          userAgent: String(envIn.userAgent || ''),
+          isPDA: !!envIn.isPDA,
+          storageBackend: envIn.storageBackend === 'GM' ? 'GM' : 'localStorage',
+          hasApiKey: !!envIn.hasApiKey,
+        },
+        settings: {
+          fastScan: !!setIn.fastScan,
+          autoScan: setIn.autoScan !== false,
+          autoDeepCheck: setIn.autoDeepCheck !== false,
+          reqPerMin: jsonSafeNumber(setIn.reqPerMin, DEFAULT_SETTINGS.reqPerMin),
+          cacheHours: jsonSafeNumber(cacheHours, DEFAULT_SETTINGS.cacheTtlHours),
+          fastSkipRecentJail: !!setIn.fastSkipRecentJail,
+          okayOnly: !!setIn.okayOnly,
+          hideNotWorthIt: !!setIn.hideNotWorthIt,
+          hideV1: !!setIn.hideV1,
+          hideTraveling: setIn.hideTraveling !== false,
+          minDaysSinceJail: normalizeMinDaysSinceJail(setIn.minDaysSinceJail),
+          sortBy: String(setIn.sortBy || 'original'),
+          sliderRange: {
+            minWarrant: jsonSafeNumber(minRaw, 0),
+            maxWarrant: (maxRaw === Infinity || maxRaw === 'Infinity' || maxRaw == null || maxRaw === '')
+              ? null
+              : jsonSafeNumber(maxRaw, null),
+          },
+        },
+        dom: {
+          listFound: !!domIn.listFound,
+          rowCount: Number(domIn.rowCount) || 0,
+          visibleCount: Number(domIn.visibleCount) || 0,
+          hiddenCount: Number(domIn.hiddenCount) || 0,
+          statusCounts,
+          sampleRowClasses: sample,
+        },
+        scan: {
+          scanning: !!scanIn.scanning,
+          paused: !!scanIn.paused,
+          autoStoppedForView: !!scanIn.autoStoppedForView,
+          autoPausedByHidden: !!scanIn.autoPausedByHidden,
+          deepRunning: !!scanIn.deepRunning,
+          cacheSize: Number(scanIn.cacheSize) || 0,
+          cacheHits: Number(scanIn.cacheHits) || 0,
+          savedCount: Number(scanIn.savedCount) || 0,
+          rateWindowUsed: Number(scanIn.rateWindowUsed) || 0,
+        },
+        recentErrors: recent.map((ev) => ({
+          time: ev && ev.time ? String(ev.time) : '',
+          source: ev && ev.source ? String(ev.source) : '',
+          code: ev && ev.code != null ? String(ev.code) : '',
+          message: ev && ev.message ? String(ev.message) : '',
+        })),
+      };
+    }
+
+    function formatDiagnosticsJson(input, apiKey) {
+      const built = buildDiagnostics(input);
+      const clean = sanitizeDiagnosticsText(built, apiKey);
+      return JSON.stringify(clean, null, 2);
+    }
+
+    return {
+      VERSION,
+      AUTO_DEEP_ANY_MIN,
+      AUTO_SCAN_DEBOUNCE_MS,
+      V1_MIN_DAYS,
+      V1_PRIOR_MID,
+      V1_PRIOR_LOW,
+      V1_PRIOR_HIGH,
+      V1_PRIOR_LOW_MULT,
+      V1_PRIOR_HIGH_MULT,
+      V1_PRIOR_NOTE,
+      V1_CRIME_KEYS,
+      V1_CRIME_LABELS,
+      isCrimesV1Estimate,
+      v1PriorRange,
+      parseV1CrimesBreakdown,
+      normalizePlayerIdSet,
+      playerIdSetChanged,
+      autoScanCanStart,
+      autoScanShouldPend,
+      scanWorkPaused,
+      apiRequestAllowed,
+      autoScanProgressPrefix,
+      autoScanOnAttach,
+      autoScanOnVisibility,
+      autoScanOnStop,
+      autoScanOnManualScan,
+      autoScanOnListChange,
+      autoScanOnToggle,
+      DIAG_RING_MAX,
+      FEEDBACK_XID,
+      FEEDBACK_URL,
+      sanitizeDiagnosticsText,
+      sanitizePageLocation,
+      createDiagRing,
+      buildDiagnostics,
+      formatDiagnosticsJson,
+      scanSkipDecision,
+      isTravelingOrAbroad,
+      classifyTravelHint,
+      classifyTravelFromIcon,
+      MIN_DAYS_SINCE_JAIL_OPTIONS,
+      normalizeMinDaysSinceJail,
+      isNeverJailedEstimate,
+      passesMinDaysSinceJail,
+      countActiveUserListFilters,
+      shouldAutoDeepCheck,
+      shouldAutoDeepCheckRow,
+      rowPassesFilters,
+      estimateFromRaw,
+      daysSinceJailNow,
+      FATAL_API_CODES,
+      isFatalApiCode,
+      fatalApiMessage,
+      retryTornRequest,
+      rollingWindowState,
+      mergeCacheEntry,
+      minimalMovePlan,
+      playerIdsFromNodes,
+      reorderPlayerNodes,
+      compareRowIds,
+      scanButtonsEnabled,
+      runAbortableLoop,
+      normalizeSavedTargets,
+      sortSavedTargets,
+      savedTargetFromEstimate,
+      addSavedTarget,
+      removeSavedTarget,
+      isSavedTarget,
+      refreshSavedTarget,
+      CAT_KEYS,
+      CAT_LABELS,
+      CAT_WEIGHTS,
+      FLAT_WEIGHT,
+      WARRANT_RATE,
+      STAT_LIST,
+      DEFAULT_SETTINGS,
+      mergeSettings,
+      formatMoney,
+      formatDays,
+      formatNum,
+      parsePersonalStatsArray,
+      parseCrimesCat,
+      estimateWarrant,
+      filterAndSortRows,
+      WARRANT_SCALE,
+      formatScaleValue,
+      normalizeRangeIndices,
+      formatRangeLabel,
+    };
+  })();
+
+  // Node.js export for unit tests
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = Core;
+    return;
+  }
+
+  // =====================================================================
+  // BROWSER RUNTIME: Storage, HTTP, Rate-Limited Queue, Cache
+  // =====================================================================
+  const TAG = '[TWIN]';
+  const LS_PREFIX = 'twin:';
+  const hasGM = typeof GM_getValue === 'function' && typeof GM_setValue === 'function';
+  const gmXhr = (typeof GM_xmlhttpRequest === 'function')
+    ? GM_xmlhttpRequest
+    : (typeof GM !== 'undefined' && (GM.xmlHttpRequest || GM.xmlhttpRequest)) || null;
+  const pdaGet = typeof PDA_httpGet === 'function' ? PDA_httpGet : null;
+  const PDA_KEY = '###PDA-APIKEY###';
+  const pdaKeyAvailable = /^[A-Za-z0-9]{16}$/.test(PDA_KEY);
+  const REQUEST_TIMEOUT_MS = 15000;
+  const CACHE_SAVE_DEBOUNCE_MS = 1000;
+  const RATE_WINDOW_MS = 60000;
+  const MAX_CONCURRENT = 3;
+  const RPM_STORE_KEY = 'twin:rpm';
+  let storageWriteFailed = false;
+  let cacheSaveTimer = null;
+  let scanAbortCheck = () => false;
+  let headerAuthRejected = false;
+
+  const store = {
+    get(k, fallback) {
+      try {
+        if (hasGM) {
+          const v = GM_getValue(k);
+          return v === undefined ? fallback : v;
+        }
+        const raw = window.localStorage.getItem(LS_PREFIX + k);
+        return raw == null ? fallback : JSON.parse(raw);
+      } catch (e) {
+        return fallback;
+      }
+    },
+    set(k, v) {
+      try {
+        if (hasGM) GM_setValue(k, v);
+        else window.localStorage.setItem(LS_PREFIX + k, JSON.stringify(v));
+        return true;
+      } catch (e) {
+        storageWriteFailed = true;
+        return false;
+      }
+    },
+    del(k) {
+      try {
+        if (hasGM) {
+          if (typeof GM_deleteValue === 'function') GM_deleteValue(k);
+          else GM_setValue(k, undefined);
+        } else {
+          window.localStorage.removeItem(LS_PREFIX + k);
+        }
+      } catch (e) { /* ignore */ }
+    },
+  };
+
+  // Storage migration: v1.x stored settings/cache/key under tnic_* / dawe_*; copy them once into twin_*.
+  function migrateLegacy(newKey, oldKey, midKey) {
+    const cur = store.get(newKey, undefined);
+    if (cur !== undefined && cur !== null && cur !== '') return cur;
+    if (midKey) {
+      const mid = store.get(midKey, undefined);
+      if (mid !== undefined && mid !== null && mid !== '') { store.set(newKey, mid); return mid; }
+    }
+    const old = store.get(oldKey, undefined);
+    if (old !== undefined && old !== null && old !== '') { store.set(newKey, old); return old; }
+    // localStorage fallback (Torn PDA without GM storage): older builds used a different key prefix.
+    if (!hasGM) {
+      for (const legacyPrefix of ['tnic:', 'dawe:']) {
+        try {
+          const raw = window.localStorage.getItem(legacyPrefix + oldKey);
+          if (raw != null) { const v = JSON.parse(raw); if (v !== null && v !== '') { store.set(newKey, v); return v; } }
+        } catch (e) { /* ignore */ }
+      }
+      if (midKey) {
+        try {
+          const raw = window.localStorage.getItem('tnic:' + midKey);
+          if (raw != null) { const v = JSON.parse(raw); if (v !== null && v !== '') { store.set(newKey, v); return v; } }
+        } catch (e) { /* ignore */ }
+      }
+    }
+    return undefined;
+  }
+  let settings = Core.mergeSettings(migrateLegacy('twin_settings', 'dawe_settings', 'tnic_settings') || null);
+  let cacheMap = loadCache();
+
+  function loadCache() {
+    const raw = migrateLegacy('twin_cache', 'dawe_cache', 'tnic_cache') || {};
+    return raw && typeof raw === 'object' ? raw : {};
+  }
+
+  function saveCacheNow() {
+    cacheSaveTimer = null;
+    const keys = Object.keys(cacheMap);
+    if (keys.length > 500) {
+      keys.sort((a, b) => ((cacheMap[a] && cacheMap[a].ts) || 0) - ((cacheMap[b] && cacheMap[b].ts) || 0));
+      for (let i = 0; i < keys.length - 450; i++) {
+        delete cacheMap[keys[i]];
+      }
+    }
+    store.set('twin_cache', cacheMap);
+  }
+
+  function saveCache() {
+    if (cacheSaveTimer) return;
+    cacheSaveTimer = setTimeout(saveCacheNow, CACHE_SAVE_DEBOUNCE_MS);
+  }
+
+  function flushCache() {
+    if (cacheSaveTimer) {
+      clearTimeout(cacheSaveTimer);
+      saveCacheNow();
+    }
+  }
+
+  function clearCache() {
+    cacheMap = {};
+    if (cacheSaveTimer) {
+      clearTimeout(cacheSaveTimer);
+      cacheSaveTimer = null;
+    }
+    store.del('twin_cache');
+  }
+
+  function getCachedEntry(playerId) {
+    const entry = cacheMap[String(playerId)];
+    if (!entry || !entry.ts) return null;
+    const ttlMs = settings.cacheTtlHours * 3600 * 1000;
+    if (Date.now() - entry.ts > ttlMs) {
+      delete cacheMap[String(playerId)];
+      return null;
+    }
+    return entry;
+  }
+
+  function setCachedEntry(playerId, entry) {
+    const id = String(playerId);
+    const incoming = Object.assign({ ts: Date.now() }, entry);
+    cacheMap[id] = Core.mergeCacheEntry(cacheMap[id], incoming);
+    saveCache();
+  }
+
+  function getApiKey() {
+    const manual = String(migrateLegacy('twin_api_key', 'dawe_api_key', 'tnic_api_key') || '').trim();
+    if (manual) return manual;
+    if (settings.usePdaKey && pdaKeyAvailable) return PDA_KEY;
+    return '';
+  }
+
+  function setApiKey(key) {
+    const cleaned = String(key || '').trim();
+    if (!cleaned) store.del('twin_api_key');
+    else store.set('twin_api_key', cleaned);
+  }
+
+  const diagRing = Core.createDiagRing();
+  let liveUserListState = null;
+
+  function recordDiagEvent(source, code, message) {
+    diagRing.push({
+      time: new Date().toISOString(),
+      source: source || 'twin',
+      code: code == null ? '' : code,
+      message: message == null ? '' : String(message),
+    }, getApiKey());
+  }
+
+  function withTimeout(promise, timeoutMs, label) {
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(label || 'Request timed out')), timeoutMs);
+    });
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+  }
+
+  function httpGetJson(url, timeoutMs, headers) {
+    const timeout = timeoutMs || REQUEST_TIMEOUT_MS;
+    const hdrs = Object.assign({ Accept: 'application/json' }, headers || {});
+    if (gmXhr) {
+      return new Promise((resolve, reject) => {
+        gmXhr({
+          method: 'GET',
+          url,
+          timeout,
+          anonymous: true,
+          headers: hdrs,
+          onload(res) {
+            try {
+              resolve({ status: res.status, data: JSON.parse(res.responseText || '{}') });
+            } catch (e) {
+              reject(new Error('Invalid JSON (HTTP ' + res.status + ')'));
+            }
+          },
+          onerror: () => reject(new Error('Network error')),
+          ontimeout: () => reject(new Error('Request timed out')),
+        });
+      });
+    }
+    if (pdaGet) {
+      let req;
+      try {
+        req = Promise.resolve(pdaGet(url, hdrs));
+      } catch (e) {
+        req = Promise.reject(e);
+      }
+      return withTimeout(req, timeout, 'Request timed out').then((res) => {
+        const text = String((res && (res.responseText != null ? res.responseText : res.body)) || '{}');
+        return { status: Number(res && res.status) || 200, data: JSON.parse(text) };
+      });
+    }
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = setTimeout(() => { if (ctrl) ctrl.abort(); }, timeout);
+    return window.fetch(url, { headers: hdrs, signal: ctrl ? ctrl.signal : undefined })
+      .then((r) => r.json().then((data) => ({ status: r.status, data })))
+      .catch((e) => {
+        if (e && (e.name === 'AbortError' || /abort/i.test(String(e.message || '')))) {
+          throw new Error('Request timed out');
+        }
+        throw e;
+      })
+      .finally(() => clearTimeout(timer));
+  }
+
+  function readSharedRpm() {
+    try {
+      const raw = window.localStorage.getItem(RPM_STORE_KEY);
+      const arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? arr : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function writeSharedRpm(stamps) {
+    try {
+      window.localStorage.setItem(RPM_STORE_KEY, JSON.stringify(stamps));
+    } catch (e) {
+      storageWriteFailed = true;
+    }
+  }
+
+  // Rolling-minute limiter shared across tabs, with a small concurrent pool.
+  const apiQueue = {
+    backoffUntil: 0,
+    inflight: 0,
+    waiters: [],
+
+    currentRpm() {
+      return Core.rollingWindowState(readSharedRpm(), Date.now(), settings.reqPerMin, RATE_WINDOW_MS).count;
+    },
+
+    notify() {
+      const next = this.waiters.shift();
+      if (next) next();
+    },
+
+    async acquireSlot() {
+      while (true) {
+        if (scanAbortCheck()) {
+          const err = new Error('Scan stopped');
+          err.code = 'ABORTED';
+          throw err;
+        }
+        if (typeof document !== 'undefined' && document.hidden) {
+          await sleep(250);
+          continue;
+        }
+        const now = Date.now();
+        if (now < this.backoffUntil) {
+          await sleep(Math.min(250, this.backoffUntil - now));
+          continue;
+        }
+        if (this.inflight >= MAX_CONCURRENT) {
+          await new Promise((resolve) => this.waiters.push(resolve));
+          continue;
+        }
+        const cap = Math.min(90, Math.max(10, Number(settings.reqPerMin) || 45));
+        const state = Core.rollingWindowState(readSharedRpm(), now, cap, RATE_WINDOW_MS);
+        if (!state.allowed) {
+          await sleep(Math.min(250, Math.max(25, state.waitMs)));
+          continue;
+        }
+        this.inflight++;
+        const stamps = state.live.concat([Date.now()]);
+        writeSharedRpm(stamps);
+        return;
+      }
+    },
+
+    releaseSlot() {
+      this.inflight = Math.max(0, this.inflight - 1);
+      this.notify();
+    },
+
+    async fetchTorn(pathWithQuery) {
+      const key = getApiKey();
+      if (!key) {
+        const err = new Error('No Torn API key configured');
+        err.code = 'NO_KEY';
+        throw err;
+      }
+
+      const data = await Core.retryTornRequest({
+        shouldAbort: () => scanAbortCheck(),
+        sleep,
+        request: async () => {
+          await this.acquireSlot();
+          try {
+            const sep = pathWithQuery.indexOf('?') >= 0 ? '&' : '?';
+            const comment = 'comment=TWIN';
+            let url = 'https://api.torn.com' + pathWithQuery + sep + comment;
+            let headers = { Accept: 'application/json' };
+            if (!headerAuthRejected) {
+              headers.Authorization = 'ApiKey ' + key;
+            } else {
+              url += '&key=' + encodeURIComponent(key);
+            }
+            let res;
+            try {
+              res = await httpGetJson(url, REQUEST_TIMEOUT_MS, headers);
+            } catch (e) {
+              const msg = String(e && e.message || e);
+              const headerLikelyRejected = /header|unauthorized|forbidden|not (allowed|supported)|PDA/i.test(msg);
+              if (!headerAuthRejected && headerLikelyRejected) {
+                headerAuthRejected = true;
+                url = 'https://api.torn.com' + pathWithQuery + sep + comment + '&key=' + encodeURIComponent(key);
+                res = await httpGetJson(url, REQUEST_TIMEOUT_MS, { Accept: 'application/json' });
+              } else {
+                throw e;
+              }
+            }
+            if (!headerAuthRejected && res && (res.status === 401 || res.status === 403) && !(res.data && res.data.error)) {
+              headerAuthRejected = true;
+              const fallbackUrl = 'https://api.torn.com' + pathWithQuery + sep + comment + '&key=' + encodeURIComponent(key);
+              res = await httpGetJson(fallbackUrl, REQUEST_TIMEOUT_MS, { Accept: 'application/json' });
+            }
+            return (res && res.data) || {};
+          } finally {
+            this.releaseSlot();
+          }
+        },
+      });
+      if (data.error) {
+        const code = Number(data.error.code);
+        const msg = String(data.error.error || 'Torn API error');
+        if (code === 5) this.backoffUntil = Date.now() + 15000;
+        const err = new Error(Core.isFatalApiCode(code) ? Core.fatalApiMessage(code) : ('Torn API error ' + code + ': ' + msg));
+        err.code = code;
+        recordDiagEvent('api', code, err.message);
+        throw err;
+      }
+      return data;
+    },
+  };
+
+  function sleep(ms) {
+    return new Promise((r) => setTimeout(r, ms));
+  }
+
+  const inflightFetches = {};
+
+  function liveNowSec() {
+    return Math.floor(Date.now() / 1000);
+  }
+
+  function throwIfAborted() {
+    if (scanAbortCheck()) {
+      const err = new Error('Scan stopped');
+      err.code = 'ABORTED';
+      throw err;
+    }
+  }
+
+  function writePartialCache(id, raw, flags) {
+    setCachedEntry(id, {
+      hasPre: !!(flags && flags.hasPre),
+      hasSkills: !!(flags && flags.hasSkills),
+      raw,
+    });
+  }
+
+  /**
+   * Fetch & compute a player's warrant estimate, reusing cache when fresh & deep enough.
+   * opts: { deep: boolean, v1Crimes: boolean, domStatus: string, forceRefresh: boolean, fastSkipRecentJail: boolean }
+   */
+  async function fetchPlayerEstimate(playerId, opts) {
+    const id = String(playerId);
+    const o = Object.assign({
+      deep: false,
+      v1Crimes: false,
+      domStatus: 'Okay',
+      forceRefresh: false,
+      fastSkipRecentJail: false,
+    }, opts || {});
+
+    if (inflightFetches[id]) {
+      const pending = inflightFetches[id];
+      if ((pending.deep || !o.deep) && (pending.v1Crimes || !o.v1Crimes)) {
+        const res = await pending.promise;
+        const est = Core.estimateFromRaw(
+          (getCachedEntry(id) && getCachedEntry(id).raw) || {},
+          o.domStatus,
+          liveNowSec()
+        );
+        return { estimate: res.estimate && res.estimate.tier === est.tier ? est : (res.estimate || est), fromCache: res.fromCache };
+      }
+      try { await pending.promise; } catch (e) { /* continue to deep fetch */ }
+    }
+
+    const work = fetchPlayerEstimateUncached(id, o);
+    inflightFetches[id] = { deep: !!o.deep, v1Crimes: !!o.v1Crimes, promise: work };
+    try {
+      return await work;
+    } finally {
+      if (inflightFetches[id] && inflightFetches[id].promise === work) delete inflightFetches[id];
+    }
+  }
+
+  async function fetchPlayerEstimateUncached(id, o) {
+    const cached = !o.forceRefresh ? getCachedEntry(id) : null;
+    const nowSec = liveNowSec();
+    if (cached && cached.raw) {
+      const cachedV1 = cached.raw.version === 'v1' || cached.raw.hasV2 === false;
+      const satisfies = cachedV1
+        ? (!o.v1Crimes || !!cached.raw.v1Crimes)
+        : (!o.deep || (cached.hasPre && cached.hasSkills));
+      if (satisfies) {
+        const est = Core.estimateFromRaw(cached.raw, o.domStatus, nowSec);
+        return { estimate: est, fromCache: true };
+      }
+    }
+
+    let cur = cached && cached.raw ? cached.raw.cur : null;
+    let jailedTs = cached && cached.raw ? cached.raw.jailedTimestamp : 0;
+    let hasV2 = cached && cached.raw ? cached.raw.hasV2 : true;
+    let base = cached && cached.raw ? cached.raw.base : null;
+    let pre = cached && cached.raw ? cached.raw.pre : null;
+    let skills = cached && cached.raw ? cached.raw.skills : null;
+    let version = cached && cached.raw ? cached.raw.version : null;
+    let organizedCrimes = cached && cached.raw ? cached.raw.organizedCrimes : null;
+    let v1Crimes = cached && cached.raw ? cached.raw.v1Crimes : null;
+
+    try {
+      throwIfAborted();
+      // Call 1: latest personalstats
+      if (!cur) {
+        const r1 = await apiQueue.fetchTorn('/v2/user/' + id + '/personalstats?stat=' + Core.STAT_LIST);
+        const p1 = Core.parsePersonalStatsArray(r1);
+        cur = p1.map;
+        jailedTs = p1.timestamps.jailed || 0;
+        hasV2 = p1.hasV2;
+        writePartialCache(id, {
+          cur, base, pre, jailedTimestamp: jailedTs, nowSec, skills, version, hasV2, organizedCrimes, v1Crimes,
+        }, { hasPre: !!pre, hasSkills: !!skills });
+      }
+
+      // Crimes 1.0: Fast Scan stays at 1 call. Profile / explicit Deep Check add cat=crimes.
+      if (!hasV2) {
+        if (o.v1Crimes && !v1Crimes) {
+          throwIfAborted();
+          const rV1 = await apiQueue.fetchTorn('/v2/user/' + id + '/personalstats?cat=crimes');
+          const pV1 = Core.parseCrimesCat(rV1);
+          v1Crimes = pV1.v1Crimes;
+          version = pV1.version || 'v1';
+          if (pV1.organizedCrimes != null) organizedCrimes = pV1.organizedCrimes;
+        }
+        const raw = {
+          cur, base: null, pre: null, jailedTimestamp: jailedTs, nowSec, skills: null,
+          version: 'v1', hasV2: false, organizedCrimes: organizedCrimes, v1Crimes: v1Crimes || null,
+        };
+        const est = Core.estimateFromRaw(raw, o.domStatus, nowSec);
+        setCachedEntry(id, { hasPre: false, hasSkills: false, raw });
+        return { estimate: est, fromCache: false };
+      }
+
+      // Optional fast-skip if jailed within last 24h (1 call!)
+      const daysSince = jailedTs > 0 ? Math.max(0, (nowSec - jailedTs) / 86400) : null;
+      if (!o.deep && o.fastSkipRecentJail && daysSince !== null && daysSince < 1) {
+        const raw = { cur, base: null, pre: null, jailedTimestamp: jailedTs, nowSec, skills: null, version: 'v2', hasV2: true, fastSkipped: true, organizedCrimes };
+        const est = Core.estimateFromRaw(raw, o.domStatus, nowSec);
+        setCachedEntry(id, { hasPre: false, hasSkills: false, raw });
+        return { estimate: est, fromCache: false };
+      }
+
+      throwIfAborted();
+      // Call 2: baseline at last jail snapshot (J + 3600)
+      if (!base && jailedTs > 0) {
+        const r2 = await apiQueue.fetchTorn('/v2/user/' + id + '/personalstats?stat=' + Core.STAT_LIST + '&timestamp=' + (jailedTs + 3600));
+        base = Core.parsePersonalStatsArray(r2).map;
+        writePartialCache(id, {
+          cur, base, pre, jailedTimestamp: jailedTs, nowSec, skills, version: version || 'v2', hasV2, organizedCrimes,
+        }, { hasPre: !!pre, hasSkills: !!skills });
+      } else if (!base) {
+        base = {};
+      }
+
+      throwIfAborted();
+      // Call 3 (deep mode): reset-day baseline (J - 86400 + 3600)
+      if (o.deep && !pre && jailedTs > 86400) {
+        const r3 = await apiQueue.fetchTorn('/v2/user/' + id + '/personalstats?stat=' + Core.STAT_LIST + '&timestamp=' + (jailedTs - 86400 + 3600));
+        pre = Core.parsePersonalStatsArray(r3).map;
+        writePartialCache(id, {
+          cur, base, pre, jailedTimestamp: jailedTs, nowSec, skills, version: version || 'v2', hasV2, organizedCrimes,
+        }, { hasPre: !!pre, hasSkills: !!skills });
+      }
+
+      throwIfAborted();
+      // Call 4 (deep mode): Crimes 2.0 skills + version
+      if (o.deep && !skills && version !== 'v1') {
+        const r4 = await apiQueue.fetchTorn('/v2/user/' + id + '/personalstats?cat=crimes');
+        const p4 = Core.parseCrimesCat(r4);
+        version = p4.version || 'v2';
+        skills = p4.skills;
+        organizedCrimes = p4.organizedCrimes;
+        if (p4.v1Crimes) v1Crimes = p4.v1Crimes;
+      }
+
+      const raw = {
+        cur,
+        base,
+        pre,
+        jailedTimestamp: jailedTs,
+        nowSec,
+        skills,
+        version: version || 'v2',
+        hasV2,
+        fastSkipped: false,
+        organizedCrimes,
+        v1Crimes,
+      };
+      const est = Core.estimateFromRaw(raw, o.domStatus, nowSec);
+      setCachedEntry(id, { hasPre: !!pre, hasSkills: !!skills, raw });
+      return { estimate: est, fromCache: false };
+    } catch (err) {
+      if (cur) {
+        writePartialCache(id, {
+          cur, base, pre, jailedTimestamp: jailedTs, nowSec, skills, version, hasV2, organizedCrimes, v1Crimes,
+        }, { hasPre: !!pre, hasSkills: !!skills });
+      }
+      throw err;
+    }
+  }
+
+  async function fetchPlayerBounties(playerId) {
+    try {
+      const data = await apiQueue.fetchTorn('/v2/user/' + String(playerId) + '/bounties');
+      const list = Array.isArray(data && data.bounties) ? data.bounties : [];
+      return list;
+    } catch (e) {
+      return [];
+    }
+  }
+
+  // =====================================================================
+  // STYLES (Dark Torn-native UI, responsive for desktop & Torn PDA)
+  // =====================================================================
+  function injectStyles() {
+    if (document.getElementById('twin-styles')) return;
+    const style = document.createElement('style');
+    style.id = 'twin-styles';
+    style.textContent = `
+.twin-box {
+  background: #1e2024;
+  border: 1px solid #353941;
+  border-radius: 6px;
+  color: #e4e6eb;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+  font-size: 12px;
+  line-height: 1.4;
+  box-sizing: border-box;
+  margin: 8px 0;
+  box-shadow: 0 2px 6px rgba(0,0,0,0.35);
+}
+.twin-box * { box-sizing: border-box; }
+.twin-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  background: #262930;
+  border-bottom: 1px solid #353941;
+  border-radius: 6px 6px 0 0;
+}
+.twin-box.twin-collapsed .twin-header { border-bottom: none; border-radius: 6px; }
+.twin-box.twin-collapsed .twin-body { display: none; }
+.twin-title {
+  font-weight: 700;
+  font-size: 13px;
+  color: #f3f4f6;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.twin-sub { color: #9ca3af; font-size: 11px; font-weight: 400; }
+.twin-body { padding: 8px 10px; display: flex; flex-direction: column; gap: 8px; }
+.twin-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.twin-btn {
+  background: #323741;
+  color: #f3f4f6;
+  border: 1px solid #484f5c;
+  border-radius: 4px;
+  padding: 4px 9px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.twin-btn:hover { background: #3e4451; }
+.twin-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.twin-btn-primary { background: #2563eb; border-color: #3b82f6; color: #fff; }
+.twin-btn-primary:hover { background: #1d4ed8; }
+.twin-btn-danger { background: #991b1b; border-color: #b91c1c; color: #fff; }
+.twin-btn-danger:hover { background: #7f1d1d; }
+.twin-btn-sm { padding: 2px 7px; font-size: 11px; }
+a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
+.twin-support { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.twin-diag-status { color: #fca5a5; font-size: 11px; line-height: 1.2; }
+.twin-diag-status[hidden] { display: none; }
+.twin-select, .twin-input {
+  background: #141619;
+  color: #e4e6eb;
+  border: 1px solid #434956;
+  border-radius: 4px;
+  padding: 3px 6px;
+  font-size: 12px;
+}
+.twin-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #d1d5db;
+  font-size: 11.5px;
+  cursor: pointer;
+  user-select: none;
+}
+.twin-status-text { color: #9ca3af; font-size: 11.5px; }
+.twin-count { margin-left: auto; font-weight: 600; color: #cbd5e1; font-size: 11.5px; }
+.twin-filters-wrap { position: relative; display: inline-flex; align-items: center; }
+.twin-filters-btn.twin-filters-active { border-color: #3b82f6; color: #dbeafe; }
+.twin-filters-panel {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 30;
+  min-width: 260px;
+  width: min(92vw, 340px);
+  background: #1c1f26;
+  border: 1px solid #434956;
+  border-radius: 6px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-shadow: 0 8px 20px rgba(0,0,0,.4);
+}
+.twin-filters-panel[hidden] { display: none; }
+.twin-filters-panel .twin-check { display: flex; width: 100%; }
+.twin-filters-field { display: flex; flex-direction: column; gap: 4px; }
+.twin-filters-field label { color: #d1d5db; font-size: 11.5px; font-weight: 600; }
+.twin-filters-field .twin-select { width: 100%; }
+.twin-filters-help { color: #9ca3af; font-size: 11px; line-height: 1.35; }
+.twin-filters-reset {
+  align-self: flex-start;
+  background: none;
+  border: none;
+  color: #93c5fd;
+  padding: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+/* Dual-handle warrant range slider */
+.twin-range { display: flex; flex-direction: column; gap: 4px; flex: 1 1 260px; min-width: 220px; max-width: 520px; padding: 2px 4px 0 4px; }
+.twin-range-head { display: flex; align-items: center; gap: 8px; }
+.twin-range-label { font-weight: 700; color: #f3f4f6; font-size: 12px; white-space: nowrap; }
+.twin-range-reset { padding: 1px 7px; font-size: 10.5px; }
+.twin-range-reset[hidden] { display: none; }
+.twin-range-slider { position: relative; height: 40px; margin: 0 14px; touch-action: none; }
+.twin-range-track, .twin-range-fill { position: absolute; top: 17px; height: 6px; border-radius: 3px; pointer-events: none; }
+.twin-range-track { left: 0; right: 0; background: #3b404b; }
+.twin-range-fill { background: linear-gradient(90deg, #3b82f6, #22d3ee); }
+.twin-range input[type="range"] {
+  position: absolute; left: 0; top: 0; width: 100%; height: 40px; margin: 0; padding: 0;
+  -webkit-appearance: none; appearance: none; background: transparent; pointer-events: none; outline: none;
+}
+.twin-range input[type="range"]::-webkit-slider-runnable-track { background: transparent; height: 40px; border: none; }
+.twin-range input[type="range"]::-moz-range-track { background: transparent; height: 40px; border: none; }
+.twin-range input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none; appearance: none; pointer-events: auto; cursor: grab;
+  width: 28px; height: 28px; border-radius: 50%; margin-top: 6px;
+  background: #f8fafc; border: 3px solid #3b82f6; box-shadow: 0 1px 4px rgba(0,0,0,0.6);
+}
+.twin-range input[type="range"]::-moz-range-thumb {
+  pointer-events: auto; cursor: grab; box-sizing: border-box;
+  width: 28px; height: 28px; border-radius: 50%;
+  background: #f8fafc; border: 3px solid #3b82f6; box-shadow: 0 1px 4px rgba(0,0,0,0.6);
+}
+.twin-range input[type="range"]:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 4px rgba(59,130,246,0.45); }
+.twin-range input[type="range"]:focus-visible::-moz-range-thumb { box-shadow: 0 0 0 4px rgba(59,130,246,0.45); }
+.twin-range-ticks { position: relative; height: 14px; margin: -4px 14px 0 14px; color: #6b7280; font-size: 10px; }
+.twin-range-ticks span { position: absolute; top: 0; transform: translateX(-50%); white-space: nowrap; }
+
+/* Tier badges */
+.twin-tier {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.twin-tier-high { background: #0e7490; color: #ecfeff; border: 1px solid #22d3ee; }
+.twin-tier-worth { background: #166534; color: #dcfce7; border: 1px solid #22c55e; }
+.twin-tier-maybe { background: #92400e; color: #fef3c7; border: 1px solid #f59e0b; }
+.twin-tier-low { background: #374151; color: #d1d5db; border: 1px solid #4b5563; }
+.twin-tier-reset { background: #7f1d1d; color: #fecaca; border: 1px solid #ef4444; }
+.twin-tier-v1 { background: #3f3f46; color: #a1a1aa; border: 1px solid #52525b; }
+.twin-c10 { background: #3f3f46; color: #e4e4e7; border: 1px solid #71717a; border-radius: 3px; padding: 1px 6px; font-size: 10.5px; font-weight: 700; letter-spacing: 0.3px; }
+.twin-check-auto { font-weight: 700; color: #f3f4f6; }
+.twin-tier-unscanned { background: #27272a; color: #9ca3af; border: 1px solid #3f3f46; }
+
+/* UserList inline row pill & expandable drawer */
+.twin-row-wrap {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  padding: 4px 8px 5px 8px;
+  background: #1a1c20;
+  border-top: 1px dashed #2e323b;
+  font-size: 11.5px;
+  color: #e4e6eb;
+}
+.twin-row-pill {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  user-select: none;
+}
+.twin-row-pill:hover { opacity: 0.92; }
+.twin-row-val { font-weight: 700; color: #f8fafc; }
+.twin-row-meta { color: #9ca3af; }
+.twin-caution { color: #fbbf24; font-weight: 600; font-size: 11px; }
+.twin-elig { color: #6b7280; font-size: 10.5px; font-style: italic; margin-left: auto; }
+.twin-row-drawer {
+  display: none;
+  margin-top: 6px;
+  padding: 7px 8px;
+  background: #131518;
+  border: 1px solid #2e323b;
+  border-radius: 4px;
+  font-size: 11.5px;
+}
+.twin-row-drawer.twin-open { display: block; }
+.twin-pills { display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0; }
+.twin-cat-pill {
+  background: #262930;
+  border: 1px solid #3b404b;
+  border-radius: 3px;
+  padding: 1px 6px;
+  font-size: 11px;
+  color: #d1d5db;
+}
+.twin-note-list { margin: 4px 0; padding-left: 16px; color: #cbd5e1; }
+.twin-note-list li { margin: 1px 0; }
+.twin-hidden-row { display: none !important; }
+
+/* Save star + Saved Targets drawer */
+.twin-star { background: transparent; border: 1px solid #4b5563; color: #9ca3af; border-radius: 4px; padding: 0 6px; font-size: 14px; line-height: 20px; cursor: pointer; margin-left: 2px; }
+.twin-star:hover { border-color: #fbbf24; color: #fbbf24; }
+.twin-star.twin-star-on { color: #fbbf24; border-color: #fbbf24; background: rgba(251,191,36,0.12); }
+.twin-row-deepening { color: #93c5fd; font-size: 10.5px; font-style: italic; }
+.twin-row-skipped { color: #9ca3af; font-style: italic; }
+.twin-saved-btn.twin-saved-open { border-color: #fbbf24; color: #fde68a; }
+.twin-saved-drawer { border: 1px solid #353941; border-radius: 4px; background: #141619; padding: 6px 8px; display: flex; flex-direction: column; gap: 4px; }
+.twin-saved-drawer[hidden] { display: none; }
+.twin-saved-head { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
+.twin-saved-item { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 4px 0; border-top: 1px dashed #2e323b; font-size: 11.5px; }
+.twin-saved-item a { color: #93c5fd; text-decoration: none; }
+.twin-saved-item a:hover { text-decoration: underline; }
+.twin-saved-name { font-weight: 700; }
+.twin-saved-attack { background: #7f1d1d; border: 1px solid #b91c1c; color: #fee2e2 !important; border-radius: 3px; padding: 0 6px; font-weight: 700; }
+.twin-saved-remove { margin-left: auto; background: transparent; border: 1px solid #4b5563; color: #d1d5db; border-radius: 3px; cursor: pointer; padding: 0 6px; line-height: 18px; }
+.twin-saved-remove:hover { border-color: #ef4444; color: #fca5a5; }
+
+/* Profile card */
+.twin-profile-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 8px;
+}
+.twin-stat-card {
+  background: #141619;
+  border: 1px solid #2e323b;
+  border-radius: 4px;
+  padding: 6px 8px;
+}
+.twin-stat-label { font-size: 10.5px; color: #9ca3af; text-transform: uppercase; }
+.twin-stat-val { font-size: 14px; font-weight: 700; color: #f9fafb; margin-top: 2px; }
+.twin-bounty-box {
+  background: #2a1c1c;
+  border: 1px solid #7f1d1d;
+  border-radius: 4px;
+  padding: 6px 8px;
+  color: #fecaca;
+  font-size: 11.5px;
+}
+
+/* Attack banner */
+.twin-attack-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  background: #1e2024;
+  border: 1px solid #353941;
+  border-radius: 6px;
+  color: #e4e6eb;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+  font-size: 12px;
+  margin: 6px 0;
+}
+
+/* Settings Modal */
+.twin-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0,0,0,0.65);
+  z-index: 999999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+}
+.twin-modal {
+  background: #1e2024;
+  border: 1px solid #434956;
+  border-radius: 8px;
+  color: #e4e6eb;
+  width: 100%;
+  max-width: 420px;
+  padding: 14px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+  font-size: 12.5px;
+  box-shadow: 0 8px 30px rgba(0,0,0,0.6);
+}
+.twin-modal h3 { margin: 0 0 10px 0; font-size: 15px; color: #f9fafb; }
+.twin-field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
+.twin-field label { font-weight: 600; font-size: 12px; color: #d1d5db; }
+.twin-modal-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 12px; }
+.twin-tos { width: 100%; border-collapse: collapse; margin: 8px 0 4px; font-size: 11px; }
+.twin-tos caption { text-align: left; font-weight: 700; color: #f3f4f6; margin-bottom: 6px; }
+.twin-tos th, .twin-tos td { border: 1px solid #353941; padding: 5px 7px; vertical-align: top; text-align: left; }
+.twin-tos th { width: 34%; color: #d1d5db; background: #262930; }
+.twin-tos td { color: #e4e6eb; }
+`;
+    document.head.appendChild(style);
+  }
+
+  function escapeHtml(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function flushRuntime() {
+    flushCache();
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pagehide', flushRuntime);
+    window.addEventListener('beforeunload', flushRuntime);
+  }
+
+  function tierBadgeHtml(tier, label) {
+    const cls = 'twin-tier twin-tier-' + escapeHtml(tier || 'unscanned');
+    return '<span class="' + cls + '">' + escapeHtml(label || 'Unscanned') + '</span>';
+  }
+
+
+  // =====================================================================
+  // SAVED TARGETS (persisted; shared by User List drawer and Profile card)
+  // =====================================================================
+  let savedTargets = Core.normalizeSavedTargets(store.get('twin_saved', []));
+  const savedListeners = [];
+
+  function persistSavedTargets() {
+    store.set('twin_saved', savedTargets);
+    savedListeners.forEach((fn) => { try { fn(); } catch (e) { /* ignore */ } });
+  }
+  function onSavedTargetsChange(fn) { savedListeners.push(fn); }
+  function isTargetSaved(id) { return Core.isSavedTarget(savedTargets, id); }
+  function saveTarget(id, name, est, domStatus) {
+    savedTargets = Core.addSavedTarget(savedTargets, Core.savedTargetFromEstimate(id, name, est, domStatus, Date.now()));
+    persistSavedTargets();
+  }
+  function unsaveTarget(id) {
+    savedTargets = Core.removeSavedTarget(savedTargets, id);
+    persistSavedTargets();
+  }
+  function clearSavedTargets() {
+    savedTargets = [];
+    persistSavedTargets();
+  }
+  function refreshSavedIfPresent(id, est, domStatus) {
+    if (!est || !isTargetSaved(id)) return;
+    savedTargets = Core.refreshSavedTarget(savedTargets, id, est, domStatus);
+    persistSavedTargets();
+  }
+  function starButtonHtml(id) {
+    const on = isTargetSaved(id);
+    return '<button type="button" class="twin-star' + (on ? ' twin-star-on' : '') + '" data-twin-star="' + escapeHtml(id) + '" title="' +
+      (on ? 'Remove from Saved Targets' : 'Save to Saved Targets') + '" aria-pressed="' + (on ? 'true' : 'false') + '">' + (on ? '★' : '☆') + '</button>';
+  }
+  function formatSavedTime(ts) {
+    if (!ts) return '';
+    try {
+      return new Date(ts).toLocaleString('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) + ' ET';
+    } catch (e) {
+      return new Date(ts).toLocaleString();
+    }
+  }
+
+  // =====================================================================
+  // SETTINGS MODAL
+  // =====================================================================
+  function openSettingsModal(onSaved) {
+    const existing = document.getElementById('twin-settings-modal');
+    if (existing) existing.remove();
+
+    const backdrop = document.createElement('div');
+    backdrop.id = 'twin-settings-modal';
+    backdrop.className = 'twin-modal-backdrop';
+
+    const savedKey = String(store.get('twin_api_key', '') || '');
+    const cacheCount = Object.keys(cacheMap).length;
+
+    backdrop.innerHTML = `
+      <div class="twin-modal">
+        <h3>TWIN — Torn Warrant Information Network · Settings</h3>
+        <div class="twin-field">
+          <label for="twin-key-in">Torn API Key (Public or Limited)</label>
+          <input id="twin-key-in" class="twin-input" type="password" autocomplete="off" placeholder="16-character Torn API key" value="${escapeHtml(savedKey)}" />
+          <span class="twin-sub">Stored locally in your browser/Torn PDA. Never sent anywhere except api.torn.com.</span>
+        </div>
+        ${pdaKeyAvailable ? `
+        <div class="twin-field">
+          <label class="twin-check">
+            <input id="twin-pda-key" type="checkbox" ${settings.usePdaKey ? 'checked' : ''} />
+            Use Torn PDA injected API key when manual key is blank
+          </label>
+        </div>` : ''}
+        <div class="twin-field">
+          <label for="twin-rpm-in">Rate Limit Throttle (requests / min, 10–90)</label>
+          <input id="twin-rpm-in" class="twin-input" type="number" min="10" max="90" value="${settings.reqPerMin}" />
+        </div>
+        <div class="twin-field">
+          <label for="twin-ttl-in">Cache TTL (hours, 0.5–72)</label>
+          <input id="twin-ttl-in" class="twin-input" type="number" min="0.5" max="72" step="0.5" value="${settings.cacheTtlHours}" />
+          <span class="twin-sub">Currently cached players: ${cacheCount}</span>
+        </div>
+        <div class="twin-field">
+          <label class="twin-check twin-check-auto">
+            <input id="twin-auto-scan-settings" type="checkbox" ${settings.autoScan ? 'checked' : ''} />
+            Auto-scan the visible User List
+          </label>
+          <span class="twin-sub">Starts when the list loads or the result rows change. Turn off to scan only when you click Scan Visible. Saved immediately.</span>
+        </div>
+        <table class="twin-tos">
+          <caption>API Terms of Service (required when a key is stored)</caption>
+          <tr><th>Data Storage</th><td>Local only (browser/Torn PDA storage for cache &amp; saved targets)</td></tr>
+          <tr><th>Data Sharing</th><td>Nobody</td></tr>
+          <tr><th>Purpose</th><td>Personal use — estimating Detective Agency warrant rewards. May automatically scan the visible User List; you can turn Auto-scan off.</td></tr>
+          <tr><th>Key Storage</th><td>Stored locally only; sent only to api.torn.com</td></tr>
+          <tr><th>Key Access Level</th><td>Public</td></tr>
+        </table>
+        <div class="twin-row" style="margin: 4px 0 8px;">
+          ${supportButtonsHtml()}
+        </div>
+        <div class="twin-modal-actions">
+          <button type="button" class="twin-btn twin-btn-danger" id="twin-clear-cache">Clear Cache</button>
+          <button type="button" class="twin-btn" id="twin-cancel-settings">Cancel</button>
+          <button type="button" class="twin-btn twin-btn-primary" id="twin-save-settings">Save</button>
+        </div>
+      </div>
+    `;
+
+    document.body.appendChild(backdrop);
+    bindSupportButtons(backdrop);
+
+    backdrop.addEventListener('click', (e) => {
+      if (e.target === backdrop) backdrop.remove();
+    });
+    backdrop.querySelector('#twin-cancel-settings').addEventListener('click', () => backdrop.remove());
+    backdrop.querySelector('#twin-clear-cache').addEventListener('click', () => {
+      clearCache();
+      backdrop.querySelector('#twin-clear-cache').textContent = 'Cache Cleared';
+      if (typeof onSaved === 'function') onSaved({ cacheCleared: true });
+    });
+    const autoScanSettings = backdrop.querySelector('#twin-auto-scan-settings');
+    if (autoScanSettings) {
+      autoScanSettings.addEventListener('change', () => {
+        applyAutoScanSetting(!!autoScanSettings.checked);
+        if (typeof onSaved === 'function') onSaved({ cacheCleared: false, autoScanChanged: true });
+      });
+    }
+    backdrop.querySelector('#twin-save-settings').addEventListener('click', () => {
+      const k = backdrop.querySelector('#twin-key-in').value.trim();
+      setApiKey(k);
+      const pdaCb = backdrop.querySelector('#twin-pda-key');
+      const autoScanCb = backdrop.querySelector('#twin-auto-scan-settings');
+      settings = Core.mergeSettings({
+        usePdaKey: pdaCb ? pdaCb.checked : settings.usePdaKey,
+        reqPerMin: Number(backdrop.querySelector('#twin-rpm-in').value),
+        cacheTtlHours: Number(backdrop.querySelector('#twin-ttl-in').value),
+        fastScan: settings.fastScan,
+        fastSkipRecentJail: settings.fastSkipRecentJail,
+        barCollapsed: settings.barCollapsed,
+        autoDeepCheck: settings.autoDeepCheck,
+        autoScan: autoScanCb ? !!autoScanCb.checked : settings.autoScan,
+        savedOpen: settings.savedOpen,
+        hideTraveling: settings.hideTraveling,
+        okayOnly: settings.okayOnly,
+        hideNotWorthIt: settings.hideNotWorthIt,
+        hideV1: settings.hideV1,
+        minDaysSinceJail: settings.minDaysSinceJail,
+      });
+      store.set('twin_settings', settings);
+      backdrop.remove();
+      if (typeof onSaved === 'function') onSaved({ cacheCleared: false });
+    });
+  }
+
+  const autoScanSettingListeners = [];
+  function onAutoScanSettingChange(fn) { autoScanSettingListeners.push(fn); }
+  function applyAutoScanSetting(on) {
+    settings.autoScan = !!on;
+    store.set('twin_settings', settings);
+    const barCb = document.getElementById('twin-auto-scan');
+    if (barCb) barCb.checked = settings.autoScan;
+    const setCb = document.getElementById('twin-auto-scan-settings');
+    if (setCb) setCb.checked = settings.autoScan;
+    autoScanSettingListeners.forEach((fn) => { try { fn(settings.autoScan); } catch (e) { /* ignore */ } });
+  }
+
+  function supportButtonsHtml() {
+    return (
+      '<span class="twin-support">' +
+        '<a class="twin-btn twin-btn-sm twin-feedback" href="' + Core.FEEDBACK_URL + '" target="_blank" rel="noopener noreferrer" title="Copy diagnostics and open Torn mail to OGChigs [2133812]">Feedback</a>' +
+        '<button type="button" class="twin-btn twin-btn-sm twin-copy-diag" title="Copy a sanitized diagnostics snapshot">Copy Diag</button>' +
+        '<span class="twin-diag-status" hidden></span>' +
+      '</span>'
+    );
+  }
+
+  function collectDomSnapshot() {
+    const listEl = document.querySelector('ul.user-info-list-wrap');
+    const rows = liveUserListState && Array.isArray(liveUserListState.rows) ? liveUserListState.rows : [];
+    const statusCounts = {};
+    let visibleCount = 0;
+    let hiddenCount = 0;
+    let rowCount = 0;
+    if (rows.length) {
+      rowCount = rows.length;
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        const st = row.domStatus || 'Okay';
+        statusCounts[st] = (statusCounts[st] || 0) + 1;
+        if (row.li && row.li.classList && row.li.classList.contains('twin-hidden-row')) hiddenCount++;
+        else visibleCount++;
+      }
+    } else if (listEl) {
+      const lis = Array.from(listEl.children).filter((el) => el.tagName === 'LI');
+      rowCount = lis.length;
+      for (let i = 0; i < lis.length; i++) {
+        const li = lis[i];
+        const hidden = li.classList.contains('twin-hidden-row');
+        if (hidden) hiddenCount++;
+        else visibleCount++;
+        const st = detectRowDomStatus(li);
+        statusCounts[st] = (statusCounts[st] || 0) + 1;
+      }
+    }
+    const first = listEl ? listEl.querySelector('li') : null;
+    const sampleRowClasses = [];
+    if (first) {
+      sampleRowClasses.push(String(first.tagName || 'LI').toLowerCase());
+      String(first.className || '').trim().split(/\s+/).filter(Boolean).forEach((c) => sampleRowClasses.push(c));
+    }
+    return {
+      listFound: !!listEl,
+      rowCount,
+      visibleCount,
+      hiddenCount,
+      statusCounts,
+      sampleRowClasses,
+    };
+  }
+
+  function collectDiagnosticsInput() {
+    const ul = liveUserListState;
+    const maxWarrant = ul ? ul.maxWarrant : Infinity;
+    return {
+      timestamp: new Date().toISOString(),
+      env: {
+        page: Core.sanitizePageLocation(window.location.pathname, window.location.search),
+        viewport: String(window.innerWidth || 0) + 'x' + String(window.innerHeight || 0),
+        userAgent: String(navigator.userAgent || ''),
+        isPDA: !!(pdaGet || pdaKeyAvailable),
+        storageBackend: hasGM ? 'GM' : 'localStorage',
+        hasApiKey: !!getApiKey(),
+      },
+      settings: {
+        fastScan: settings.fastScan,
+        autoScan: settings.autoScan,
+        autoDeepCheck: settings.autoDeepCheck,
+        reqPerMin: settings.reqPerMin,
+        cacheHours: settings.cacheTtlHours,
+        fastSkipRecentJail: settings.fastSkipRecentJail,
+        okayOnly: ul ? !!ul.okayOnly : false,
+        hideNotWorthIt: ul ? !!ul.hideNotWorthIt : false,
+        hideV1: ul ? !!ul.hideV1 : false,
+        hideTraveling: ul ? ul.hideTraveling !== false : settings.hideTraveling !== false,
+        minDaysSinceJail: ul ? ul.minDaysSinceJail : settings.minDaysSinceJail,
+        sortBy: ul ? ul.sortBy : 'original',
+        sliderRange: {
+          minWarrant: ul ? ul.minWarrant : 0,
+          maxWarrant: maxWarrant,
+        },
+      },
+      dom: collectDomSnapshot(),
+      scan: {
+        scanning: !!(ul && ul.scanning),
+        paused: !!(ul && ul.paused),
+        autoStoppedForView: !!(ul && ul.autoStoppedForView),
+        autoPausedByHidden: !!(ul && ul.autoPausedByHidden),
+        deepRunning: !!(ul && ul.deepRunning),
+        cacheSize: Object.keys(cacheMap).length,
+        cacheHits: ul ? ul.cacheHits : 0,
+        savedCount: savedTargets.length,
+        rateWindowUsed: apiQueue.currentRpm(),
+      },
+      recentErrors: diagRing.list(),
+    };
+  }
+
+  function copyTextExecCommand(text) {
+    const value = String(text == null ? '' : text);
+    let ta = null;
+    try {
+      ta = document.createElement('textarea');
+      ta.value = value;
+      ta.setAttribute('readonly', '');
+      ta.setAttribute('aria-hidden', 'true');
+      ta.style.cssText = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      ta.setSelectionRange(0, value.length);
+      return !!document.execCommand('copy');
+    } catch (e) {
+      return false;
+    } finally {
+      if (ta && ta.parentNode) ta.parentNode.removeChild(ta);
+    }
+  }
+
+  function copyTextWithFallback(text) {
+    const value = String(text == null ? '' : text);
+    const tryClipboard = (navigator.clipboard && typeof navigator.clipboard.writeText === 'function')
+      ? navigator.clipboard.writeText(value).then(() => true).catch(() => false)
+      : Promise.resolve(false);
+
+    return tryClipboard.then((ok) => {
+      if (ok) return true;
+      return copyTextExecCommand(value);
+    });
+  }
+
+  function flashCopied(btn, copiedLabel) {
+    if (!btn) return;
+    const original = btn.getAttribute('data-twin-label') || btn.textContent || 'Copy Diag';
+    btn.setAttribute('data-twin-label', original);
+    btn.textContent = copiedLabel || 'Copied!';
+    if (btn._twinCopyTimer) clearTimeout(btn._twinCopyTimer);
+    btn._twinCopyTimer = setTimeout(() => {
+      btn.textContent = original;
+      btn._twinCopyTimer = null;
+    }, 2000);
+  }
+
+  function showCopyFailure(statusEl) {
+    if (!statusEl) return;
+    statusEl.hidden = false;
+    statusEl.textContent = 'Copy failed';
+    if (statusEl._twinStatusTimer) clearTimeout(statusEl._twinStatusTimer);
+    statusEl._twinStatusTimer = setTimeout(() => {
+      statusEl.hidden = true;
+      statusEl.textContent = '';
+      statusEl._twinStatusTimer = null;
+    }, 2500);
+  }
+
+  async function copyDiagnostics(btn, statusEl) {
+    if (statusEl) {
+      statusEl.hidden = true;
+      statusEl.textContent = '';
+    }
+    let json = '';
+    try {
+      json = buildHiddenDiagnosticsJson();
+    } catch (e) {
+      recordDiagEvent('diag', 'BUILD', e && e.message ? e.message : 'Failed to build diagnostics');
+      showCopyFailure(statusEl);
+      return;
+    }
+    const ok = await copyTextWithFallback(json);
+    if (ok) flashCopied(btn);
+    else showCopyFailure(statusEl);
+  }
+
+  function buildHiddenDiagnosticsJson() {
+    return Core.formatDiagnosticsJson(collectDiagnosticsInput(), getApiKey());
+  }
+
+  /**
+   * Copy diagnostics during the Feedback click, without awaiting, so the
+   * in-game mail tab can open from the native <a> navigation.
+   */
+  function copyDiagnosticsForFeedback(btn, statusEl) {
+    if (statusEl) {
+      statusEl.hidden = true;
+      statusEl.textContent = '';
+    }
+    let json = '';
+    try {
+      json = buildHiddenDiagnosticsJson();
+    } catch (e) {
+      recordDiagEvent('diag', 'BUILD', e && e.message ? e.message : 'Failed to build diagnostics');
+      showCopyFailure(statusEl);
+      return;
+    }
+
+    const syncOk = copyTextExecCommand(json);
+    const clipPromise = (navigator.clipboard && typeof navigator.clipboard.writeText === 'function')
+      ? navigator.clipboard.writeText(json).then(() => true).catch(() => false)
+      : Promise.resolve(false);
+
+    if (syncOk) flashCopied(btn, 'Diag copied!');
+
+    clipPromise.then((clipOk) => {
+      if (clipOk || syncOk) {
+        flashCopied(btn, 'Diag copied!');
+        return;
+      }
+      copyTextWithFallback(json).then((ok) => {
+        if (ok) flashCopied(btn, 'Diag copied!');
+        else showCopyFailure(statusEl);
+      });
+    });
+  }
+
+  function bindSupportButtons(root) {
+    if (!root) return;
+    const wraps = root.classList && root.classList.contains('twin-support')
+      ? [root]
+      : Array.from(root.querySelectorAll('.twin-support'));
+    wraps.forEach((wrap) => {
+      const statusEl = wrap.querySelector('.twin-diag-status');
+      const copyBtn = wrap.querySelector('.twin-copy-diag');
+      if (copyBtn && copyBtn.getAttribute('data-twin-bound') !== '1') {
+        copyBtn.setAttribute('data-twin-bound', '1');
+        copyBtn.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          copyDiagnostics(copyBtn, statusEl);
+        });
+      }
+      const feedbackBtn = wrap.querySelector('.twin-feedback');
+      if (feedbackBtn && feedbackBtn.getAttribute('data-twin-bound') !== '1') {
+        feedbackBtn.setAttribute('data-twin-bound', '1');
+        feedbackBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          copyDiagnosticsForFeedback(feedbackBtn, statusEl);
+        });
+      }
+    });
+  }
+
+  if (typeof GM_registerMenuCommand === 'function') {
+    GM_registerMenuCommand('TWIN: Settings', () => openSettingsModal());
+    GM_registerMenuCommand('TWIN: Clear Cache', () => clearCache());
+  }
+
+  // =====================================================================
+  // DOM STATUS DETECTION HELPERS
+  // =====================================================================
+  function twinFreeClone(li) {
+    const clone = li.cloneNode(true);
+    clone.querySelectorAll('[class*="twin-"]').forEach((el) => el.remove());
+    return clone;
+  }
+
+  function detectRowDomStatus(li) {
+    if (!li) return 'Okay';
+    const root = twinFreeClone(li);
+    const html = root.innerHTML || '';
+    const iconNodes = root.querySelectorAll('[id^="icon"], li[class*="icon"], .icons-wrap li, ul.big.svg li, ul.small.svg li, [class*="travel"], [class*="abroad"], [title], [aria-label]');
+    for (let i = 0; i < iconNodes.length; i++) {
+      const el = iconNodes[i];
+      if (el.closest && el.closest('[class*="twin-"]')) continue;
+      const id = el.id || '';
+      const cls = String(el.className || '');
+      const title = (el.getAttribute('title') || '') + ' ' + (el.getAttribute('aria-label') || '');
+      if (/^icon70\b/i.test(id) || /\bicon70\b/i.test(cls) || /Federal/i.test(title)) return 'Federal';
+      if (/^icon16\b/i.test(id) || /\bicon16\b/i.test(cls) || /\bIn jail\b|\bJail\b/i.test(title)) return 'Jail';
+      if (/^icon15\b/i.test(id) || /\bicon15\b/i.test(cls) || /\bHospital\b/i.test(title)) return 'Hospital';
+      const travel = Core.classifyTravelFromIcon(id, cls, title);
+      if (travel) return travel;
+      if (/^icon77\b/i.test(id) || /\bicon77\b/i.test(cls) || /\bFallen\b/i.test(title)) return 'Fallen';
+    }
+    if (/id="icon70/i.test(html)) return 'Federal';
+    if (/id="icon16/i.test(html)) return 'Jail';
+    if (/id="icon15/i.test(html)) return 'Hospital';
+    if (/id="icon71/i.test(html)) return 'Traveling';
+    const travelText = Core.classifyTravelHint((root.textContent || '') + ' ' + html);
+    if (travelText) return travelText;
+    return 'Okay';
+  }
+
+  function detectAttackDomStatus() {
+    const nodes = document.querySelectorAll('.user-info-list-wrap, [class*="defender"], [class*="player"], .content-wrapper, #mainContainer');
+    for (let i = 0; i < nodes.length; i++) {
+      const txt = (nodes[i].textContent || '') + ' ' + (nodes[i].innerHTML || '');
+      if (/federal/i.test(txt) && /jail|federal/i.test(txt)) {
+        if (/federal jail|in federal/i.test(txt)) return 'Federal';
+      }
+      if (/\bin jail\b|\bjail\b/i.test(nodes[i].textContent || '')) return 'Jail';
+      if (/\bhospital\b/i.test(nodes[i].textContent || '')) return 'Hospital';
+    }
+    const statusEl = document.querySelector('[class*="status"], .profile-status .main-desc');
+    const txt = statusEl ? (statusEl.textContent || '') : '';
+    if (/federal/i.test(txt)) return 'Federal';
+    if (/in jail|\bjail\b/i.test(txt)) return 'Jail';
+    if (/hospital/i.test(txt)) return 'Hospital';
+    const travel = Core.classifyTravelHint(txt);
+    if (travel) return travel;
+    if (/fallen/i.test(txt)) return 'Fallen';
+    return 'Okay';
+  }
+
+  function refreshRowLiveStatus(row) {
+    if (!row || !row.li) return row;
+    row.domStatus = detectRowDomStatus(row.li);
+    const cached = getCachedEntry(row.id);
+    const raw = cached && cached.raw ? cached.raw : null;
+    if (row.domStatus === 'Jail' || row.domStatus === 'Federal') {
+      row.estimate = Core.estimateWarrant({
+        cur: raw && raw.cur ? raw.cur : { criminaloffenses: 0 },
+        base: raw && raw.base ? raw.base : { criminaloffenses: 0 },
+        pre: raw && raw.pre ? raw.pre : null,
+        jailedTimestamp: raw && raw.jailedTimestamp ? raw.jailedTimestamp : Math.floor(Date.now() / 1000),
+        nowSec: liveNowSec(),
+        skills: raw && raw.skills ? raw.skills : null,
+        version: raw && raw.version ? raw.version : (raw && raw.hasV2 === false ? 'v1' : 'v2'),
+        hasV2: raw ? raw.hasV2 !== false : true,
+        organizedCrimes: raw ? raw.organizedCrimes : null,
+        v1Crimes: raw ? raw.v1Crimes : null,
+        domStatus: row.domStatus,
+      });
+      row.skipped = null;
+    } else if (raw) {
+      row.estimate = Core.estimateFromRaw(raw, row.domStatus, liveNowSec());
+    } else if (row.estimate && row.estimate.lastJailDate) {
+      const jailedTs = Math.floor(new Date(row.estimate.lastJailDate + 'T00:00:00Z').getTime() / 1000);
+      row.estimate = Object.assign({}, row.estimate, {
+        daysSinceJail: Core.daysSinceJailNow(jailedTs, liveNowSec()),
+        longStreakCaution: Core.daysSinceJailNow(jailedTs, liveNowSec()) > 90,
+        domStatus: row.domStatus,
+      });
+    }
+    return row;
+  }
+
+  function detectProfileDomStatus() {
+    const statusEl = document.querySelector('.profile-status .main-desc, .profile-container .status, [class*="statusDesc"]');
+    const txt = statusEl ? (statusEl.textContent || '') : '';
+    if (/federal/i.test(txt)) return 'Federal';
+    if (/in jail/i.test(txt)) return 'Jail';
+    if (/hospital/i.test(txt)) return 'Hospital';
+    const travel = Core.classifyTravelHint(txt);
+    if (travel) return travel;
+    if (/fallen/i.test(txt)) return 'Fallen';
+    return 'Okay';
+  }
+
+  function c10MarkerHtml() {
+    return '<span class="twin-c10" title="Crimes 1.0 estimate">C1.0 est.</span>';
+  }
+
+  function renderV1CrimePills(v1Crimes) {
+    if (!v1Crimes || typeof v1Crimes !== 'object') return '';
+    const parts = [];
+    for (let i = 0; i < Core.V1_CRIME_KEYS.length; i++) {
+      const k = Core.V1_CRIME_KEYS[i];
+      const v = v1Crimes[k] != null ? Number(v1Crimes[k]) || 0 : 0;
+      parts.push('<span class="twin-cat-pill">' + Core.V1_CRIME_LABELS[k] + ': ' + Core.formatNum(v) + '</span>');
+    }
+    return parts.length
+      ? '<div class="twin-sub" style="margin-top:4px;">Crimes 1.0 lifetime totals:</div><div class="twin-pills">' + parts.join('') + '</div>'
+      : '';
+  }
+
+  function renderCategoryPills(byCategory, organizedCrimes) {
+    const parts = [];
+    for (let i = 0; i < Core.CAT_KEYS.length; i++) {
+      const k = Core.CAT_KEYS[i];
+      const v = byCategory && byCategory[k] ? byCategory[k] : 0;
+      if (v > 0) {
+        parts.push('<span class="twin-cat-pill">' + Core.CAT_LABELS[k] + ': ' + Core.formatNum(v) + '</span>');
+      }
+    }
+    if (organizedCrimes != null && organizedCrimes > 0) {
+      parts.push('<span class="twin-cat-pill" title="OCs are tracked separately and not added to warrant">OCs (total): ' + Core.formatNum(organizedCrimes) + '</span>');
+    }
+    return parts.length ? '<div class="twin-pills">' + parts.join('') + '</div>' : '<div class="twin-sub">No offenses recorded since last jail snapshot.</div>';
+  }
+
+  function renderSkillsSummary(skills) {
+    if (!skills) return '';
+    const labels = [
+      ['arson', 'Arson'], ['graffiti', 'Graffiti'],
+      ['forgery', 'Forgery'], ['bootlegging', 'Bootleg'],
+      ['scamming', 'Scam'], ['hustling', 'Hustle'], ['card_skimming', 'Skim'],
+      ['cracking', 'Crack'], ['disposal', 'Disposal'],
+      ['burglary', 'Burglary'], ['pickpocketing', 'Pickpocket'], ['shoplifting', 'Shoplift'], ['search_for_cash', 'SFC'],
+    ];
+    const pills = [];
+    for (let i = 0; i < labels.length; i++) {
+      const [key, lbl] = labels[i];
+      if (skills[key] != null) {
+        pills.push('<span class="twin-cat-pill">' + lbl + ' ' + Number(skills[key]) + '</span>');
+      }
+    }
+    return pills.length ? '<div class="twin-pills">' + pills.join('') + '</div>' : '';
+  }
+
+  // =====================================================================
+  // SURFACE 1: ADVANCED SEARCH / USER LIST
+  // =====================================================================
+  function initUserListPage() {
+    const RANGE_LAST = Core.WARRANT_SCALE.length - 1;
+
+    const ulState = {
+      rows: [],        // { id, li, origIdx, domStatus, estimate, scanning, error }
+      rowById: {},
+      scanning: false,
+      paused: false,
+      stopRequested: false,
+      scannedCount: 0,
+      cacheHits: 0,
+      sortBy: 'original',
+      minWarrant: 0,
+      maxWarrant: Infinity,
+      hideNotWorthIt: !!settings.hideNotWorthIt,
+      hideV1: !!settings.hideV1,
+      okayOnly: !!settings.okayOnly,
+      hideTraveling: settings.hideTraveling !== false,
+      minDaysSinceJail: Core.normalizeMinDaysSinceJail(settings.minDaysSinceJail),
+      listObserver: null,
+      parentObserver: null,
+      applyingDom: false,
+      twinDomWriteDepth: 0,
+      sortTimer: null,
+      lastScanSortAt: 0,
+      skippedNonOkay: 0,
+      skippedTraveling: 0,
+      skippedJail: 0,
+      deepQueue: [],
+      deepQueued: {},
+      deepTried: {},
+      deepRunning: false,
+      deepDone: 0,
+      autoStarted: false,
+      autoStoppedForView: false,
+      autoPausedByHidden: false,
+      autoScanPending: false,
+      autoScanTimer: null,
+      viewIdKey: '',
+    };
+    liveUserListState = ulState;
+
+    function bindRangeSlider(bar) {
+      const minIn = bar.querySelector('#twin-range-min');
+      const maxIn = bar.querySelector('#twin-range-max');
+      const fill = bar.querySelector('#twin-range-fill');
+      const label = bar.querySelector('#twin-range-label');
+      const resetBtn = bar.querySelector('#twin-range-reset');
+
+      let sliderRaf = 0;
+      function paintSlider(changed) {
+        let a = Math.round(Number(minIn.value));
+        let b = Math.round(Number(maxIn.value));
+        if (a > b) {
+          if (changed === 'min') a = b; else b = a;
+        }
+        const lo = a;
+        const hi = b;
+        minIn.value = String(lo);
+        maxIn.value = String(hi);
+        const loPct = (lo / RANGE_LAST) * 100;
+        const hiPct = (hi / RANGE_LAST) * 100;
+        fill.style.left = loPct + '%';
+        fill.style.width = Math.max(0, hiPct - loPct) + '%';
+        const minOnTop = lo >= RANGE_LAST - 1 || (lo === hi && lo > RANGE_LAST / 2);
+        minIn.style.zIndex = minOnTop ? '4' : '3';
+        maxIn.style.zIndex = minOnTop ? '3' : '4';
+        ulState.minWarrant = Core.WARRANT_SCALE[lo];
+        ulState.maxWarrant = Core.WARRANT_SCALE[hi];
+        label.textContent = Core.formatRangeLabel(ulState.minWarrant, ulState.maxWarrant);
+        minIn.setAttribute('aria-valuetext', Core.formatScaleValue(ulState.minWarrant));
+        maxIn.setAttribute('aria-valuetext', Core.formatScaleValue(ulState.maxWarrant));
+        resetBtn.hidden = !(lo > 0 || hi < RANGE_LAST);
+      }
+      function sync(changed) {
+        paintSlider(changed);
+        if (sliderRaf) return;
+        sliderRaf = requestAnimationFrame(() => {
+          sliderRaf = 0;
+          applySortAndFilter();
+        });
+      }
+
+      minIn.addEventListener('input', () => sync('min'));
+      maxIn.addEventListener('input', () => sync('max'));
+      resetBtn.addEventListener('click', () => {
+        minIn.value = '0';
+        maxIn.value = String(RANGE_LAST);
+        paintSlider('reset');
+        applySortAndFilter();
+      });
+      paintSlider('init');
+    }
+
+
+    // ---------- v1.2.0: Saved Targets drawer ----------
+    function rowPlayerName(row) {
+      const link = row.li.querySelector('a[href*="profiles.php?XID="]');
+      const txt = link ? (link.textContent || '').replace(/\s+/g, ' ').trim() : '';
+      return txt || ('Player ' + row.id);
+    }
+
+    function updateStarButtons(root, id) {
+      if (!root) return;
+      const on = isTargetSaved(id);
+      root.querySelectorAll('[data-twin-star]').forEach((btn) => {
+        if (btn.getAttribute('data-twin-star') !== String(id)) return;
+        btn.textContent = on ? '★' : '☆';
+        btn.classList.toggle('twin-star-on', on);
+        btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+        btn.title = on ? 'Remove from Saved Targets' : 'Save to Saved Targets';
+      });
+    }
+
+    function toggleSaveRow(row) {
+      if (isTargetSaved(row.id)) unsaveTarget(row.id);
+      else if (row.estimate) saveTarget(row.id, rowPlayerName(row), row.estimate, row.domStatus);
+    }
+
+    function renderSavedDrawer() {
+      const bar = document.getElementById('twin-bar');
+      if (!bar) return;
+      const list = Core.normalizeSavedTargets(savedTargets);
+      const btn = bar.querySelector('#twin-saved-btn');
+      const drawer = bar.querySelector('#twin-saved-drawer');
+      if (btn) {
+        btn.textContent = '★ Saved Targets (' + list.length + ')';
+        btn.classList.toggle('twin-saved-open', !!settings.savedOpen);
+      }
+      if (!drawer) return;
+      drawer.hidden = !settings.savedOpen;
+      if (!settings.savedOpen) return;
+      let html = '<div class="twin-saved-head"><strong>Saved Targets (' + list.length + ')</strong>' +
+        '<span class="twin-sub">Sorted by est. warrant high → low · kept across pages &amp; reloads</span>' +
+        (list.length ? '<button type="button" class="twin-btn twin-btn-sm twin-btn-danger" id="twin-saved-clear">Clear All</button>' : '') +
+        '</div>';
+      if (!list.length) {
+        html += '<div class="twin-sub">No saved targets yet. Tap ☆ on a scanned row or on a player profile to save it.</div>';
+      }
+      list.forEach((t) => {
+        const id = escapeHtml(t.id);
+        let val;
+        if (t.tier === 'reset') val = '<span class="twin-row-meta">Warrant reset (in ' + escapeHtml(t.domStatus || 'Jail') + ')</span>';
+        else if (t.mid == null) val = '<span class="twin-row-meta">No estimate</span>';
+        else val = '<span class="twin-row-val">' + Core.formatMoney(t.low) + '–' + Core.formatMoney(t.high) + ' (~' + Core.formatMoney(t.mid) + ')</span>';
+        const c10 = (t.version === 'v1' || t.v1Prior) ? c10MarkerHtml() : '';
+        html += '<div class="twin-saved-item" data-id="' + id + '">' +
+          tierBadgeHtml(t.tier, t.tierLabel || 'Saved') + c10 +
+          '<a class="twin-saved-name" href="/profiles.php?XID=' + id + '">' + escapeHtml(t.name) + ' [' + id + ']</a>' +
+          '<a class="twin-saved-attack" href="/loader.php?sid=attack&amp;user2ID=' + id + '">Attack</a>' +
+          val +
+          '<span class="twin-row-meta">· ' + Core.formatDays(t.daysSinceJail) + ' since jail · ' + Core.formatNum(t.totalOffenses) + ' crimes</span>' +
+          '<span class="twin-sub">saved ' + escapeHtml(formatSavedTime(t.savedAt)) + '</span>' +
+          '<button type="button" class="twin-saved-remove" data-remove="' + id + '" title="Remove">×</button>' +
+          '</div>';
+      });
+      drawer.innerHTML = html;
+      const clearBtn = drawer.querySelector('#twin-saved-clear');
+      if (clearBtn) {
+        clearBtn.addEventListener('click', () => {
+          if (window.confirm('Remove all ' + list.length + ' saved targets?')) clearSavedTargets();
+        });
+      }
+      drawer.querySelectorAll('[data-remove]').forEach((b) => {
+        b.addEventListener('click', () => unsaveTarget(b.getAttribute('data-remove')));
+      });
+    }
+
+    // ---------- v1.2.0: Auto-Deep-Check hits ----------
+    function currentFilterOpts() {
+      return {
+        sortBy: ulState.sortBy,
+        minWarrant: ulState.minWarrant,
+        maxWarrant: ulState.maxWarrant,
+        hideNotWorthIt: ulState.hideNotWorthIt,
+        hideV1: ulState.hideV1,
+        okayOnly: ulState.okayOnly,
+        hideTraveling: ulState.hideTraveling,
+        minDaysSinceJail: ulState.minDaysSinceJail,
+      };
+    }
+
+    function autoDeepEligible(row) {
+      if (!row || row.scanning || row.deepening || row.error || !row.estimate) return false;
+      if (ulState.deepTried[row.id]) return false;
+      return Core.shouldAutoDeepCheckRow(row, {
+        enabled: settings.autoDeepCheck && settings.fastScan,
+        minWarrant: ulState.minWarrant,
+        maxWarrant: ulState.maxWarrant,
+        filterOpts: currentFilterOpts(),
+      });
+    }
+
+    function queueAutoDeep(row) {
+      if (!autoDeepEligible(row) || ulState.deepQueued[row.id]) return;
+      ulState.deepQueued[row.id] = true;
+      ulState.deepQueue.push(row.id);
+      pumpDeepQueue();
+    }
+
+    function queueAutoDeepForVisible() {
+      ulState.rows.forEach((r) => queueAutoDeep(r));
+    }
+
+    async function pumpDeepQueue() {
+      if (ulState.deepRunning) return;
+      ulState.deepRunning = true;
+      scanAbortCheck = () => !!ulState.stopRequested;
+      updateProgressBar();
+      try {
+        while (ulState.deepQueue.length) {
+          while (scanHeld() && !ulState.stopRequested) await sleep(250);
+          if (ulState.stopRequested) { ulState.deepQueue.length = 0; ulState.deepQueued = {}; break; }
+          const id = ulState.deepQueue.shift();
+          delete ulState.deepQueued[id];
+          const row = ulState.rowById[id];
+          if (!row || !autoDeepEligible(row)) continue;
+          if (!getApiKey()) break;
+          ulState.deepTried[id] = true;
+          row.deepening = true;
+          renderRowBadge(row);
+          try {
+            refreshRowLiveStatus(row);
+            if (ulState.stopRequested) break;
+            const res = await fetchPlayerEstimate(row.id, { deep: true, domStatus: row.domStatus, forceRefresh: false, fastSkipRecentJail: false });
+            row.estimate = res.estimate;
+            ulState.deepDone++;
+            refreshSavedIfPresent(row.id, row.estimate, row.domStatus);
+          } catch (err) {
+            if (err && err.code === 'ABORTED') {
+              ulState.stopRequested = true;
+              ulState.deepQueue.length = 0;
+            } else if (err && Core.isFatalApiCode(err.code)) {
+              ulState.stopRequested = true;
+              ulState.deepQueue.length = 0;
+              updateProgressBar(Core.fatalApiMessage(err.code));
+            }
+          } finally {
+            row.deepening = false;
+            renderRowBadge(row);
+            requestSortAndFilter();
+            updateProgressBar();
+          }
+        }
+      } finally {
+        ulState.deepRunning = false;
+        if (!ulState.scanning) ulState.autoStarted = false;
+        flushSortAndFilter();
+      }
+    }
+
+    function findListContainer() {
+      return document.querySelector('ul.user-info-list-wrap');
+    }
+
+    function ensureControlBar(listEl) {
+      let bar = document.getElementById('twin-bar');
+      if (bar) return bar;
+      bar = document.createElement('div');
+      bar.id = 'twin-bar';
+      bar.className = 'twin-box' + (settings.barCollapsed ? ' twin-collapsed' : '');
+      bar.innerHTML = `
+        <div class="twin-header">
+          <div class="twin-title">
+            <span>TWIN</span> <span class="twin-sub">Torn Warrant Information Network</span>
+            <span class="twin-sub" id="twin-progress">Ready</span>
+          </div>
+          <div class="twin-row" style="gap:6px;">
+            ${supportButtonsHtml()}
+            <button type="button" class="twin-btn twin-btn-sm" id="twin-settings-btn" title="Settings">⚙ Settings</button>
+            <button type="button" class="twin-btn twin-btn-sm" id="twin-collapse-btn" title="Collapse/Expand">${settings.barCollapsed ? '▸' : '▾'}</button>
+          </div>
+        </div>
+        <div class="twin-body">
+          <div class="twin-row">
+            <button type="button" class="twin-btn twin-btn-primary" id="twin-scan-btn">Scan Visible</button>
+            <label class="twin-check twin-check-auto" title="Automatically scan the visible User List when it loads or the result rows change. Pauses while this tab is in the background.">
+              <input type="checkbox" id="twin-auto-scan" ${settings.autoScan ? 'checked' : ''} />
+              Auto-scan
+            </label>
+            <button type="button" class="twin-btn" id="twin-pause-btn" disabled>Pause</button>
+            <button type="button" class="twin-btn twin-btn-danger" id="twin-stop-btn" disabled>Stop</button>
+            <label class="twin-check" title="2 calls/player (skips reset-day & skills; click any row for Deep Check)">
+              <input type="checkbox" id="twin-fast-scan" ${settings.fastScan ? 'checked' : ''} />
+              Fast Scan (2 calls)
+            </label>
+            <label class="twin-check" title="In Fast Scan, skip baseline call if jailed < 1 day ago (1 call/player)">
+              <input type="checkbox" id="twin-fast-skip" ${settings.fastSkipRecentJail ? 'checked' : ''} />
+              Skip &lt;1d Jail
+            </label>
+            <label class="twin-check" title="During Fast Scan, automatically load reset-day crimes + Crimes 2.0 skills for players whose estimate lands inside the slider range (or ≥ $100k when the slider is Any)">
+              <input type="checkbox" id="twin-auto-deep" ${settings.autoDeepCheck ? 'checked' : ''} />
+              Auto-Deep-Check hits
+            </label>
+            <button type="button" class="twin-btn twin-btn-sm twin-saved-btn" id="twin-saved-btn" title="Show / hide saved targets">★ Saved Targets (0)</button>
+            <span class="twin-status-text" id="twin-api-msg"></span>
+          </div>
+          <div class="twin-row">
+            <label class="twin-check">Sort:
+              <select class="twin-select" id="twin-sort">
+                <option value="original">Original order</option>
+                <option value="warrant_desc">Est. Warrant (High → Low)</option>
+                <option value="warrant_asc">Est. Warrant (Low → High)</option>
+                <option value="days_desc">Days Since Jail (High → Low)</option>
+                <option value="offenses_desc">Offenses Since Jail (High → Low)</option>
+              </select>
+            </label>
+            <div class="twin-filters-wrap">
+              <button type="button" class="twin-btn twin-btn-sm twin-filters-btn" id="twin-filters-btn" aria-expanded="false" aria-controls="twin-filters-panel">Filters ▾</button>
+              <div class="twin-filters-panel" id="twin-filters-panel" hidden>
+                <label class="twin-check" title="Hide Hospital, Jail, Federal, Traveling, Abroad, and Fallen. Skips those rows with 0 API calls.">
+                  <input type="checkbox" id="twin-okay-only" ${settings.okayOnly ? 'checked' : ''} /> Okay Only
+                </label>
+                <label class="twin-check" title="Hide Traveling and Abroad players and skip them before any API call">
+                  <input type="checkbox" id="twin-hide-traveling" ${settings.hideTraveling !== false ? 'checked' : ''} /> Hide Traveling / Abroad
+                </label>
+                <label class="twin-check">
+                  <input type="checkbox" id="twin-hide-low" ${settings.hideNotWorthIt ? 'checked' : ''} /> Hide Not Worth It
+                </label>
+                <label class="twin-check">
+                  <input type="checkbox" id="twin-hide-v1" ${settings.hideV1 ? 'checked' : ''} /> Hide Crimes 1.0
+                </label>
+                <div class="twin-filters-field">
+                  <label for="twin-min-days-jail">Time since last jail</label>
+                  <select class="twin-select" id="twin-min-days-jail">
+                    <option value="any">Any (no jail-time filter)</option>
+                    <option value="2">2+ days since jail (past recent-jail cutoff)</option>
+                    <option value="7">7+ days since jail</option>
+                    <option value="14">14+ days since jail</option>
+                    <option value="30">30+ days since jail</option>
+                    <option value="60">60+ days since jail</option>
+                    <option value="90">90+ days since jail</option>
+                    <option value="never">Never jailed only</option>
+                  </select>
+                  <div class="twin-filters-help">Filters scanned players by days since their last jail reset (from Torn's jailed snapshot). Never-jailed players pass all day minimums; unscanned rows stay visible until scanned.</div>
+                </div>
+                <button type="button" class="twin-filters-reset" id="twin-reset-filters">Reset Filters</button>
+              </div>
+            </div>
+            <span class="twin-count" id="twin-showing">Showing 0 / 0 players</span>
+          </div>
+          <div class="twin-row">
+            <div class="twin-range" id="twin-range">
+              <div class="twin-range-head">
+                <span class="twin-range-label" id="twin-range-label" aria-live="polite">Warrant: Any</span>
+                <button type="button" class="twin-btn twin-range-reset" id="twin-range-reset" hidden>Reset</button>
+              </div>
+              <div class="twin-range-slider">
+                <div class="twin-range-track"></div>
+                <div class="twin-range-fill" id="twin-range-fill"></div>
+                <input type="range" id="twin-range-min" min="0" max="${RANGE_LAST}" step="1" value="0" aria-label="Minimum estimated warrant" />
+                <input type="range" id="twin-range-max" min="0" max="${RANGE_LAST}" step="1" value="${RANGE_LAST}" aria-label="Maximum estimated warrant" />
+              </div>
+              <div class="twin-range-ticks" aria-hidden="true"><span style="left:0.00%">$0</span><span style="left:43.75%">$500k</span><span style="left:56.25%">$1M</span><span style="left:68.75%">$2M</span><span style="left:100.00%">Any</span></div>
+            </div>
+          </div>
+          <div class="twin-saved-drawer" id="twin-saved-drawer" ${settings.savedOpen ? '' : 'hidden'}></div>
+        </div>
+      `;
+
+      const anchor = listEl.parentNode;
+      if (anchor) anchor.insertBefore(bar, listEl);
+      bindSupportButtons(bar);
+
+      // Bind toolbar events
+      bar.querySelector('#twin-collapse-btn').addEventListener('click', () => {
+        settings.barCollapsed = !settings.barCollapsed;
+        store.set('twin_settings', settings);
+        bar.classList.toggle('twin-collapsed', settings.barCollapsed);
+        bar.querySelector('#twin-collapse-btn').textContent = settings.barCollapsed ? '▸' : '▾';
+      });
+
+      bar.querySelector('#twin-settings-btn').addEventListener('click', () => {
+        openSettingsModal((info) => {
+          if (info && info.cacheCleared) {
+            ulState.rows.forEach((r) => { r.estimate = null; renderRowBadge(r); });
+            applySortAndFilter();
+          }
+          const autoCb = bar.querySelector('#twin-auto-scan');
+          if (autoCb) autoCb.checked = !!settings.autoScan;
+          updateProgressBar();
+        });
+      });
+
+      bar.querySelector('#twin-fast-scan').addEventListener('change', (e) => {
+        settings.fastScan = !!e.target.checked;
+        store.set('twin_settings', settings);
+      });
+      bar.querySelector('#twin-fast-skip').addEventListener('change', (e) => {
+        settings.fastSkipRecentJail = !!e.target.checked;
+        store.set('twin_settings', settings);
+      });
+
+      bar.querySelector('#twin-scan-btn').addEventListener('click', () => {
+        ulState.autoStoppedForView = false;
+        startBulkScan({ auto: false });
+      });
+      bar.querySelector('#twin-auto-scan').addEventListener('change', (e) => {
+        applyAutoScanSetting(!!e.target.checked);
+      });
+      bar.querySelector('#twin-pause-btn').addEventListener('click', () => {
+        if (!ulState.scanning && !ulState.deepRunning) return;
+        ulState.paused = !ulState.paused;
+        bar.querySelector('#twin-pause-btn').textContent = ulState.paused ? 'Resume' : 'Pause';
+        updateProgressBar();
+      });
+      bar.querySelector('#twin-stop-btn').addEventListener('click', () => {
+        ulState.stopRequested = true;
+        ulState.paused = false;
+        ulState.autoStoppedForView = true;
+        ulState.autoScanPending = false;
+        if (ulState.autoScanTimer) {
+          clearTimeout(ulState.autoScanTimer);
+          ulState.autoScanTimer = null;
+        }
+        ulState.deepQueue.length = 0;
+        ulState.deepQueued = {};
+        updateProgressBar();
+      });
+
+      bar.querySelector('#twin-sort').addEventListener('change', (e) => {
+        ulState.sortBy = e.target.value;
+        applySortAndFilter();
+      });
+      bindRangeSlider(bar);
+      bar.querySelector('#twin-auto-deep').addEventListener('change', (e) => {
+        settings.autoDeepCheck = !!e.target.checked;
+        store.set('twin_settings', settings);
+      });
+      bar.querySelector('#twin-saved-btn').addEventListener('click', () => {
+        settings.savedOpen = !settings.savedOpen;
+        store.set('twin_settings', settings);
+        renderSavedDrawer();
+      });
+      onSavedTargetsChange(() => {
+        renderSavedDrawer();
+        ulState.rows.forEach((r) => updateStarButtons(r.li, r.id));
+      });
+      const filtersBtn = bar.querySelector('#twin-filters-btn');
+      const filtersPanel = bar.querySelector('#twin-filters-panel');
+      const minDaysSelect = bar.querySelector('#twin-min-days-jail');
+      if (minDaysSelect) minDaysSelect.value = ulState.minDaysSinceJail;
+
+      function persistFilterSettings() {
+        settings.okayOnly = !!ulState.okayOnly;
+        settings.hideNotWorthIt = !!ulState.hideNotWorthIt;
+        settings.hideV1 = !!ulState.hideV1;
+        settings.hideTraveling = ulState.hideTraveling !== false;
+        settings.minDaysSinceJail = Core.normalizeMinDaysSinceJail(ulState.minDaysSinceJail);
+        store.set('twin_settings', settings);
+        updateFiltersButton();
+      }
+
+      function updateFiltersButton() {
+        if (!filtersBtn) return;
+        const n = Core.countActiveUserListFilters({
+          okayOnly: ulState.okayOnly,
+          hideTraveling: ulState.hideTraveling,
+          hideNotWorthIt: ulState.hideNotWorthIt,
+          hideV1: ulState.hideV1,
+          minDaysSinceJail: ulState.minDaysSinceJail,
+        });
+        filtersBtn.textContent = n > 0 ? 'Filters (' + n + ') ▾' : 'Filters ▾';
+        filtersBtn.classList.toggle('twin-filters-active', n > 0);
+      }
+
+      function setFiltersOpen(open) {
+        if (!filtersPanel || !filtersBtn) return;
+        filtersPanel.hidden = !open;
+        filtersBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      }
+
+      function syncFilterControls() {
+        const okayCb = bar.querySelector('#twin-okay-only');
+        const travelCb = bar.querySelector('#twin-hide-traveling');
+        const lowCb = bar.querySelector('#twin-hide-low');
+        const v1Cb = bar.querySelector('#twin-hide-v1');
+        if (okayCb) okayCb.checked = !!ulState.okayOnly;
+        if (travelCb) travelCb.checked = ulState.hideTraveling !== false;
+        if (lowCb) lowCb.checked = !!ulState.hideNotWorthIt;
+        if (v1Cb) v1Cb.checked = !!ulState.hideV1;
+        if (minDaysSelect) minDaysSelect.value = ulState.minDaysSinceJail;
+        updateFiltersButton();
+      }
+
+      if (filtersBtn && filtersPanel) {
+        filtersBtn.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          setFiltersOpen(filtersPanel.hidden);
+        });
+        filtersPanel.addEventListener('click', (e) => e.stopPropagation());
+        document.addEventListener('click', () => setFiltersOpen(false));
+      }
+
+      bar.querySelector('#twin-hide-low').addEventListener('change', (e) => {
+        ulState.hideNotWorthIt = !!e.target.checked;
+        persistFilterSettings();
+        applySortAndFilter();
+      });
+      bar.querySelector('#twin-hide-v1').addEventListener('change', (e) => {
+        ulState.hideV1 = !!e.target.checked;
+        persistFilterSettings();
+        applySortAndFilter();
+      });
+      bar.querySelector('#twin-okay-only').addEventListener('change', (e) => {
+        ulState.okayOnly = !!e.target.checked;
+        persistFilterSettings();
+        applySortAndFilter();
+      });
+      bar.querySelector('#twin-hide-traveling').addEventListener('change', (e) => {
+        ulState.hideTraveling = !!e.target.checked;
+        persistFilterSettings();
+        applySortAndFilter();
+      });
+      if (minDaysSelect) {
+        minDaysSelect.addEventListener('change', (e) => {
+          ulState.minDaysSinceJail = Core.normalizeMinDaysSinceJail(e.target.value);
+          persistFilterSettings();
+          applySortAndFilter();
+        });
+      }
+      bar.querySelector('#twin-reset-filters').addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        ulState.okayOnly = false;
+        ulState.hideTraveling = true;
+        ulState.hideNotWorthIt = false;
+        ulState.hideV1 = false;
+        ulState.minDaysSinceJail = 'any';
+        persistFilterSettings();
+        syncFilterControls();
+        applySortAndFilter();
+      });
+      updateFiltersButton();
+
+      return bar;
+    }
+
+    function updateProgressBar(msg) {
+      const bar = document.getElementById('twin-bar');
+      if (!bar) return;
+      const prog = bar.querySelector('#twin-progress');
+      const total = ulState.rows.length;
+      const scanned = ulState.rows.filter((r) => r.estimate != null && !(r.estimate.tier === 'reset' && (r.domStatus === 'Jail' || r.domStatus === 'Federal'))).length;
+      const rpm = apiQueue.currentRpm();
+      const busy = ulState.scanning || ulState.deepRunning;
+      const prefix = Core.autoScanProgressPrefix({
+        scanning: ulState.scanning,
+        deepRunning: ulState.deepRunning,
+        paused: ulState.paused,
+        hidden: !!document.hidden,
+        pending: ulState.autoScanPending,
+        autoStarted: ulState.autoStarted,
+      });
+      const stateLabel = prefix ? prefix + ' · ' : '';
+      const skipped = ulState.skippedNonOkay + ulState.skippedTraveling + ulState.skippedJail;
+      const eligible = Math.max(0, total - skipped);
+      const skippedTxt = (ulState.skippedNonOkay ? ' · Skipped ' + ulState.skippedNonOkay + ' non-Okay' : '') + (ulState.skippedTraveling ? ' · Skipped ' + ulState.skippedTraveling + ' Traveling' : '') + (ulState.skippedJail ? ' · Skipped ' + ulState.skippedJail + ' Jail/Fed' : '');
+      const deepTxt = (ulState.deepDone ? ' · Deep-checked ' + ulState.deepDone : '') + (ulState.deepQueue.length ? ' · Deep queue ' + ulState.deepQueue.length : '');
+      prog.textContent = stateLabel + 'Scanned ' + scanned + '/' + (skipped ? eligible : total) + skippedTxt + ' · ' + rpm + '/' + settings.reqPerMin + ' req/min · Cache hits: ' + ulState.cacheHits + deepTxt;
+
+      const buttons = Core.scanButtonsEnabled(ulState);
+      bar.querySelector('#twin-scan-btn').disabled = !buttons.scan || total === 0;
+      bar.querySelector('#twin-pause-btn').disabled = !buttons.pause;
+      bar.querySelector('#twin-pause-btn').textContent = ulState.paused ? 'Resume' : 'Pause';
+      bar.querySelector('#twin-stop-btn').disabled = !buttons.stop;
+
+      if (msg !== undefined) {
+        bar.querySelector('#twin-api-msg').textContent = msg;
+      } else if (storageWriteFailed) {
+        bar.querySelector('#twin-api-msg').textContent = 'Storage write failed (quota). Cache or settings may not persist.';
+      }
+    }
+
+    function renderRowBadge(row) {
+      beginTwinDomWrite();
+      try {
+      let wrap = row.li.querySelector('.twin-row-wrap');
+      if (!wrap) {
+        wrap = document.createElement('div');
+        wrap.className = 'twin-row-wrap';
+        row.li.appendChild(wrap);
+      }
+
+      const wasOpen = !!wrap.querySelector('.twin-row-drawer.twin-open');
+      const est = row.estimate;
+      let pillHtml = '';
+      let drawerHtml = '';
+
+      if (row.scanning) {
+        pillHtml = tierBadgeHtml('unscanned', 'Scanning…') + '<span class="twin-row-meta">Fetching crime &amp; jail snapshots…</span>';
+      } else if (row.error) {
+        pillHtml = tierBadgeHtml('reset', 'Error') + '<span class="twin-row-meta">' + escapeHtml(row.error) + '</span>';
+      } else if (!est && row.skipped) {
+        pillHtml = tierBadgeHtml('unscanned', 'Skipped') +
+          '<span class="twin-row-skipped">Status: ' + escapeHtml(row.domStatus) + ' — skipped before API calls' + (row.skipped === 'traveling' ? ' (Hide Traveling)' : row.skipped === 'non-okay' ? ' (Okay Only)' : '') + '. Click to scan anyway.</span>';
+      } else if (!est) {
+        const statusNote = row.domStatus && row.domStatus !== 'Okay' ? ' · Status: ' + row.domStatus : '';
+        pillHtml = tierBadgeHtml('unscanned', 'Unscanned') +
+          '<span class="twin-row-meta">Click to scan player' + escapeHtml(statusNote) + '</span>' +
+          '<span class="twin-elig" title="Hidden Torn eligibility check still decides whether Arrest appears">Eligibility hidden</span>';
+      } else if (est.tier === 'reset') {
+        pillHtml = tierBadgeHtml('reset', est.domStatus === 'Federal' ? 'Federal' : 'In Jail') +
+          (Core.isCrimesV1Estimate(est) ? c10MarkerHtml() : '') +
+          '<span class="twin-row-meta">Warrant reset / unavailable</span>';
+        drawerHtml = '<div class="twin-sub">Player is currently in ' + escapeHtml(est.domStatus) + '. Warrant resets on jail.</div>' +
+          renderV1CrimePills(est.v1Crimes);
+      } else {
+        const rangeStr = Core.formatMoney(est.low) + '–' + Core.formatMoney(est.high) + ' (~' + Core.formatMoney(est.mid) + ')';
+        const cautionHtml = est.longStreakCaution ? '<span class="twin-caution" title="Long jail-free streak (>90d) — could have hidden crit-fail reset">⚠ &gt;90d streak</span>' : '';
+        const isV1 = Core.isCrimesV1Estimate(est);
+        const modeTag = isV1 ? c10MarkerHtml() : (est.hasSkills ? '' : '<span class="twin-sub">[fast]</span>');
+        const crimeMeta = isV1
+          ? '· ' + Core.formatDays(est.daysSinceJail) + ' since jail'
+          : '· ' + Core.formatDays(est.daysSinceJail) + ' · ' + Core.formatNum(est.totalOffenses) + ' crimes';
+        pillHtml = tierBadgeHtml(est.tier, est.tierLabel) +
+          '<span class="twin-row-val">' + rangeStr + '</span>' +
+          '<span class="twin-row-meta">' + crimeMeta + '</span>' +
+          cautionHtml + modeTag +
+          '<span class="twin-elig" title="Hidden Torn eligibility check still decides whether Arrest appears">Eligibility hidden</span>';
+
+        const notesHtml = est.notes && est.notes.length
+          ? '<ul class="twin-note-list">' + est.notes.map((n) => '<li>' + escapeHtml(n) + '</li>').join('') + '</ul>'
+          : '';
+        const deepLabel = isV1 ? 'Deep Check (Crimes 1.0)' : 'Deep Check (Skills + Reset Day)';
+        const showDeep = isV1 ? !est.v1Crimes : !est.hasSkills;
+        drawerHtml = isV1 ? `
+          <div class="twin-row" style="justify-content:space-between;margin-bottom:4px;">
+            <span><strong>C1.0 estimate:</strong> ${Core.formatMoney(est.mid)} (${Core.formatMoney(est.low)}–${Core.formatMoney(est.high)})</span>
+            <span class="twin-sub">Last jail snapshot: ${escapeHtml(est.lastJailDate || 'Never/Unknown')} (${Core.formatDays(est.daysSinceJail)})</span>
+          </div>
+          ${renderV1CrimePills(est.v1Crimes)}
+          ${notesHtml}
+          <div class="twin-row" style="margin-top:6px;">
+            ${showDeep ? '<button type="button" class="twin-btn twin-btn-sm twin-btn-primary twin-deep-btn"' + ((row.scanning || row.deepening) ? ' disabled' : '') + '>' + deepLabel + '</button>' : ''}
+            <button type="button" class="twin-btn twin-btn-sm twin-rescan-btn"${(row.scanning || row.deepening) ? ' disabled' : ''}>Rescan</button>
+          </div>
+        ` : `
+          <div class="twin-row" style="justify-content:space-between;margin-bottom:4px;">
+            <span><strong>Category model:</strong> ${Core.formatMoney(est.mid)} (${Core.formatMoney(est.low)}–${Core.formatMoney(est.high)}) · <strong>Flat model:</strong> ${Core.formatMoney(est.flatMid)}</span>
+            <span class="twin-sub">Last jail snapshot: ${escapeHtml(est.lastJailDate || 'Never/Unknown')} (${Core.formatDays(est.daysSinceJail)})</span>
+          </div>
+          ${renderCategoryPills(est.byCategory, est.organizedCrimes)}
+          ${est.skills ? '<div class="twin-sub" style="margin-top:4px;">Crimes 2.0 Skills:</div>' + renderSkillsSummary(est.skills) : ''}
+          ${notesHtml}
+          <div class="twin-row" style="margin-top:6px;">
+            ${showDeep ? '<button type="button" class="twin-btn twin-btn-sm twin-btn-primary twin-deep-btn"' + ((row.scanning || row.deepening) ? ' disabled' : '') + '>' + deepLabel + '</button>' : ''}
+            <button type="button" class="twin-btn twin-btn-sm twin-rescan-btn"${(row.scanning || row.deepening) ? ' disabled' : ''}>Rescan</button>
+          </div>
+        `;
+      }
+
+      const starHtml = est && !row.scanning ? starButtonHtml(row.id) : '';
+      const deepTag = row.deepening ? '<span class="twin-row-deepening">Deep-checking…</span>' : '';
+      const html =
+        '<div class="twin-row-pill">' + pillHtml + deepTag + starHtml + '</div>' +
+        (drawerHtml ? '<div class="twin-row-drawer' + (wasOpen ? ' twin-open' : '') + '">' + drawerHtml + '</div>' : '');
+      if (wrap.getAttribute('data-twin-html') === html) return;
+      wrap.setAttribute('data-twin-html', html);
+      wrap.innerHTML = html;
+      } finally {
+        endTwinDomWrite();
+      }
+    }
+
+    function bindListDelegation(listEl) {
+      if (!listEl || listEl.dataset.twinDelegated === '1') return;
+      listEl.dataset.twinDelegated = '1';
+      listEl.addEventListener('click', (e) => {
+        const li = e.target && e.target.closest ? e.target.closest('li') : null;
+        if (!li) return;
+        const link = li.querySelector('a[href*="profiles.php?XID="]');
+        const m = link && link.href ? link.href.match(/XID=(\d+)/i) : null;
+        const row = m ? ulState.rowById[m[1]] : null;
+        if (!row) return;
+        const starBtn = e.target.closest('[data-twin-star]');
+        if (starBtn) {
+          e.stopPropagation();
+          e.preventDefault();
+          toggleSaveRow(row);
+          return;
+        }
+        if (e.target.closest('.twin-deep-btn')) {
+          e.stopPropagation();
+          if (row.scanning || row.deepening) return;
+          scanSingleRow(row, { deep: true, v1Crimes: true, forceRefresh: false });
+          return;
+        }
+        if (e.target.closest('.twin-rescan-btn')) {
+          e.stopPropagation();
+          if (row.scanning || row.deepening) return;
+          scanSingleRow(row, { deep: true, v1Crimes: true, forceRefresh: true });
+          return;
+        }
+        if (e.target.closest('.twin-row-pill')) {
+          e.stopPropagation();
+          const drawerEl = li.querySelector('.twin-row-drawer');
+          if (!row.estimate && !row.scanning) {
+            scanSingleRow(row, { deep: !settings.fastScan, forceRefresh: false });
+          } else if (drawerEl) {
+            drawerEl.classList.toggle('twin-open');
+          }
+        }
+      });
+    }
+
+    async function scanSingleRow(row, opts) {
+      if (!getApiKey()) {
+        updateProgressBar('Set your Torn API key in ⚙ Settings first.');
+        openSettingsModal();
+        return;
+      }
+      if (row.scanning || row.deepening) return;
+      refreshRowLiveStatus(row);
+      if (row.domStatus === 'Jail' || row.domStatus === 'Federal') {
+        renderRowBadge(row);
+        requestSortAndFilter();
+        return;
+      }
+      row.scanning = true;
+      row.deepening = !!opts.deep;
+      row.error = null;
+      renderRowBadge(row);
+      try {
+        if (ulState.stopRequested) {
+          const err = new Error('Scan stopped');
+          err.code = 'ABORTED';
+          throw err;
+        }
+        const res = await fetchPlayerEstimate(row.id, {
+          deep: !!opts.deep,
+          v1Crimes: !!opts.v1Crimes,
+          domStatus: row.domStatus,
+          forceRefresh: !!opts.forceRefresh,
+          fastSkipRecentJail: settings.fastSkipRecentJail,
+        });
+        row.estimate = res.estimate;
+        row.skipped = null;
+        if (res.fromCache) ulState.cacheHits++;
+        refreshSavedIfPresent(row.id, row.estimate, row.domStatus);
+      } catch (err) {
+        if (err && err.code === 'ABORTED') {
+          row.error = null;
+        } else {
+          row.error = err && err.message ? err.message : 'Scan failed';
+          recordDiagEvent('scan', err && err.code, row.error);
+        }
+        if (err && Core.isFatalApiCode(err.code)) {
+          ulState.stopRequested = true;
+          updateProgressBar(Core.fatalApiMessage(err.code));
+        }
+      } finally {
+        row.scanning = false;
+        row.deepening = false;
+        renderRowBadge(row);
+        requestSortAndFilter();
+        updateProgressBar();
+        if (!opts.deep && ulState.scanning && !ulState.stopRequested) queueAutoDeep(row);
+      }
+    }
+
+    function scanHeld() {
+      return Core.scanWorkPaused({
+        paused: ulState.paused,
+        autoPausedByHidden: ulState.autoPausedByHidden,
+        hidden: typeof document !== 'undefined' && document.hidden,
+      });
+    }
+
+    async function startBulkScan(opts) {
+      const auto = !!(opts && opts.auto);
+      if (ulState.scanning) return;
+      if (auto && document.hidden) {
+        ulState.autoScanPending = true;
+        updateProgressBar();
+        return;
+      }
+      if (!getApiKey()) {
+        if (auto) return;
+        updateProgressBar('Set your Torn API key in ⚙ Settings first.');
+        openSettingsModal();
+        return;
+      }
+      ulState.scanning = true;
+      ulState.autoStarted = auto;
+      ulState.paused = false;
+      ulState.stopRequested = false;
+      ulState.lastScanSortAt = Date.now();
+      ulState.autoScanPending = false;
+      scanAbortCheck = () => !!(ulState.stopRequested);
+      ulState.skippedNonOkay = 0;
+      ulState.skippedTraveling = 0;
+      ulState.skippedJail = 0;
+      ulState.deepDone = 0;
+      updateProgressBar('');
+
+      ulState.rows.forEach((row) => {
+        refreshRowLiveStatus(row);
+        renderRowBadge(row);
+      });
+      applySortAndFilter();
+
+      const snapshotRows = ulState.rows.slice();
+      const workers = [];
+      let cursor = 0;
+      async function worker() {
+        while (cursor < snapshotRows.length) {
+          if (ulState.stopRequested) break;
+          while (scanHeld() && !ulState.stopRequested) {
+            await sleep(150);
+          }
+          if (ulState.stopRequested) break;
+          const row = snapshotRows[cursor++];
+          if (!row) break;
+          refreshRowLiveStatus(row);
+          if (row.estimate && (settings.fastScan || row.estimate.hasSkills || Core.isCrimesV1Estimate(row.estimate) || row.estimate.tier === 'reset')) {
+            if (row.estimate.tier === 'reset') {
+              ulState.skippedJail++;
+              renderRowBadge(row);
+            }
+            continue;
+          }
+          const decision = Core.scanSkipDecision(row.domStatus, ulState.okayOnly, ulState.hideTraveling);
+          if (decision.skip) {
+            if (decision.markReset) {
+              ulState.skippedJail++;
+              refreshRowLiveStatus(row);
+            } else {
+              if (decision.reason === 'traveling') ulState.skippedTraveling++;
+              else ulState.skippedNonOkay++;
+              if (!row.estimate) row.skipped = decision.reason;
+            }
+            renderRowBadge(row);
+            requestSortAndFilter();
+            updateProgressBar();
+            continue;
+          }
+          row.skipped = null;
+          await scanSingleRow(row, { deep: !settings.fastScan, forceRefresh: false });
+        }
+      }
+      const n = Math.min(MAX_CONCURRENT, Math.max(1, snapshotRows.length));
+      for (let i = 0; i < n; i++) workers.push(worker());
+      await Promise.all(workers);
+
+      ulState.scanning = false;
+      ulState.paused = false;
+      if (!ulState.stopRequested) queueAutoDeepForVisible();
+      if (!ulState.deepRunning && !ulState.deepQueue.length) ulState.autoStarted = false;
+      flushSortAndFilter();
+      updateProgressBar(ulState.stopRequested ? 'Scan stopped.' : (auto ? 'Auto-scan complete.' : 'Scan complete.'));
+    }
+
+    const SCAN_RESORT_MS = 1100;
+
+    function beginTwinDomWrite() {
+      ulState.twinDomWriteDepth++;
+      if (ulState.twinDomWriteDepth > 1) return;
+      ulState.applyingDom = true;
+      if (ulState.listObserver) ulState.listObserver.disconnect();
+      if (ulState.parentObserver) ulState.parentObserver.disconnect();
+    }
+
+    function endTwinDomWrite() {
+      ulState.twinDomWriteDepth = Math.max(0, ulState.twinDomWriteDepth - 1);
+      if (ulState.twinDomWriteDepth > 0) return;
+      const listEl = ulState.attachedList || findListContainer();
+      const host = (listEl && listEl.parentNode) || document.body;
+      if (ulState.listObserver) {
+        ulState.listObserver.takeRecords();
+        if (listEl) ulState.listObserver.observe(listEl, { childList: true, subtree: true });
+        ulState.listObserver.takeRecords();
+      }
+      if (ulState.parentObserver) {
+        ulState.parentObserver.takeRecords();
+        ulState.parentObserver.observe(host, { childList: true });
+        ulState.parentObserver.takeRecords();
+      }
+      ulState.applyingDom = false;
+    }
+
+    function playerListItems(listEl) {
+      return Array.from(listEl.children).filter((el) => (
+        el.tagName === 'LI' && el.querySelector && el.querySelector('a[href*="profiles.php?XID="]')
+      ));
+    }
+
+    function applyPlayerDomOrder(listEl, desiredRows) {
+      let moves = 0;
+      for (let slot = 0; slot < desiredRows.length; slot++) {
+        const players = playerListItems(listEl);
+        const node = desiredRows[slot] && desiredRows[slot].li;
+        if (!node) continue;
+        if (players[slot] === node) continue;
+        const anchor = players[slot] || null;
+        if (anchor) listEl.insertBefore(node, anchor);
+        else {
+          const last = players[players.length - 1];
+          if (last && last.nextSibling) listEl.insertBefore(node, last.nextSibling);
+          else listEl.appendChild(node);
+        }
+        moves++;
+      }
+      return moves;
+    }
+
+    function requestSortAndFilter(opts) {
+      const immediate = !!(opts && opts.immediate) || !(ulState.scanning || ulState.deepRunning);
+      if (immediate) {
+        flushSortAndFilter();
+        return;
+      }
+      if (ulState.sortTimer) return;
+      const wait = Math.max(0, SCAN_RESORT_MS - (Date.now() - (ulState.lastScanSortAt || 0)));
+      ulState.sortTimer = setTimeout(() => {
+        ulState.sortTimer = null;
+        applySortAndFilter();
+      }, wait);
+    }
+
+    function flushSortAndFilter() {
+      if (ulState.sortTimer) {
+        clearTimeout(ulState.sortTimer);
+        ulState.sortTimer = null;
+      }
+      applySortAndFilter();
+    }
+
+    function applySortAndFilter() {
+      const listEl = findListContainer();
+      if (!listEl) return;
+
+      const { visible, hidden } = Core.filterAndSortRows(ulState.rows, {
+        sortBy: ulState.sortBy,
+        minWarrant: ulState.minWarrant,
+        maxWarrant: ulState.maxWarrant,
+        hideNotWorthIt: ulState.hideNotWorthIt,
+        hideV1: ulState.hideV1,
+        okayOnly: ulState.okayOnly,
+        hideTraveling: ulState.hideTraveling,
+        minDaysSinceJail: ulState.minDaysSinceJail,
+      });
+
+      beginTwinDomWrite();
+      try {
+        const desired = visible.concat(hidden);
+        desired.forEach((row, idx) => {
+          row.li.classList.toggle('twin-hidden-row', idx >= visible.length);
+        });
+        applyPlayerDomOrder(listEl, desired);
+        ulState.lastScanSortAt = Date.now();
+      } finally {
+        endTwinDomWrite();
+      }
+
+      const showingEl = document.getElementById('twin-showing');
+      if (showingEl) {
+        showingEl.textContent = 'Showing ' + visible.length + ' / ' + ulState.rows.length + ' players';
+      }
+    }
+
+    function collectRows(listEl) {
+      const lis = Array.from(listEl.children).filter((el) => el.tagName === 'LI' && el.querySelector('a[href*="profiles.php?XID="]'));
+      const newRows = [];
+      const newById = {};
+
+      for (let i = 0; i < lis.length; i++) {
+        const li = lis[i];
+        const link = li.querySelector('a[href*="profiles.php?XID="]');
+        const m = link && link.href ? link.href.match(/XID=(\d+)/i) : null;
+        if (!m) continue;
+        const id = m[1];
+        const prev = ulState.rowById[id];
+        let origIdx;
+        if (prev && prev.origIdx != null) origIdx = prev.origIdx;
+        else if (li.dataset.twinOrigIdx != null && li.dataset.twinOrigIdx !== '') origIdx = Number(li.dataset.twinOrigIdx);
+        else origIdx = i;
+        if (li.dataset.twinOrigIdx == null || li.dataset.twinOrigIdx === '') {
+          li.dataset.twinOrigIdx = String(origIdx);
+        }
+
+        const row = {
+          id,
+          li,
+          origIdx,
+          domStatus: 'Okay',
+          estimate: prev && prev.li === li ? prev.estimate : null,
+          scanning: false,
+          deepening: false,
+          error: null,
+          skipped: prev && prev.li === li ? (prev.skipped || null) : null,
+        };
+        refreshRowLiveStatus(row);
+        newRows.push(row);
+        newById[id] = row;
+      }
+
+      ulState.rows = newRows;
+      ulState.rowById = newById;
+      beginTwinDomWrite();
+      try {
+        for (let i = 0; i < newRows.length; i++) {
+          renderRowBadge(newRows[i]);
+        }
+      } finally {
+        endTwinDomWrite();
+      }
+      applySortAndFilter();
+      updateProgressBar();
+      renderSavedDrawer();
+      noteListIdsAndMaybeAutoScan();
+    }
+
+    function noteListIdsAndMaybeAutoScan() {
+      const ids = ulState.rows.map((r) => r.id);
+      const firstAttach = !ulState.viewIdKey;
+      const change = Core.autoScanOnListChange(
+        ulState.viewIdKey ? ulState.viewIdKey.split(',') : [],
+        ids,
+        false
+      );
+      if (!firstAttach && !change.retrigger) return;
+      ulState.viewIdKey = change.viewKey;
+      if (change.retrigger) ulState.autoStoppedForView = false;
+      if (!ids.length) return;
+      scheduleAutoScan();
+    }
+
+    function scheduleAutoScan() {
+      if (ulState.autoScanTimer) clearTimeout(ulState.autoScanTimer);
+      ulState.autoScanTimer = setTimeout(() => {
+        ulState.autoScanTimer = null;
+        maybeStartAutoScan();
+      }, Core.AUTO_SCAN_DEBOUNCE_MS);
+    }
+
+    function maybeStartAutoScan() {
+      const hidden = typeof document !== 'undefined' && document.hidden;
+      const decision = Core.autoScanOnAttach({
+        isUserList: true,
+        autoScan: settings.autoScan,
+        hasKey: !!getApiKey(),
+        hidden,
+        autoStoppedForView: ulState.autoStoppedForView,
+        scanning: ulState.scanning,
+      });
+      if (decision.pending) {
+        ulState.autoScanPending = true;
+        updateProgressBar();
+        return;
+      }
+      if (!decision.start) return;
+      startBulkScan({ auto: true });
+    }
+
+    function currentListIds(listEl) {
+      return playerListItems(listEl)
+        .map((el) => {
+          const a = el.querySelector && el.querySelector('a[href*="profiles.php?XID="]');
+          const m = a && a.href ? a.href.match(/XID=(\d+)/i) : null;
+          return m ? m[1] : '';
+        })
+        .filter(Boolean);
+    }
+
+    function isTwinOnlyMutation(mutation) {
+      const target = mutation && mutation.target;
+      if (target && target.closest && target.closest('[class*="twin-"]')) return true;
+      if (target && target.classList && (
+        target.classList.contains('twin-row-wrap') ||
+        target.classList.contains('twin-row-pill') ||
+        target.classList.contains('twin-row-drawer')
+      )) return true;
+      const nodes = [];
+      if (mutation.addedNodes) Array.prototype.push.apply(nodes, mutation.addedNodes);
+      if (mutation.removedNodes) Array.prototype.push.apply(nodes, mutation.removedNodes);
+      if (!nodes.length) return false;
+      return nodes.every((n) => {
+        if (!n || n.nodeType !== 1) return true;
+        const cls = String(n.className || '');
+        return cls.indexOf('twin-') >= 0;
+      });
+    }
+
+    function attachToList() {
+      const listEl = findListContainer();
+      if (!listEl) return false;
+      ensureControlBar(listEl);
+      bindListDelegation(listEl);
+      collectRows(listEl);
+      ulState.attachedList = listEl;
+
+      if (ulState.listObserver) ulState.listObserver.disconnect();
+      if (ulState.parentObserver) ulState.parentObserver.disconnect();
+      let debounceTimer = null;
+      const host = listEl.parentNode || document.body;
+
+      function scheduleListRefresh() {
+        clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(() => {
+          if (ulState.applyingDom) return;
+          const live = findListContainer();
+          if (!live) return;
+          if (live !== ulState.attachedList) {
+            attachToList();
+            return;
+          }
+          const currentIds = currentListIds(live);
+          const prevIds = ulState.rows.map((r) => r.id);
+          const changed = currentIds.length !== prevIds.length || currentIds.some((id) => !ulState.rowById[id]);
+          if (changed) {
+            if (ulState.scanning || ulState.deepRunning) ulState.stopRequested = true;
+            Array.from(live.children).forEach((el) => { if (el.dataset) delete el.dataset.twinOrigIdx; });
+            ulState.rowById = {};
+            collectRows(live);
+          } else {
+            ulState.rows.forEach((row) => {
+              refreshRowLiveStatus(row);
+              renderRowBadge(row);
+            });
+            requestSortAndFilter();
+          }
+        }, 250);
+      }
+
+      ulState.listObserver = new MutationObserver((mutations) => {
+        if (ulState.applyingDom) return;
+        const live = findListContainer();
+        if (!live) return;
+        const relevant = mutations.some((m) => !isTwinOnlyMutation(m) && (m.target === live || (live.contains && live.contains(m.target))));
+        if (!relevant) return;
+        scheduleListRefresh();
+      });
+      ulState.parentObserver = new MutationObserver((mutations) => {
+        if (ulState.applyingDom) return;
+        const live = findListContainer();
+        if (live && live !== ulState.attachedList) {
+          clearTimeout(debounceTimer);
+          debounceTimer = setTimeout(() => attachToList(), 120);
+          return;
+        }
+        if (!live) return;
+        const relevant = mutations.some((m) => !isTwinOnlyMutation(m) && (m.target === host || m.target === live));
+        if (!relevant) return;
+        scheduleListRefresh();
+      });
+      ulState.listObserver.observe(listEl, { childList: true, subtree: true });
+      ulState.parentObserver.observe(host, { childList: true });
+      return true;
+    }
+
+    function reloadListFromNav() {
+      if (ulState.scanning || ulState.deepRunning) ulState.stopRequested = true;
+      setTimeout(() => {
+        const listEl = findListContainer();
+        if (!listEl) {
+          attachToList();
+          return;
+        }
+        Array.from(listEl.children).forEach((el) => { if (el.dataset) delete el.dataset.twinOrigIdx; });
+        ulState.rowById = {};
+        if (listEl !== ulState.attachedList) attachToList();
+        else collectRows(listEl);
+      }, 600);
+    }
+
+    // Keep watching: Torn can render the list after 18s, or replace it later.
+    const bootTimer = setInterval(() => {
+      const listEl = findListContainer();
+      if (listEl && listEl !== ulState.attachedList) attachToList();
+    }, 500);
+
+    window.addEventListener('hashchange', reloadListFromNav);
+    window.addEventListener('popstate', reloadListFromNav);
+
+    document.addEventListener('visibilitychange', () => {
+      const vis = Core.autoScanOnVisibility(!!document.hidden, {
+        isUserList: true,
+        autoScan: settings.autoScan,
+        hasKey: !!getApiKey(),
+        autoStoppedForView: ulState.autoStoppedForView,
+        scanning: ulState.scanning,
+        deepRunning: ulState.deepRunning,
+        pending: ulState.autoScanPending,
+      });
+      ulState.autoPausedByHidden = vis.autoPausedByHidden;
+      if (vis.pending) ulState.autoScanPending = true;
+      if (!document.hidden) {
+        ulState.autoScanPending = false;
+        if (vis.startPending) scheduleAutoScan();
+      }
+      updateProgressBar();
+    });
+
+    onAutoScanSettingChange((on) => {
+      const toggle = Core.autoScanOnToggle(on, {
+        autoStarted: ulState.autoStarted,
+        scanning: ulState.scanning,
+        deepRunning: ulState.deepRunning,
+        pending: ulState.autoScanPending,
+      });
+      if (!toggle.autoScan) {
+        ulState.autoScanPending = false;
+        if (ulState.autoScanTimer) {
+          clearTimeout(ulState.autoScanTimer);
+          ulState.autoScanTimer = null;
+        }
+        if (toggle.stopAutoStarted) {
+          ulState.stopRequested = true;
+          ulState.paused = false;
+          ulState.deepQueue.length = 0;
+          ulState.deepQueued = {};
+        }
+      } else if (!ulState.scanning) {
+        scheduleAutoScan();
+      }
+      updateProgressBar();
+    });
+
+    if (typeof document !== 'undefined' && document.hidden) {
+      ulState.autoPausedByHidden = true;
+    }
+    void bootTimer;
+  }
+
+  // =====================================================================
+  // SURFACE 2: PLAYER PROFILE (profiles.php?XID=...)
+  // =====================================================================
+  function initProfilePage() {
+    const m = window.location.search.match(/[?&]XID=(\d+)/i);
+    if (!m) return;
+    const playerId = m[1];
+
+    let profileEst = null;
+    let profileDomStatus = 'Okay';
+    function profilePlayerName() {
+      const el = document.querySelector('.profile-container .name, [class*="profile-name"], .profile-wrapper h4, h4');
+      let txt = el ? (el.textContent || '').replace(/\s+/g, ' ').trim() : '';
+      txt = txt.replace(/\s*\[\d+\]\s*$/, '').trim();
+      if (!txt) {
+        const t = (document.title || '').replace(/\s*\|.*$/, '').trim();
+        txt = t && !/^torn$/i.test(t) ? t : '';
+      }
+      return txt || ('Player ' + playerId);
+    }
+    function updateProfileStar() {
+      const btn = document.getElementById('twin-prof-star');
+      if (!btn) return;
+      btn.hidden = !profileEst;
+      const on = isTargetSaved(playerId);
+      btn.textContent = on ? '★' : '☆';
+      btn.classList.toggle('twin-star-on', on);
+      btn.title = on ? 'Remove from Saved Targets' : 'Save to Saved Targets';
+    }
+
+    function mountCard() {
+      if (document.getElementById('twin-profile-card')) return true;
+      const host = document.querySelector('.profile-wrapper, #profileroot, .content-wrapper');
+      if (!host) return false;
+
+      const card = document.createElement('div');
+      card.id = 'twin-profile-card';
+      card.className = 'twin-box';
+      card.innerHTML = `
+        <div class="twin-header">
+          <div class="twin-title">
+            <span>TWIN</span> <span class="twin-sub">Torn Warrant Information Network</span>
+            <span id="twin-prof-tier"></span>
+          </div>
+          <div class="twin-row" style="gap:6px;">
+            <span class="twin-elig" title="Hidden Torn eligibility check still decides whether Arrest appears">Eligibility hidden</span>
+            ${supportButtonsHtml()}
+            <button type="button" class="twin-star" id="twin-prof-star" data-twin-star="${playerId}" title="Save to Saved Targets" hidden>☆</button>
+            <button type="button" class="twin-btn twin-btn-sm" id="twin-prof-refresh">Refresh</button>
+            <button type="button" class="twin-btn twin-btn-sm" id="twin-prof-settings">⚙</button>
+          </div>
+        </div>
+        <div class="twin-body" id="twin-prof-body">
+          <div class="twin-sub">Loading warrant estimate…</div>
+        </div>
+      `;
+      host.insertBefore(card, host.firstChild);
+      bindSupportButtons(card);
+
+      card.querySelector('#twin-prof-refresh').addEventListener('click', () => loadProfileData(true));
+      card.querySelector('#twin-prof-star').addEventListener('click', () => {
+        if (!profileEst) return;
+        if (isTargetSaved(playerId)) unsaveTarget(playerId);
+        else saveTarget(playerId, profilePlayerName(), profileEst, profileDomStatus);
+      });
+      onSavedTargetsChange(() => updateProfileStar());
+      card.querySelector('#twin-prof-settings').addEventListener('click', () => openSettingsModal(() => loadProfileData(false)));
+
+      loadProfileData(false);
+      return true;
+    }
+
+    async function loadProfileData(forceRefresh) {
+      const body = document.getElementById('twin-prof-body');
+      const tierSlot = document.getElementById('twin-prof-tier');
+      if (!body) return;
+
+      if (!getApiKey()) {
+        tierSlot.innerHTML = tierBadgeHtml('unscanned', 'No API Key');
+        body.innerHTML = '<div class="twin-sub">Configure your Public or Limited Torn API key in ⚙ Settings to estimate warrants.</div>';
+        return;
+      }
+
+      body.innerHTML = '<div class="twin-sub">Fetching crime history, jail snapshots, skills &amp; bounties…</div>';
+      const domStatus = detectProfileDomStatus();
+
+      try {
+        const [estRes, bounties] = await Promise.all([
+          fetchPlayerEstimate(playerId, { deep: true, v1Crimes: true, domStatus, forceRefresh }),
+          fetchPlayerBounties(playerId),
+        ]);
+        const est = estRes.estimate;
+        profileEst = est;
+        profileDomStatus = domStatus;
+        refreshSavedIfPresent(playerId, est, domStatus);
+        updateProfileStar();
+        tierSlot.innerHTML = tierBadgeHtml(est.tier, est.tierLabel) + (Core.isCrimesV1Estimate(est) ? c10MarkerHtml() : '');
+
+        let html = '';
+        const rangeText = Core.formatMoney(est.low) + ' – ' + Core.formatMoney(est.high);
+        const isV1 = Core.isCrimesV1Estimate(est);
+        html += `
+            <div class="twin-profile-grid">
+              <div class="twin-stat-card">
+                <div class="twin-stat-label">Est. Warrant Range</div>
+                <div class="twin-stat-val">${rangeText}</div>
+              </div>
+              <div class="twin-stat-card">
+                <div class="twin-stat-label">${isV1 ? 'C1.0 Mid Estimate' : 'Mid Estimate (Flat)'}</div>
+                <div class="twin-stat-val">${Core.formatMoney(est.mid)}${isV1 ? '' : ' <span class="twin-sub">(' + Core.formatMoney(est.flatMid) + ')</span>'}</div>
+              </div>
+              <div class="twin-stat-card">
+                <div class="twin-stat-label">Days Since Last Jail</div>
+                <div class="twin-stat-val">${Core.formatDays(est.daysSinceJail)} <span class="twin-sub">${escapeHtml(est.lastJailDate || '')}</span></div>
+              </div>
+              <div class="twin-stat-card">
+                <div class="twin-stat-label">${isV1 ? 'Lifetime Crimes' : 'Offenses Since Jail'}</div>
+                <div class="twin-stat-val">${Core.formatNum(est.totalOffenses)}</div>
+              </div>
+            </div>
+          `;
+        if (isV1) {
+          html += renderV1CrimePills(est.v1Crimes);
+        } else {
+          html += '<div class="twin-sub" style="margin-top:2px;">Offenses by category since last jail:</div>';
+          html += renderCategoryPills(est.byCategory, est.organizedCrimes);
+          if (est.skills) {
+            html += '<div class="twin-sub" style="margin-top:2px;">Crimes 2.0 Skill Clues (1–100):</div>';
+            html += renderSkillsSummary(est.skills);
+          }
+        }
+
+        if (est.notes && est.notes.length) {
+          html += '<ul class="twin-note-list">' + est.notes.map((n) => '<li>' + escapeHtml(n) + '</li>').join('') + '</ul>';
+        }
+
+        if (bounties && bounties.length > 0) {
+          const totalReward = bounties.reduce((sum, b) => sum + (Number(b.reward) || 0) * (Number(b.quantity) || 1), 0);
+          const maxReward = bounties.reduce((mx, b) => Math.max(mx, Number(b.reward) || 0), 0);
+          const totalQty = bounties.reduce((sum, b) => sum + (Number(b.quantity) || 1), 0);
+          html += `
+            <div class="twin-bounty-box">
+              <strong>Player Bounties (separate from Arrest Warrant):</strong>
+              ${totalQty} active ${totalQty === 1 ? 'bounty' : 'bounties'} · Top: ${Core.formatMoney(maxReward)} · Total pool: ${Core.formatMoney(totalReward)}
+            </div>
+          `;
+        }
+
+        body.innerHTML = html;
+      } catch (err) {
+        const msg = err && err.message ? err.message : 'Failed to load estimate';
+        recordDiagEvent('profile', err && err.code, msg);
+        tierSlot.innerHTML = tierBadgeHtml('reset', 'Error');
+        body.innerHTML = '<div class="twin-sub" style="color:#fca5a5;">' + escapeHtml(msg) + '</div>';
+      }
+    }
+
+    let tries = 0;
+    const timer = setInterval(() => {
+      tries++;
+      if (mountCard() || tries > 50) clearInterval(timer);
+    }, 250);
+  }
+
+  // =====================================================================
+  // SURFACE 3: ATTACK PAGE (loader.php?sid=attack&user2ID=...)
+  // =====================================================================
+  function initAttackPage() {
+    const m = window.location.search.match(/[?&]user2ID=(\d+)/i);
+    if (!m) return;
+    const targetId = m[1];
+
+    function mountBanner() {
+      if (document.getElementById('twin-attack-banner')) return true;
+      const host = document.querySelector('[class*="playersModelWrap"], .content-wrapper, #mainContainer');
+      if (!host) return false;
+
+      const banner = document.createElement('div');
+      banner.id = 'twin-attack-banner';
+      banner.className = 'twin-attack-banner';
+      banner.innerHTML = '<span class="twin-sub">TWIN: loading…</span>';
+      host.insertBefore(banner, host.firstChild);
+
+      loadAttackData(false);
+      return true;
+    }
+
+    async function loadAttackData(forceRefresh) {
+      const banner = document.getElementById('twin-attack-banner');
+      if (!banner) return;
+
+      if (!getApiKey()) {
+        banner.innerHTML = tierBadgeHtml('unscanned', 'TWIN') +
+          '<span class="twin-sub">Set Torn API key in ⚙ Settings</span>' +
+          supportButtonsHtml() +
+          '<button type="button" class="twin-btn twin-btn-sm" id="twin-atk-settings" style="margin-left:auto;">⚙</button>';
+        bindSupportButtons(banner);
+        banner.querySelector('#twin-atk-settings').addEventListener('click', () => openSettingsModal(() => loadAttackData(false)));
+        return;
+      }
+
+      try {
+        const res = await fetchPlayerEstimate(targetId, { deep: true, domStatus: detectAttackDomStatus(), forceRefresh });
+        const est = res.estimate;
+        let text = '';
+        if (est.tier === 'reset') {
+          text = 'Warrant reset · ' + Core.formatDays(est.daysSinceJail) + ' since jail';
+        } else {
+          text = 'Est. Warrant: <strong>' + Core.formatMoney(est.low) + '–' + Core.formatMoney(est.high) + '</strong> (~' + Core.formatMoney(est.mid) + ') · ' +
+            Core.formatDays(est.daysSinceJail) + ' since jail' +
+            (Core.isCrimesV1Estimate(est) ? '' : ' · ' + Core.formatNum(est.totalOffenses) + ' crimes');
+          if (est.longStreakCaution) {
+            text += ' <span class="twin-caution">⚠ &gt;90d streak</span>';
+          }
+        }
+        banner.innerHTML = tierBadgeHtml(est.tier, est.tierLabel) +
+          (Core.isCrimesV1Estimate(est) ? c10MarkerHtml() : '') +
+          '<span>' + text + '</span>' +
+          '<span class="twin-elig" title="Hidden Torn eligibility check still decides whether Arrest appears">Eligibility hidden</span>' +
+          supportButtonsHtml() +
+          '<button type="button" class="twin-btn twin-btn-sm" id="twin-atk-refresh" title="Refresh">↻</button>' +
+          '<button type="button" class="twin-btn twin-btn-sm" id="twin-atk-settings" title="Settings">⚙</button>';
+
+        bindSupportButtons(banner);
+        banner.querySelector('#twin-atk-refresh').addEventListener('click', () => loadAttackData(true));
+        banner.querySelector('#twin-atk-settings').addEventListener('click', () => openSettingsModal(() => loadAttackData(false)));
+      } catch (err) {
+        const msg = err && err.message ? err.message : 'Error';
+        recordDiagEvent('attack', err && err.code, msg);
+        banner.innerHTML = tierBadgeHtml('reset', 'TWIN Error') +
+          '<span class="twin-sub">' + escapeHtml(msg) + '</span>' +
+          supportButtonsHtml() +
+          '<button type="button" class="twin-btn twin-btn-sm" id="twin-atk-settings" style="margin-left:auto;">⚙</button>';
+        bindSupportButtons(banner);
+        banner.querySelector('#twin-atk-settings').addEventListener('click', () => openSettingsModal(() => loadAttackData(false)));
+      }
+    }
+
+    let tries = 0;
+    const timer = setInterval(() => {
+      tries++;
+      if (mountBanner() || tries > 50) clearInterval(timer);
+    }, 250);
+  }
+
+  // =====================================================================
+  // ROUTER
+  // =====================================================================
+  injectStyles();
+  const path = window.location.pathname;
+  const search = window.location.search;
+
+  if ((path === '/page.php' || path === '/loader.php') && /[?&]sid=UserList\b/i.test(search)) {
+    initUserListPage();
+  } else if (path === '/profiles.php') {
+    initProfilePage();
+  } else if (path === '/loader.php' && /[?&]sid=attack\b/i.test(search)) {
+    initAttackPage();
+  }
+})();
