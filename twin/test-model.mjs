@@ -1752,13 +1752,19 @@ test('v1.8.1: hide under 50 non-vandalism crimes in 7 days', () => {
   assert.equal(snap.count, 400);
   assert.equal(snap.vandalism, 40);
   assert.equal(snap.timestamp, snapTs);
-  assert.equal(Core.parseRecentCrimesSnapshot({
+  const omittedHist = Core.parseRecentCrimesSnapshot({
     personalstats: [{ name: 'criminaloffenses', value: 400, timestamp: snapTs }],
-  }), null);
+  });
+  assert.equal(omittedHist.count, 400);
+  assert.equal(omittedHist.vandalism, 0);
   assert.equal(Core.parseRecentCrimesSnapshot({ personalstats: [] }), null);
+  assert.equal(Core.parseRecentCrimesSnapshot({ personalstats: null }), null);
+  assert.equal(Core.parseRecentCrimesSnapshot({
+    personalstats: [{ name: 'vandalism', value: 4, timestamp: snapTs }],
+  }), null);
   assert.equal(Core.recentCrimesDelta({ criminaloffenses: 449, vandalism: 40 }, snap, nowSec), 49);
   assert.equal(Core.recentCrimesDelta({ criminaloffenses: 450, vandalism: 40 }, snap, nowSec), 50);
-  assert.equal(Core.recentCrimesDelta({ criminaloffenses: 449, vandalism: 40 }, { count: 400, vandalism: 40, timestamp: nowSec - 60 }, nowSec), null);
+  assert.equal(Core.recentCrimesDelta({ criminaloffenses: 449, vandalism: 40 }, { count: 400, vandalism: 40, timestamp: nowSec - 60 }, nowSec), 49);
   assert.equal(Core.recentCrimesDelta({ criminaloffenses: 449 }, snap, nowSec), null);
   assert.equal(Core.recentCrimesDelta(null, snap, nowSec), null);
 
@@ -1818,7 +1824,10 @@ test('v1.8.1: hide under 50 non-vandalism crimes in 7 days', () => {
   assert.equal(Core.passesRecentCrimesFilter({
     estimate: { status: 'ok', tier: 'worth', mid: 800000, version: 'v2', offenses7d: 18 },
   }, true), false);
-  assert.equal(Core.recentCrimesDelta({ criminaloffenses: 450, vandalism: 40 }, older, nowSec), null);
+  assert.equal(Core.recentCrimesDelta({ criminaloffenses: 450, vandalism: 40 }, older, nowSec), 50);
+  assert.equal(Core.passesRecentCrimesFilter({
+    estimate: { status: 'ok', tier: 'worth', mid: 800000, version: 'v2', offenses7d: 50 },
+  }, true), true);
   assert.equal(Core.passesRecentCrimesFilter({
     estimate: { status: 'ok', tier: 'worth', mid: 800000, version: 'v2', offenses7d: null },
   }, true), true);
@@ -1860,6 +1869,106 @@ test('v1.8.1: hide under 50 non-vandalism crimes in 7 days', () => {
   assert.equal(Core.passesRecentCrimesFilter({ estimate: { status: 'ok', version: 'v2', offenses7d: 183 } }, true), true);
   // Past arrests bottomed out at 57.
   assert.equal(Core.passesRecentCrimesFilter({ estimate: { status: 'ok', version: 'v2', offenses7d: 57 } }, true), true);
+});
+
+test('v1.8.1: omitted vandalism is 0, and old last-change timestamps still count', () => {
+  const nowSec = 1798000000;
+  const snapTs = nowSec - 7 * 86400;
+  const oldTs = nowSec - 400 * 86400;
+
+  const currentArray = Core.parsePersonalStatsArray({
+    personalstats: [{ name: 'criminaloffenses', value: 1188, timestamp: nowSec }],
+  });
+  assert.equal(currentArray.map.criminaloffenses, 1188);
+  assert.equal(currentArray.map.vandalism, 0);
+  assert.equal(currentArray.hasV2, true);
+
+  const currentCombined = Core.parsePersonalStatsArray({
+    personalstats: { criminaloffenses: 1188, theft: 20 },
+    profile: { last_action: { timestamp: nowSec - 9 } },
+  });
+  assert.equal(currentCombined.map.criminaloffenses, 1188);
+  assert.equal(currentCombined.map.vandalism, 0);
+  assert.equal(currentCombined.hasV2, true);
+
+  const crimes10 = Core.parsePersonalStatsArray({
+    personalstats: [{ name: 'jailed', value: 12, timestamp: nowSec }],
+  });
+  assert.equal(Object.prototype.hasOwnProperty.call(crimes10.map, 'vandalism'), false);
+  assert.equal(crimes10.hasV2, false);
+
+  // 4608226: never did vandalism. Torn returns only criminaloffenses, 1188 now and 1137 seven days ago.
+  const histOnlyOffenses = Core.parseRecentCrimesSnapshot({
+    personalstats: [{ name: 'criminaloffenses', value: 1137, timestamp: oldTs }],
+  });
+  assert.equal(histOnlyOffenses.count, 1137);
+  assert.equal(histOnlyOffenses.vandalism, 0);
+  const rise51 = Core.recentCrimesDelta(currentArray.map, histOnlyOffenses, nowSec);
+  assert.equal(rise51, 51);
+  assert.equal(Core.passesRecentCrimesFilter({
+    estimate: { status: 'ok', version: 'v2', offenses7d: rise51 },
+  }, true), true);
+
+  const under50Hist = Core.parseRecentCrimesSnapshot({
+    personalstats: { criminaloffenses: { value: 1140, timestamp: oldTs } },
+  });
+  assert.equal(under50Hist.vandalism, 0);
+  const rise48 = Core.recentCrimesDelta({ criminaloffenses: 1188 }, under50Hist, nowSec);
+  assert.equal(rise48, 48);
+  assert.equal(Core.passesRecentCrimesFilter({
+    estimate: { status: 'ok', version: 'v2', offenses7d: rise48 },
+  }, true), false);
+
+  const at50 = Core.recentCrimesDelta(
+    { criminaloffenses: 1188 },
+    Core.parseRecentCrimesSnapshot({
+      personalstats: [{ name: 'criminaloffenses', value: 1138, timestamp: oldTs }],
+    }),
+    nowSec
+  );
+  assert.equal(at50, 50);
+  assert.equal(Core.passesRecentCrimesFilter({
+    estimate: { status: 'ok', version: 'v2', offenses7d: at50 },
+  }, true), true);
+
+  // Vandalism absent historically, present now: rise is offenses minus the new vandalism.
+  const startedVandalism = Core.recentCrimesDelta(
+    { criminaloffenses: 1200, vandalism: 12 },
+    Core.parseRecentCrimesSnapshot({
+      personalstats: [{ name: 'criminaloffenses', value: 1140, timestamp: snapTs }],
+    }),
+    nowSec
+  );
+  assert.equal(startedVandalism, 48);
+  assert.equal(Core.passesRecentCrimesFilter({
+    estimate: { status: 'ok', version: 'v2', offenses7d: startedVandalism },
+  }, true), false);
+
+  const veryOld = Core.parseRecentCrimesSnapshot({
+    personalstats: [
+      { name: 'criminaloffenses', value: 27311, timestamp: oldTs },
+      { name: 'vandalism', value: 80, timestamp: nowSec - 800 * 86400 },
+    ],
+  });
+  assert.equal(veryOld.count, 27311);
+  assert.equal(veryOld.vandalism, 80);
+  assert.equal(Core.recentCrimesDelta({ criminaloffenses: 27340, vandalism: 80 }, veryOld, nowSec), 29);
+  assert.equal(Core.passesRecentCrimesFilter({
+    estimate: { status: 'ok', version: 'v2', offenses7d: 29 },
+  }, true), false);
+
+  assert.equal(Core.parseRecentCrimesSnapshot(null), null);
+  assert.equal(Core.recentCrimesDelta({ criminaloffenses: 1188, vandalism: 0 }, null, nowSec), null);
+  assert.equal(Core.recentCrimesNeedsRefresh({
+    cur: { criminaloffenses: 1188 },
+    hasV2: true,
+    version: 'v2',
+    offenses7d: 48,
+    offenses7dNow: 1188,
+    offenses7dVandalismNow: 0,
+    offenses7dRule: Core.RECENT_CRIMES_RULE,
+    offenses7dFetchedAt: nowSec,
+  }, nowSec), false);
 });
 
 

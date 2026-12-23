@@ -248,6 +248,12 @@
       }
       const hasV2 = Object.prototype.hasOwnProperty.call(map, 'criminaloffenses') ||
         CAT_KEYS.some((k) => Object.prototype.hasOwnProperty.call(map, k));
+      // Torn omits a requested stat when its value is 0. A successful Crimes 2.0
+      // payload with criminaloffenses and no vandalism entry means vandalism is 0.
+      if (Object.prototype.hasOwnProperty.call(map, 'criminaloffenses') &&
+          !Object.prototype.hasOwnProperty.call(map, 'vandalism')) {
+        map.vandalism = 0;
+      }
       return { map, timestamps, hasV2 };
     }
 
@@ -1257,47 +1263,64 @@
     const RECENT_CRIMES_MIN = 50;
     const RECENT_CRIMES_RULE = 2;
     const RECENT_CRIMES_WINDOW_SEC = 7 * 86400;
-    const RECENT_CRIMES_MIN_AGE_SEC = 6 * 86400;
-    const RECENT_CRIMES_MAX_AGE_SEC = 8 * 86400;
 
     function recentCrimesRequestTimestamp(nowSec) {
       const now = nowSec != null ? Number(nowSec) : Math.floor(Date.now() / 1000);
       return Math.max(1, Math.floor(now - RECENT_CRIMES_WINDOW_SEC));
     }
 
-    function readSnapshotStat(resp, name) {
-      let item = null;
-      if (resp && Array.isArray(resp.personalstats)) {
+    function snapshotStatItem(resp, name) {
+      if (!resp || resp.personalstats == null) return undefined;
+      if (Array.isArray(resp.personalstats)) {
         for (let i = 0; i < resp.personalstats.length; i++) {
           if (resp.personalstats[i] && resp.personalstats[i].name === name) {
-            item = resp.personalstats[i];
-            break;
+            return resp.personalstats[i];
           }
         }
-      } else if (resp && resp.personalstats && typeof resp.personalstats === 'object' && resp.personalstats[name] != null) {
-        const raw = resp.personalstats[name];
-        item = raw && typeof raw === 'object' ? raw : { value: raw };
+        return undefined;
       }
+      if (typeof resp.personalstats === 'object' && Object.prototype.hasOwnProperty.call(resp.personalstats, name)) {
+        const raw = resp.personalstats[name];
+        return raw && typeof raw === 'object' ? raw : { value: raw };
+      }
+      return undefined;
+    }
+
+    function readSnapshotStat(resp, name) {
+      const item = snapshotStatItem(resp, name);
       if (!item || item.value == null || item.value === '') return null;
       const count = Number(item.value);
-      const timestamp = Number(item.timestamp);
       if (!Number.isFinite(count) || count < 0) return null;
-      if (!Number.isFinite(timestamp) || timestamp <= 0) return null;
-      return { count, timestamp };
+      const timestamp = Number(item.timestamp);
+      return {
+        count,
+        timestamp: Number.isFinite(timestamp) && timestamp > 0 ? timestamp : null,
+      };
     }
 
     /**
-     * Read criminaloffenses and vandalism from a historical snapshot.
-     * Missing stats stay unknown; they are not treated as 0.
+     * Read criminaloffenses and vandalism from a historical now-7d lookup.
+     * Torn omits a stat when its value is 0, so a successful payload with
+     * criminaloffenses and no vandalism entry means vandalism is 0.
+     * Missing criminaloffenses, personalstats null, or an unreadable entry stays unknown.
      */
     function parseRecentCrimesSnapshot(resp) {
+      if (!resp || resp.personalstats == null) return null;
       const offenses = readSnapshotStat(resp, 'criminaloffenses');
-      const vandalism = readSnapshotStat(resp, 'vandalism');
-      if (!offenses || !vandalism) return null;
+      if (!offenses) return null;
+      let vandalismCount = 0;
+      let vandalismTs = null;
+      if (snapshotStatItem(resp, 'vandalism') !== undefined) {
+        const vandalism = readSnapshotStat(resp, 'vandalism');
+        if (!vandalism) return null;
+        vandalismCount = vandalism.count;
+        vandalismTs = vandalism.timestamp;
+      }
+      const stamps = [offenses.timestamp, vandalismTs].filter((ts) => ts != null);
       return {
         count: offenses.count,
-        vandalism: vandalism.count,
-        timestamp: Math.min(offenses.timestamp, vandalism.timestamp),
+        vandalism: vandalismCount,
+        timestamp: stamps.length ? Math.min.apply(null, stamps) : null,
       };
     }
 
@@ -1307,22 +1330,28 @@
       return Number.isFinite(n) ? n : null;
     }
 
+    function currentVandalism(cur) {
+      if (cur && Object.prototype.hasOwnProperty.call(cur, 'vandalism') && cur.vandalism != null && cur.vandalism !== '') {
+        return currentStat(cur, 'vandalism');
+      }
+      // Cached or freshly parsed current stats may omit a zero vandalism count.
+      if (currentStat(cur, 'criminaloffenses') != null) return 0;
+      return null;
+    }
+
     function recentCrimesDelta(cur, snapshot, nowSec) {
       const nowCount = currentStat(cur, 'criminaloffenses');
-      const nowVandalism = currentStat(cur, 'vandalism');
+      const nowVandalism = currentVandalism(cur);
       if (nowCount == null || nowVandalism == null) return null;
-      if (!snapshot || snapshot.count == null || snapshot.vandalism == null || snapshot.timestamp == null) return null;
-      const now = nowSec != null ? Number(nowSec) : Math.floor(Date.now() / 1000);
-      const age = now - Number(snapshot.timestamp);
-      if (!Number.isFinite(age) || age < RECENT_CRIMES_MIN_AGE_SEC) return null;
+      if (!snapshot || snapshot.count == null) return null;
+      const snapVandalism = snapshot.vandalism != null && Number.isFinite(Number(snapshot.vandalism))
+        ? Number(snapshot.vandalism)
+        : 0;
       const offenseRise = nowCount - Number(snapshot.count);
-      const vandalismRise = nowVandalism - Number(snapshot.vandalism);
+      const vandalismRise = nowVandalism - snapVandalism;
       if (!Number.isFinite(offenseRise) || !Number.isFinite(vandalismRise) || offenseRise < 0 || vandalismRise < 0) return null;
       const delta = offenseRise - vandalismRise;
       if (!Number.isFinite(delta) || delta < 0) return null;
-      // A longer window can only overstate the rise. Under 50 still hides.
-      // 50 or more over more than 8 days does not prove the recent rise.
-      if (age > RECENT_CRIMES_MAX_AGE_SEC && delta >= RECENT_CRIMES_MIN) return null;
       return delta;
     }
 
@@ -1334,7 +1363,7 @@
       if (!lookupDay || !today || lookupDay !== today) return true;
       if (raw.offenses7dRule !== RECENT_CRIMES_RULE) return true;
       const curCount = currentStat(raw.cur, 'criminaloffenses');
-      const curVandalism = currentStat(raw.cur, 'vandalism');
+      const curVandalism = currentVandalism(raw.cur);
       if (curCount == null || raw.offenses7dNow == null || Number(curCount) !== Number(raw.offenses7dNow)) return true;
       if (curVandalism == null || raw.offenses7dVandalismNow == null || Number(curVandalism) !== Number(raw.offenses7dVandalismNow)) return true;
       return false;
@@ -2958,7 +2987,12 @@
   async function fetchRecentCrimesSnapshot(id, cur, nowSec) {
     const empty = { offenses7d: null, offenses7dSnapshotTs: null, offenses7dNow: null, offenses7dVandalismNow: null, offenses7dRule: Core.RECENT_CRIMES_RULE, offenses7dFetchedAt: null };
     const offenseNow = cur && Object.prototype.hasOwnProperty.call(cur, 'criminaloffenses') ? Number(cur.criminaloffenses) : null;
-    const vandalismNow = cur && Object.prototype.hasOwnProperty.call(cur, 'vandalism') ? Number(cur.vandalism) : null;
+    let vandalismNow = null;
+    if (cur && Object.prototype.hasOwnProperty.call(cur, 'vandalism') && cur.vandalism != null && cur.vandalism !== '') {
+      vandalismNow = Number(cur.vandalism);
+    } else if (offenseNow != null && Number.isFinite(offenseNow)) {
+      vandalismNow = 0;
+    }
     if (offenseNow == null || !Number.isFinite(offenseNow) || vandalismNow == null || !Number.isFinite(vandalismNow)) return empty;
     try {
       throwIfAborted();
