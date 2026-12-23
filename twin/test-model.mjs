@@ -306,8 +306,8 @@ test('Slider scale includes $500k, $750k, $1M, $2M and labels read correctly', (
 
 
 // ---------- TWIN v1.2.0 ----------
-test('TWIN version is 1.8.0', () => {
-  assert.equal(Core.VERSION, '1.8.0');
+test('TWIN version is 1.8.1', () => {
+  assert.equal(Core.VERSION, '1.8.1');
 });
 test('mergeSettings defaults autoScan on and keeps an explicit off', () => {
   assert.equal(Core.mergeSettings(null).autoScan, true);
@@ -1060,12 +1060,12 @@ test('Turning Auto-scan off stops an auto-started scan and starts nothing new', 
 
 // ---------- TWIN v1.6.0: Feedback mail & Copy Diagnostics ----------
 test('Feedback opens Torn mail compose to OGChigs [2133812]', () => {
-  assert.equal(Core.VERSION, '1.8.0');
+  assert.equal(Core.VERSION, '1.8.1');
   assert.equal(Core.FEEDBACK_XID, '2133812');
   assert.equal(Core.FEEDBACK_URL, 'https://www.torn.com/messages.php#/p=compose&XID=2133812');
 
   const src = fs.readFileSync(new URL('../twin.user.js', import.meta.url), 'utf8');
-  assert.match(src, /@version\s+1\.8\.0/);
+  assert.match(src, /@version\s+1\.8\.1/);
   assert.match(src, /@updateURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/twin\.user\.js/);
   assert.match(src, /@downloadURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/twin\.user\.js/);
   assert.match(src, /class="twin-btn twin-btn-sm twin-feedback"/);
@@ -1079,7 +1079,7 @@ test('Feedback opens Torn mail compose to OGChigs [2133812]', () => {
 });
 
 test('Diagnostics JSON includes the required structure and fields', () => {
-  assert.equal(Core.VERSION, '1.8.0');
+  assert.equal(Core.VERSION, '1.8.1');
   assert.equal(Core.FEEDBACK_URL, 'https://www.torn.com/messages.php#/p=compose&XID=2133812');
 
   const json = Core.formatDiagnosticsJson({
@@ -1131,7 +1131,7 @@ test('Diagnostics JSON includes the required structure and fields', () => {
 
   const obj = JSON.parse(json);
   assert.equal(obj.script, 'TWIN');
-  assert.equal(obj.version, '1.8.0');
+  assert.equal(obj.version, '1.8.1');
   assert.equal(obj.timestamp, '2026-12-22T18:00:00.000Z');
   assert.equal(obj.env.page, '/page.php?sid=UserList&sid=UserList');
   assert.equal(obj.env.viewport, '390x844');
@@ -1511,11 +1511,11 @@ test('shareTelemetry defaults to false and the payload sanitizer strips secrets'
   assert.match(src, /used solely to calibrate TWIN warrant accuracy/);
 });
 
-// ---------- TWIN v1.8.0: recent arrests, last active, slider, routing ----------
+// ---------- TWIN v1.8.1: recent arrests, last active, slider, routing ----------
 const SYN_NOW = 1797972600; // 2026-12-22 20:50:00 UTC
 const SYN_ARREST_TS = 1797965067;
 
-test('v1.8.0: local Arrest taps are remembered and malformed ids ignored', () => {
+test('v1.8.1: local Arrest taps are remembered and malformed ids ignored', () => {
   let idx = Core.recordLocalArrest({}, '1001', SYN_ARREST_TS);
   idx = Core.recordLocalArrest(idx, '1001', SYN_ARREST_TS - 10);
   idx = Core.recordLocalArrest(idx, 'abc', SYN_ARREST_TS);
@@ -1526,7 +1526,7 @@ test('v1.8.0: local Arrest taps are remembered and malformed ids ignored', () =>
   assert.equal(idx['1002'], undefined);
 });
 
-test('v1.8.0: Arrest option detection is tolerant and ignores result text', () => {
+test('v1.8.1: Arrest option detection is tolerant and ignores result text', () => {
   assert.equal(Core.looksLikeArrestOption({ text: 'Arrest' }), true);
   assert.equal(Core.looksLikeArrestOption({ ariaLabel: 'Arrest' }), true);
   assert.equal(Core.looksLikeArrestOption({ title: ' arrest ' }), true);
@@ -1537,7 +1537,7 @@ test('v1.8.0: Arrest option detection is tolerant and ignores result text', () =
   assert.equal(Core.attackTargetIdFromSearch('?sid=UserList'), null);
 });
 
-test('v1.8.0: Hide Recently Arrested filters search rows and can be turned off', () => {
+test('v1.8.1: Hide Recently Arrested filters search rows and can be turned off', () => {
   const idx = Core.recordLocalArrest({}, '1001', SYN_ARREST_TS);
   const rows = [
     { id: '1001', origIdx: 0, domStatus: 'Okay', estimate: { mid: 338000, status: 'ok', tier: 'maybe', daysSinceJail: 37 } },
@@ -1549,7 +1549,7 @@ test('v1.8.0: Hide Recently Arrested filters search rows and can be turned off',
   assert.equal(shown.visible.length, 2);
 });
 
-test('v1.8.0: recorded arrest stays hidden past the next snapshot window, then expires', () => {
+test('v1.8.1: recorded arrest stays hidden past the next snapshot window, then expires', () => {
   const rec = { ts: SYN_ARREST_TS };
   const nextMidnight = Core.nextUtcMidnightAfter(SYN_ARREST_TS);
   assert.equal(Core.recentArrestStillActive(rec, SYN_ARREST_TS + 60), true);
@@ -1559,14 +1559,14 @@ test('v1.8.0: recorded arrest stays hidden past the next snapshot window, then e
   assert.equal(Core.recentArrestStillActive(rec, SYN_ARREST_TS - 10), false);
 });
 
-test('v1.8.0: local arrest labels do not name a faction mate and expire', () => {
+test('v1.8.1: local arrest labels do not name a faction mate and expire', () => {
   const idx = Core.recordLocalArrest({}, '1001', SYN_ARREST_TS);
   assert.equal(Core.recentArrestLabel(idx['1001']).includes(' by '), false);
   assert.ok(Core.recentArrestFor(idx, 1001, SYN_NOW));
   assert.deepEqual(Core.pruneRecentArrestIndex(idx, SYN_NOW + 5 * 86400), {});
 });
 
-test('v1.8.0: last_action parses from combined profile payloads', () => {
+test('v1.8.1: last_action parses from combined profile payloads', () => {
   const parsed = Core.parseLastAction({
     profile: { last_action: { timestamp: SYN_NOW - 120, status: 'Online', relative: '2 minutes ago' } },
   });
@@ -1582,7 +1582,7 @@ test('v1.8.0: last_action parses from combined profile payloads', () => {
   assert.equal(stats.hasV2, true);
 });
 
-test('v1.8.0: cached last-active age stays visible, and stale values do not hide anyone', () => {
+test('v1.8.1: cached last-active age stays visible, and stale values do not hide anyone', () => {
   const fresh = { lastActionTs: SYN_NOW - 90, lastActionFetchedAt: SYN_NOW - 10 };
   assert.equal(Core.lastActionAgeSec(fresh, SYN_NOW), 90);
   assert.equal(Core.formatLastActiveAge(90), 'Last active: 1m ago');
@@ -1610,7 +1610,7 @@ test('v1.8.0: cached last-active age stays visible, and stale values do not hide
   assert.equal(off.visible.length, 7);
 });
 
-test('v1.8.0: Filters panel stays inside the viewport when the button is on the left', () => {
+test('v1.8.1: Filters panel stays inside the viewport when the button is on the left', () => {
   const placed = Core.clampFiltersPanel(
     { left: 11, right: 85, bottom: 206 },
     { width: 440, height: 900 },
@@ -1629,7 +1629,7 @@ test('v1.8.0: Filters panel stays inside the viewport when the button is on the 
   assert.ok(rightBtn.left + rightBtn.width <= 432);
 });
 
-test('v1.8.0: last-active filter combines with warrant slider and other filters', () => {
+test('v1.8.1: last-active filter combines with warrant slider and other filters', () => {
   const rows = [
     { id: '1', origIdx: 0, domStatus: 'Okay', estimate: { status: 'ok', tier: 'worth', mid: 800000, lastActionTs: SYN_NOW - 30, lastActionFetchedAt: SYN_NOW } },
     { id: '2', origIdx: 1, domStatus: 'Okay', estimate: { status: 'ok', tier: 'worth', mid: 800000, lastActionTs: SYN_NOW - 40 * 86400, lastActionFetchedAt: SYN_NOW } },
@@ -1646,7 +1646,7 @@ test('v1.8.0: last-active filter combines with warrant slider and other filters'
   assert.deepEqual(res.visible.map((r) => r.id), ['1']);
 });
 
-test('v1.8.0: last-active settings default on and migrate older modes sensibly', () => {
+test('v1.8.1: last-active settings default on and migrate older modes sensibly', () => {
   assert.equal(Core.mergeSettings(null).hideInactive30d, true);
   assert.equal(Core.mergeSettings({}).hideInactive30d, true);
   assert.equal(Core.mergeSettings({ hideInactive30d: false }).hideInactive30d, false);
@@ -1657,7 +1657,7 @@ test('v1.8.0: last-active settings default on and migrate older modes sensibly',
   assert.equal(Core.mergeSettings({ hideRecentArrests: false }).hideRecentArrests, false);
 });
 
-test('v1.8.0: slider hit-testing and stacked-handle choice', () => {
+test('v1.8.1: slider hit-testing and stacked-handle choice', () => {
   assert.equal(Core.rangeIndexFromClientX(14, 0, 280, 16, 28), 0);
   assert.equal(Core.rangeIndexFromClientX(266, 0, 280, 16, 28), 16);
   assert.equal(Core.chooseRangeHandle({ lo: 2, hi: 10, idx: 3, lastIdx: 16 }), 'min');
@@ -1667,7 +1667,7 @@ test('v1.8.0: slider hit-testing and stacked-handle choice', () => {
   assert.equal(Core.chooseRangeHandle({ lo: 8, hi: 8, idx: 8, lastIdx: 16 }), null);
 });
 
-test('v1.8.0: routing stays inert off search, profile, and attack pages', () => {
+test('v1.8.1: routing stays inert off search, profile, and attack pages', () => {
   assert.equal(Core.twinSurfaceFromLocation('/page.php', '?sid=UserList'), 'userlist');
   assert.equal(Core.twinSurfaceFromLocation('/loader.php', '?sid=UserList&foo=1'), 'userlist');
   assert.equal(Core.twinSurfaceFromLocation('/profiles.php', '?XID=1001'), 'profile');
@@ -1740,35 +1740,42 @@ test('A $0 graffiti estimate sorts low and Hide Not Worth It can hide it', () =>
   assert.deepEqual(hidden.visible.map((r) => r.id), ['p']);
 });
 
-test('v1.8.0: hide under 85 crimes in 7 days uses the snapshot timestamp and keeps unknowns visible', () => {
+test('v1.8.1: hide under 50 non-vandalism crimes in 7 days', () => {
   const nowSec = 1798000000;
   const snapTs = nowSec - 7 * 86400;
   const snap = Core.parseRecentCrimesSnapshot({
-    personalstats: [{ name: 'criminaloffenses', value: 400, timestamp: snapTs }],
+    personalstats: [
+      { name: 'criminaloffenses', value: 400, timestamp: snapTs },
+      { name: 'vandalism', value: 40, timestamp: snapTs },
+    ],
   });
   assert.equal(snap.count, 400);
+  assert.equal(snap.vandalism, 40);
   assert.equal(snap.timestamp, snapTs);
-  assert.equal(Core.parseRecentCrimesSnapshot({ personalstats: [{ name: 'criminaloffenses', value: 400 }] }), null);
+  assert.equal(Core.parseRecentCrimesSnapshot({
+    personalstats: [{ name: 'criminaloffenses', value: 400, timestamp: snapTs }],
+  }), null);
   assert.equal(Core.parseRecentCrimesSnapshot({ personalstats: [] }), null);
-  assert.equal(Core.recentCrimesDelta(484, snap, nowSec), 84);
-  assert.equal(Core.recentCrimesDelta(485, snap, nowSec), 85);
-  assert.equal(Core.recentCrimesDelta(484, { count: 400, timestamp: nowSec - 60 }, nowSec), null);
+  assert.equal(Core.recentCrimesDelta({ criminaloffenses: 449, vandalism: 40 }, snap, nowSec), 49);
+  assert.equal(Core.recentCrimesDelta({ criminaloffenses: 450, vandalism: 40 }, snap, nowSec), 50);
+  assert.equal(Core.recentCrimesDelta({ criminaloffenses: 449, vandalism: 40 }, { count: 400, vandalism: 40, timestamp: nowSec - 60 }, nowSec), null);
+  assert.equal(Core.recentCrimesDelta({ criminaloffenses: 449 }, snap, nowSec), null);
   assert.equal(Core.recentCrimesDelta(null, snap, nowSec), null);
 
   const rows = [
-    { id: '84', origIdx: 0, domStatus: 'Okay', estimate: { status: 'ok', tier: 'worth', mid: 800000, version: 'v2', offenses7d: 84 } },
-    { id: '85', origIdx: 1, domStatus: 'Okay', estimate: { status: 'ok', tier: 'worth', mid: 800000, version: 'v2', offenses7d: 85 } },
+    { id: '49', origIdx: 0, domStatus: 'Okay', estimate: { status: 'ok', tier: 'worth', mid: 800000, version: 'v2', offenses7d: 49 } },
+    { id: '50', origIdx: 1, domStatus: 'Okay', estimate: { status: 'ok', tier: 'worth', mid: 800000, version: 'v2', offenses7d: 50 } },
     { id: 'unk', origIdx: 2, domStatus: 'Okay', estimate: { status: 'ok', tier: 'worth', mid: 800000, version: 'v2' } },
     { id: 'v1', origIdx: 3, domStatus: 'Okay', estimate: { status: 'ok', tier: 'high', mid: 2342926, version: 'v1', v1Prior: true, offenses7d: 0 } },
   ];
   const on = Core.filterAndSortRows(rows, {
     hideTraveling: false, hideInactive30d: false, hideUnder85Crimes7d: true, nowSec,
   });
-  assert.deepEqual(on.visible.map((r) => r.id), ['85', 'unk', 'v1']);
+  assert.deepEqual(on.visible.map((r) => r.id), ['50', 'unk', 'v1']);
   const off = Core.filterAndSortRows(rows, {
     hideTraveling: false, hideInactive30d: false, hideUnder85Crimes7d: false, nowSec,
   });
-  assert.deepEqual(off.visible.map((r) => r.id), ['84', '85', 'unk', 'v1']);
+  assert.deepEqual(off.visible.map((r) => r.id), ['49', '50', 'unk', 'v1']);
 
   assert.equal(Core.mergeSettings(null).hideUnder85Crimes7d, true);
   assert.equal(Core.mergeSettings({ hideUnder85Crimes7d: false }).hideUnder85Crimes7d, false);
@@ -1780,16 +1787,19 @@ test('v1.8.0: hide under 85 crimes in 7 days uses the snapshot timestamp and kee
   };
   assert.equal(Core.recentCrimesNeedsRefresh(oldCache, nowSec), true);
   const freshCache = {
-    cur: { criminaloffenses: 500 },
+    cur: { criminaloffenses: 500, vandalism: 40 },
     hasV2: true,
     version: 'v2',
     offenses7d: 100,
     offenses7dNow: 500,
+    offenses7dVandalismNow: 40,
+    offenses7dRule: Core.RECENT_CRIMES_RULE,
     offenses7dSnapshotTs: snapTs,
     offenses7dFetchedAt: nowSec,
   };
   assert.equal(Core.recentCrimesNeedsRefresh(freshCache, nowSec), false);
-  assert.equal(Core.recentCrimesNeedsRefresh(Object.assign({}, freshCache, { cur: { criminaloffenses: 520 } }), nowSec), true);
+  assert.equal(Core.recentCrimesNeedsRefresh(Object.assign({}, freshCache, { offenses7dRule: 1 }), nowSec), true);
+  assert.equal(Core.recentCrimesNeedsRefresh(Object.assign({}, freshCache, { cur: { criminaloffenses: 520, vandalism: 40 } }), nowSec), true);
   assert.equal(Core.recentCrimesNeedsRefresh({ hasV2: false, version: 'v1', cur: {} }, nowSec), false);
 
   const fromOld = Core.estimateFromRaw({
@@ -1803,28 +1813,53 @@ test('v1.8.0: hide under 85 crimes in 7 days uses the snapshot timestamp and kee
   assert.equal(Core.passesRecentCrimesFilter({ estimate: fromOld }, true), true);
 
   const olderTs = nowSec - Math.round(8.95 * 86400);
-  const older = { count: 400, timestamp: olderTs };
-  assert.equal(Core.recentCrimesDelta(418, older, nowSec), 18);
+  const older = { count: 400, vandalism: 40, timestamp: olderTs };
+  assert.equal(Core.recentCrimesDelta({ criminaloffenses: 418, vandalism: 40 }, older, nowSec), 18);
   assert.equal(Core.passesRecentCrimesFilter({
     estimate: { status: 'ok', tier: 'worth', mid: 800000, version: 'v2', offenses7d: 18 },
   }, true), false);
-  assert.equal(Core.recentCrimesDelta(485, older, nowSec), null);
+  assert.equal(Core.recentCrimesDelta({ criminaloffenses: 450, vandalism: 40 }, older, nowSec), null);
   assert.equal(Core.passesRecentCrimesFilter({
     estimate: { status: 'ok', tier: 'worth', mid: 800000, version: 'v2', offenses7d: null },
   }, true), true);
 
   const olderLookup = {
-    cur: { criminaloffenses: 418 },
+    cur: { criminaloffenses: 418, vandalism: 40 },
     hasV2: true,
     version: 'v2',
     offenses7d: 18,
     offenses7dNow: 418,
+    offenses7dVandalismNow: 40,
+    offenses7dRule: Core.RECENT_CRIMES_RULE,
     offenses7dSnapshotTs: olderTs,
     offenses7dFetchedAt: nowSec,
   };
   assert.equal(Core.recentCrimesNeedsRefresh(olderLookup, nowSec), false);
   assert.equal(Core.recentCrimesNeedsRefresh(olderLookup, nowSec + 3600), false);
   assert.equal(Core.recentCrimesNeedsRefresh(olderLookup, nowSec + 86400), true);
+
+  const elevenDays = nowSec - 11 * 86400;
+  function figure(totalRise, vandalismRise, snapTs) {
+    return Core.recentCrimesDelta(
+      { criminaloffenses: 1000 + totalRise, vandalism: 100 + vandalismRise },
+      { count: 1000, vandalism: 100, timestamp: snapTs },
+      nowSec
+    );
+  }
+  // 2359203: +87 total, all vandalism, snapshot about 11 days old.
+  assert.equal(figure(87, 87, elevenDays), 0);
+  assert.equal(Core.passesRecentCrimesFilter({ estimate: { status: 'ok', version: 'v2', offenses7d: 0 } }, true), false);
+  // 3794771: +17 cybercrime.
+  assert.equal(figure(17, 0, snapTs), 17);
+  assert.equal(Core.passesRecentCrimesFilter({ estimate: { status: 'ok', version: 'v2', offenses7d: 17 } }, true), false);
+  // 3237598: +18 total, 2 vandalism.
+  assert.equal(figure(18, 2, snapTs), 16);
+  assert.equal(Core.passesRecentCrimesFilter({ estimate: { status: 'ok', version: 'v2', offenses7d: 16 } }, true), false);
+  // 4370467: +183, no vandalism.
+  assert.equal(figure(183, 0, snapTs), 183);
+  assert.equal(Core.passesRecentCrimesFilter({ estimate: { status: 'ok', version: 'v2', offenses7d: 183 } }, true), true);
+  // Past arrests bottomed out at 57.
+  assert.equal(Core.passesRecentCrimesFilter({ estimate: { status: 'ok', version: 'v2', offenses7d: 57 } }, true), true);
 });
 
 

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TWIN
 // @namespace    twin
-// @version      1.8.0
+// @version      1.8.1
 // @description  Torn Detective Agency wanted-reward estimator with Advanced Search range slider, auto-Deep-Check, Crimes 1.0 estimates, Auto-scan, Feedback, Copy Diagnostics, and optional arrest telemetry.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/ogchigs/torn-scripts/main/twin.user.js
@@ -31,7 +31,7 @@
   // CORE: pure model, skill tiebreakers, filtering & sorting (Node-tested)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.8.0';
+    const VERSION = '1.8.1';
     const CAT_KEYS = [
       'vandalism',
       'theft',
@@ -809,6 +809,8 @@
       est.offenses7d = from.offenses7d != null && Number.isFinite(Number(from.offenses7d)) ? Number(from.offenses7d) : null;
       est.offenses7dSnapshotTs = from.offenses7dSnapshotTs != null ? Number(from.offenses7dSnapshotTs) || null : null;
       est.offenses7dNow = from.offenses7dNow != null && Number.isFinite(Number(from.offenses7dNow)) ? Number(from.offenses7dNow) : null;
+      est.offenses7dVandalismNow = from.offenses7dVandalismNow != null && Number.isFinite(Number(from.offenses7dVandalismNow)) ? Number(from.offenses7dVandalismNow) : null;
+      est.offenses7dRule = from.offenses7dRule != null ? Number(from.offenses7dRule) || null : null;
       est.offenses7dFetchedAt = from.offenses7dFetchedAt != null ? Number(from.offenses7dFetchedAt) || null : null;
       return est;
     }
@@ -1252,7 +1254,8 @@
       return n;
     }
 
-    const RECENT_CRIMES_MIN = 85;
+    const RECENT_CRIMES_MIN = 50;
+    const RECENT_CRIMES_RULE = 2;
     const RECENT_CRIMES_WINDOW_SEC = 7 * 86400;
     const RECENT_CRIMES_MIN_AGE_SEC = 6 * 86400;
     const RECENT_CRIMES_MAX_AGE_SEC = 8 * 86400;
@@ -1262,22 +1265,18 @@
       return Math.max(1, Math.floor(now - RECENT_CRIMES_WINDOW_SEC));
     }
 
-    /**
-     * Read criminaloffenses and the snapshot's own timestamp from a historical
-     * personalstats response. Missing stats stay unknown; they are not treated as 0.
-     */
-    function parseRecentCrimesSnapshot(resp) {
+    function readSnapshotStat(resp, name) {
       let item = null;
       if (resp && Array.isArray(resp.personalstats)) {
         for (let i = 0; i < resp.personalstats.length; i++) {
-          if (resp.personalstats[i] && resp.personalstats[i].name === 'criminaloffenses') {
+          if (resp.personalstats[i] && resp.personalstats[i].name === name) {
             item = resp.personalstats[i];
             break;
           }
         }
-      } else if (resp && resp.personalstats && typeof resp.personalstats === 'object' && resp.personalstats.criminaloffenses != null) {
-        const raw = resp.personalstats.criminaloffenses;
-        item = raw && typeof raw === 'object' ? Object.assign({ name: 'criminaloffenses' }, raw) : { name: 'criminaloffenses', value: raw };
+      } else if (resp && resp.personalstats && typeof resp.personalstats === 'object' && resp.personalstats[name] != null) {
+        const raw = resp.personalstats[name];
+        item = raw && typeof raw === 'object' ? raw : { value: raw };
       }
       if (!item || item.value == null || item.value === '') return null;
       const count = Number(item.value);
@@ -1287,16 +1286,42 @@
       return { count, timestamp };
     }
 
-    function recentCrimesDelta(nowCount, snapshot, nowSec) {
-      if (nowCount == null || nowCount === '' || !Number.isFinite(Number(nowCount))) return null;
-      if (!snapshot || snapshot.count == null || snapshot.timestamp == null) return null;
+    /**
+     * Read criminaloffenses and vandalism from a historical snapshot.
+     * Missing stats stay unknown; they are not treated as 0.
+     */
+    function parseRecentCrimesSnapshot(resp) {
+      const offenses = readSnapshotStat(resp, 'criminaloffenses');
+      const vandalism = readSnapshotStat(resp, 'vandalism');
+      if (!offenses || !vandalism) return null;
+      return {
+        count: offenses.count,
+        vandalism: vandalism.count,
+        timestamp: Math.min(offenses.timestamp, vandalism.timestamp),
+      };
+    }
+
+    function currentStat(cur, name) {
+      if (!cur || !Object.prototype.hasOwnProperty.call(cur, name) || cur[name] == null || cur[name] === '') return null;
+      const n = Number(cur[name]);
+      return Number.isFinite(n) ? n : null;
+    }
+
+    function recentCrimesDelta(cur, snapshot, nowSec) {
+      const nowCount = currentStat(cur, 'criminaloffenses');
+      const nowVandalism = currentStat(cur, 'vandalism');
+      if (nowCount == null || nowVandalism == null) return null;
+      if (!snapshot || snapshot.count == null || snapshot.vandalism == null || snapshot.timestamp == null) return null;
       const now = nowSec != null ? Number(nowSec) : Math.floor(Date.now() / 1000);
       const age = now - Number(snapshot.timestamp);
       if (!Number.isFinite(age) || age < RECENT_CRIMES_MIN_AGE_SEC) return null;
-      const delta = Number(nowCount) - Number(snapshot.count);
+      const offenseRise = nowCount - Number(snapshot.count);
+      const vandalismRise = nowVandalism - Number(snapshot.vandalism);
+      if (!Number.isFinite(offenseRise) || !Number.isFinite(vandalismRise) || offenseRise < 0 || vandalismRise < 0) return null;
+      const delta = offenseRise - vandalismRise;
       if (!Number.isFinite(delta) || delta < 0) return null;
-      // A longer window can only overstate the 7-day rise. Under 85 still hides.
-      // 85 or more over more than 8 days does not prove the 7-day rise.
+      // A longer window can only overstate the rise. Under 50 still hides.
+      // 50 or more over more than 8 days does not prove the recent rise.
       if (age > RECENT_CRIMES_MAX_AGE_SEC && delta >= RECENT_CRIMES_MIN) return null;
       return delta;
     }
@@ -1307,14 +1332,17 @@
       const lookupDay = utcDateKey(raw.offenses7dFetchedAt);
       const today = utcDateKey(now);
       if (!lookupDay || !today || lookupDay !== today) return true;
-      const curCount = raw.cur && raw.cur.criminaloffenses;
+      if (raw.offenses7dRule !== RECENT_CRIMES_RULE) return true;
+      const curCount = currentStat(raw.cur, 'criminaloffenses');
+      const curVandalism = currentStat(raw.cur, 'vandalism');
       if (curCount == null || raw.offenses7dNow == null || Number(curCount) !== Number(raw.offenses7dNow)) return true;
+      if (curVandalism == null || raw.offenses7dVandalismNow == null || Number(curVandalism) !== Number(raw.offenses7dVandalismNow)) return true;
       return false;
     }
 
     /**
-     * Hide only Crimes 2.0 players whose known 7-day offense rise is under 85.
-     * Exactly 85 stays visible. Unknown, missing, and Crimes 1.0 stay visible.
+     * Hide only Crimes 2.0 players whose known recent rise, excluding vandalism,
+     * is under 50. Exactly 50 stays visible. Unknown, missing, and Crimes 1.0 stay visible.
      */
     function passesRecentCrimesFilter(row, hideUnder85) {
       if (hideUnder85 === false) return true;
@@ -2121,6 +2149,7 @@
       normalizeRangeIndices,
       formatRangeLabel,
       RECENT_CRIMES_MIN,
+      RECENT_CRIMES_RULE,
       recentCrimesRequestTimestamp,
       parseRecentCrimesSnapshot,
       recentCrimesDelta,
@@ -2752,8 +2781,10 @@
     let offenses7d = cached && cached.raw ? cached.raw.offenses7d : null;
     let offenses7dSnapshotTs = cached && cached.raw ? cached.raw.offenses7dSnapshotTs : null;
     let offenses7dNow = cached && cached.raw ? cached.raw.offenses7dNow : null;
+    let offenses7dVandalismNow = cached && cached.raw ? cached.raw.offenses7dVandalismNow : null;
+    let offenses7dRule = cached && cached.raw ? cached.raw.offenses7dRule : null;
     let offenses7dFetchedAt = cached && cached.raw ? cached.raw.offenses7dFetchedAt : null;
-    const recentCrimesBits = () => ({ offenses7d, offenses7dSnapshotTs, offenses7dNow, offenses7dFetchedAt });
+    const recentCrimesBits = () => ({ offenses7d, offenses7dSnapshotTs, offenses7dNow, offenses7dVandalismNow, offenses7dRule, offenses7dFetchedAt });
     let lastActionTs = cached && cached.raw ? cached.raw.lastActionTs : null;
     let lastActionFetchedAt = cached && cached.raw ? cached.raw.lastActionFetchedAt : null;
     let lastActionStatus = cached && cached.raw ? cached.raw.lastActionStatus : null;
@@ -2889,6 +2920,8 @@
         offenses7d = recent.offenses7d;
         offenses7dSnapshotTs = recent.offenses7dSnapshotTs;
         offenses7dNow = recent.offenses7dNow;
+        offenses7dVandalismNow = recent.offenses7dVandalismNow;
+        offenses7dRule = recent.offenses7dRule;
         offenses7dFetchedAt = recent.offenses7dFetchedAt;
       }
 
@@ -2923,19 +2956,22 @@
   }
 
   async function fetchRecentCrimesSnapshot(id, cur, nowSec) {
-    const empty = { offenses7d: null, offenses7dSnapshotTs: null, offenses7dNow: null, offenses7dFetchedAt: null };
-    const nowCount = cur && cur.criminaloffenses;
-    if (nowCount == null || !Number.isFinite(Number(nowCount))) return empty;
+    const empty = { offenses7d: null, offenses7dSnapshotTs: null, offenses7dNow: null, offenses7dVandalismNow: null, offenses7dRule: Core.RECENT_CRIMES_RULE, offenses7dFetchedAt: null };
+    const offenseNow = cur && Object.prototype.hasOwnProperty.call(cur, 'criminaloffenses') ? Number(cur.criminaloffenses) : null;
+    const vandalismNow = cur && Object.prototype.hasOwnProperty.call(cur, 'vandalism') ? Number(cur.vandalism) : null;
+    if (offenseNow == null || !Number.isFinite(offenseNow) || vandalismNow == null || !Number.isFinite(vandalismNow)) return empty;
     try {
       throwIfAborted();
       const ts = Core.recentCrimesRequestTimestamp(nowSec);
       const resp = await apiQueue.fetchTorn('/v2/user/' + id + '/personalstats?stat=' + Core.STAT_LIST + '&timestamp=' + ts);
       const snapshot = Core.parseRecentCrimesSnapshot(resp);
-      const delta = Core.recentCrimesDelta(nowCount, snapshot, nowSec);
+      const delta = Core.recentCrimesDelta(cur, snapshot, nowSec);
       return {
         offenses7d: delta,
         offenses7dSnapshotTs: snapshot ? snapshot.timestamp : null,
-        offenses7dNow: Number(nowCount),
+        offenses7dNow: offenseNow,
+        offenses7dVandalismNow: vandalismNow,
+        offenses7dRule: Core.RECENT_CRIMES_RULE,
         offenses7dFetchedAt: nowSec,
       };
     } catch (e) {
@@ -4444,8 +4480,8 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
                 <label class="twin-check" title="Hide scanned players whose last action is more than 30 days ago. Active players are never hidden. Unknown or stale last-active values stay visible.">
                   <input type="checkbox" id="twin-hide-inactive-30d" ${settings.hideInactive30d !== false ? 'checked' : ''} /> Hide inactive over 30 days
                 </label>
-                <label class="twin-check" title="Hide Crimes 2.0 players whose criminaloffenses rose by fewer than 85 since the daily snapshot about 7 days ago. Exactly 85 stays visible. Unknown snapshots and Crimes 1.0 players stay visible.">
-                  <input type="checkbox" id="twin-hide-under-85-7d" ${settings.hideUnder85Crimes7d !== false ? 'checked' : ''} /> Hide under 85 crimes in last 7 days
+                <label class="twin-check" title="Hide Crimes 2.0 players whose crimes rose by fewer than 50 in about 7 days, not counting vandalism. Exactly 50 stays visible. Unknown snapshots and Crimes 1.0 stay visible.">
+                  <input type="checkbox" id="twin-hide-under-85-7d" ${settings.hideUnder85Crimes7d !== false ? 'checked' : ''} /> Hide under 50 crimes in 7 days
                 </label>
                 <button type="button" class="twin-filters-reset" id="twin-reset-filters">Reset Filters</button>
               </div>
