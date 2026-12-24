@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Mug Desk
 // @namespace    mug-desk
-// @version      1.1.0
+// @version      1.2.0
 // @description  Personal mugging helper for Torn: a small target watchlist with hospital countdowns, an Item Market highlighter, a mug yield calculator and a profit log. Uses only your own API key. Never attacks or clicks for you.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/ogchigs/torn-scripts/main/mug-desk.user.js
@@ -16,18 +16,22 @@
 // @connect      api.torn.com
 // @connect      weav3r.dev
 // @connect      tornexchange.com
+// @connect      ffscouter.com
 // ==/UserScript==
 
 // Compliance notes
 //   * Talks to api.torn.com, read-only, with your own key. Radar may also read public Weav3r bazaar
-//     listings (no key) and Torn Exchange active traders (your key). No request is ever made to a
-//     Torn game page, and nothing is read from Torn's live data feeds.
-//   * Endpoints: /v2/user/{id}/profile for players you added or Radar found, /v2/user/timestamp
-//     for the clock. Both need only a Public key.
+//     listings (no key) and Torn Exchange active traders (your key). Optional FFScouter lookups use
+//     a key you save here and never log it. No request is ever made to a Torn game page, and nothing
+//     is read from Torn's live data feeds.
+//   * Endpoints: /v2/user/{id}/profile and /v2/user/{id}/job for players you added or Radar found,
+//     /v2/user/timestamp for the clock, and /v2/user/attacks only when you tap Import Muggers.
+//     Profile, job and timestamp need a Public key. Attacks needs a Limited key.
 //   * At most 40 calls in any 60 seconds per device (Torn allows 100), shared between open tabs.
 //     Automatic checks are off until you turn them on, and pause while the tab is hidden.
 //   * The Item Market helper only marks up listings on the page you are looking at. It stops when
-//     the tab is hidden and never raises an alert about a listing.
+//     the tab is hidden and never raises an alert about a listing. On the Russian Roulette page the
+//     script only reads game rows already on screen.
 //   * Attack and Profile are ordinary links that you tap. Nothing is clicked or submitted for you.
 //   * Everything is stored on this device. This script shares nothing with any other tool.
 //   * It has not been reviewed or approved by Torn staff.
@@ -39,7 +43,7 @@
   // CORE: pure logic, no browser access (tested in Node)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.1.0';
+    const VERSION = '1.2.0';
     const LIMITS = {
       callsPerMinute: 40,
       windowMs: 60000,
@@ -59,6 +63,12 @@
     const INTERVALS = [0, 30, 60, 120, 300];
     const MUG = { baseLow: 0.05, baseHigh: 0.10, perMerit: 0.05, maxMerit: 10, clothingCut: 0.75, energy: 25 };
     const DAY = 86400;
+    const PROT_SEC = 12 * 3600;
+    const FF_CACHE_SEC = 1800;
+    const CLOTHING_TYPE = 5;
+    const CLOTHING_PENALTY = 40;
+    const FF_SAFE = 2.5;
+    const FF_MID = 3.5;
 
     const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
 
@@ -114,12 +124,41 @@
       return String(v == null ? '' : v).replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim().slice(0, max || 120);
     }
 
+    function jobTypeId(job) {
+      if (!job || typeof job !== 'object') return null;
+      const raw = job.type_id != null ? job.type_id : job.company_type;
+      const n = Number(raw);
+      return Number.isFinite(n) ? n : null;
+    }
+
+    // Clothing Store is company type 5. Secret Pockets (7*) cuts incoming mugs by 75%.
+    function isClothingStore(data) {
+      if (!data || typeof data !== 'object') return false;
+      const jobs = [data.job, data.profile && data.profile.job, data.company];
+      return jobs.some((job) => {
+        if (!job || typeof job !== 'object') return false;
+        if (jobTypeId(job) === CLOTHING_TYPE) return true;
+        const name = String(job.company_name || job.name || '').toLowerCase();
+        return name.indexOf('clothing store') !== -1;
+      });
+    }
+
+    function clothingRating(data) {
+      const jobs = [data && data.job, data && data.profile && data.profile.job];
+      for (let i = 0; i < jobs.length; i++) {
+        const job = jobs[i];
+        if (job && isNum(Number(job.rating))) return Number(job.rating);
+      }
+      return null;
+    }
+
     // Torn v2 user profile -> the few fields kept on this device. Null when the reply is not usable.
     function toSnapshot(data, id, fetchedAt) {
-      const p = data && data.profile;
+      const p = data && (data.profile || data);
       const st = p && p.status;
       if (!st || typeof st.state !== 'string' || String(p.id) !== String(id)) return null;
       const la = p.last_action || {};
+      const clothing = isClothingStore(data) || isClothingStore(p);
       return {
         id: String(id),
         name: cleanText(p.name, 40) || ('Player ' + id),
@@ -129,6 +168,8 @@
         until: isNum(st.until) && st.until > 0 ? st.until : 0,
         activity: ['Online', 'Idle', 'Offline'].includes(la.status) ? la.status : '',
         lastActionAt: isNum(la.timestamp) ? la.timestamp : 0,
+        clothing,
+        clothingRating: clothing ? clothingRating(data) : null,
         fetchedAt,
       };
     }
@@ -259,16 +300,20 @@
       }
     }
 
-    // payout = cash x base (5-10%) x (1 + merits + plunder + other), x 0.25 against a 7* Clothing Store worker
+    // Mug 2.0: minPct = 0.05 * (1 + 0.05 * merits + plunderBonus), maxPct = 0.10 * (...).
+    // Clothing Store Secret Pockets multiplies both by 0.25. `other` is an extra additive bonus
+    // kept for the calculator; Radar payouts pass other = 0.
     function mugEstimate(input) {
       const cash = clamp(input.cash, 0, Number.MAX_SAFE_INTEGER, 0);
+      const plunderBonus = clamp(input.plunderBonus != null ? input.plunderBonus : (clamp(input.plunder, 0, 100, 0) / 100), 0, 1, 0);
       const bonus = clamp(input.merits, 0, MUG.maxMerit, 0) * MUG.perMerit
-        + clamp(input.plunder, 0, 100, 0) / 100
+        + plunderBonus
         + clamp(input.other, 0, 100, 0) / 100;
       const cut = input.clothing ? 1 - MUG.clothingCut : 1;
       const energy = clamp(input.energy, 0, 1000, MUG.energy);
-      const lowRate = MUG.baseLow * (1 + bonus) * cut;
-      const highRate = MUG.baseHigh * (1 + bonus) * cut;
+      const roundRate = (r) => Math.round(r * 1e6) / 1e6;
+      const lowRate = roundRate(MUG.baseLow * (1 + bonus) * cut);
+      const highRate = roundRate(MUG.baseHigh * (1 + bonus) * cut);
       const low = Math.floor(cash * lowRate + 1e-6);
       const high = Math.floor(cash * highRate + 1e-6);
       return {
@@ -276,6 +321,148 @@
         lowPerEnergy: energy ? low / energy : null,
         highPerEnergy: energy ? high / energy : null,
       };
+    }
+
+    function formatMugRange(est) {
+      if (!est) return '';
+      return '~' + formatShort(est.low) + '\u2013' + formatShort(est.high);
+    }
+
+    // 12-hour mug protection decays linearly. remainingPct is 1 at the mug and 0 at 12 hours.
+    function mugProtection(muggedAt, now) {
+      const at = Number(muggedAt) || 0;
+      const t = Number(now) || 0;
+      if (!(at > 0) || !(t > 0) || t < at) {
+        return { active: false, remainingSec: 0, remainingPct: 0, label: '' };
+      }
+      const remainingSec = Math.max(0, PROT_SEC - (t - at));
+      const remainingPct = remainingSec / PROT_SEC;
+      if (remainingSec <= 0) return { active: false, remainingSec: 0, remainingPct: 0, label: '' };
+      const h = Math.floor(remainingSec / 3600);
+      const m = Math.floor((remainingSec % 3600) / 60);
+      const label = 'Prot ' + (h ? h + 'h ' : '') + m + 'm';
+      return { active: true, remainingSec, remainingPct, label };
+    }
+
+    function formatProtBadge(prot) {
+      if (!prot || !prot.active) return '';
+      return prot.label + ' ' + Math.round(prot.remainingPct * 100) + '%';
+    }
+
+    function parseFfNumber(v) {
+      if (v == null || v === '') return null;
+      const n = typeof v === 'number' ? v : Number(v);
+      return Number.isFinite(n) ? n : null;
+    }
+
+    // FFScouter get-stats returns an array, or { error, code } on failure.
+    function parseFfStats(data) {
+      if (!data) return { ok: false, error: 'empty', byId: {} };
+      if (!Array.isArray(data)) {
+        const err = data.error || data.message || 'FFScouter error';
+        return { ok: false, error: cleanText(err, 80), byId: {} };
+      }
+      const byId = {};
+      data.forEach((row) => {
+        if (!row || typeof row !== 'object') return;
+        const id = parseTargetId(row.player_id != null ? row.player_id : row.playerId);
+        if (!id) return;
+        byId[id] = {
+          player_id: id,
+          fair_fight: parseFfNumber(row.fair_fight != null ? row.fair_fight : row.fairFight),
+          bs_estimate: parseFfNumber(row.bs_estimate),
+          bs_estimate_human: cleanText(row.bs_estimate_human || row.bsEstimateHuman || '', 24),
+          last_updated: row.last_updated || row.lastUpdated || 0,
+        };
+      });
+      return { ok: true, error: '', byId };
+    }
+
+    function ffTier(ff) {
+      const n = parseFfNumber(ff);
+      if (n == null) return '';
+      if (n <= FF_SAFE) return 'safe';
+      if (n <= FF_MID) return 'mid';
+      return 'hot';
+    }
+
+    function ffCacheFresh(entry, now) {
+      return !!(entry && isNum(entry.fetchedAt) && (Number(now) - entry.fetchedAt) < FF_CACHE_SEC);
+    }
+
+    function attackPartyId(side, fallback) {
+      if (side && typeof side === 'object') return parseTargetId(side.id != null ? side.id : side.player_id);
+      return parseTargetId(side != null ? side : fallback);
+    }
+
+    function attackPartyName(side, fallback) {
+      if (side && typeof side === 'object') return cleanText(side.name, 40);
+      return cleanText(fallback, 40);
+    }
+
+    function attackList(data) {
+      if (!data) return [];
+      if (Array.isArray(data.attacks)) return data.attacks;
+      if (data.attacks && typeof data.attacks === 'object') return Object.keys(data.attacks).map((k) => data.attacks[k]);
+      if (Array.isArray(data)) return data;
+      return [];
+    }
+
+    // Incoming mugs against the key owner. Works with v2 nested attacker/defender and v1 flat ids.
+    function incomingMuggers(data, myId) {
+      const mine = parseTargetId(myId);
+      const seen = new Set();
+      const out = [];
+      attackList(data).forEach((atk) => {
+        if (!atk || typeof atk !== 'object') return;
+        const result = String(atk.result || '').toLowerCase();
+        if (result !== 'mugged') return;
+        const attackerId = attackPartyId(atk.attacker, atk.attacker_id);
+        const defenderId = attackPartyId(atk.defender, atk.defender_id);
+        if (!attackerId) return;
+        if (mine && defenderId && defenderId !== mine) return;
+        if (mine && attackerId === mine) return;
+        if (seen.has(attackerId)) return;
+        seen.add(attackerId);
+        out.push({
+          id: attackerId,
+          name: attackPartyName(atk.attacker, atk.attacker_name) || ('Player ' + attackerId),
+          at: Number(atk.ended || atk.timestamp_ended || atk.started || atk.timestamp_started) || 0,
+        });
+      });
+      return out;
+    }
+
+    function rrGameKey(game) {
+      if (!game || !game.id) return '';
+      return String(game.id) + ':' + String(game.bet || 0);
+    }
+
+    // Visible RR lobby rows already extracted from the page. No Torn HTML is fetched.
+    function parseRrGames(rows) {
+      const out = [];
+      const seen = new Set();
+      (Array.isArray(rows) ? rows : []).forEach((row) => {
+        if (!row) return;
+        const id = parseTargetId(row.id || row.playerId);
+        if (!id) return;
+        const bet = Number(row.bet) || 0;
+        const key = rrGameKey({ id, bet });
+        if (seen.has(key)) return;
+        seen.add(key);
+        out.push({
+          key,
+          id,
+          name: cleanText(row.name, 40) || ('Player ' + id),
+          bet,
+        });
+      });
+      return out;
+    }
+
+    function finishedRrGames(watched, visibleKeys) {
+      const live = visibleKeys instanceof Set ? visibleKeys : new Set(visibleKeys || []);
+      return (Array.isArray(watched) ? watched : []).filter((g) => g && g.key && g.seen && !live.has(g.key) && !g.alerted);
     }
 
     // Torn's day starts at 00:00 TCT, which is UTC. Weeks here start on Monday.
@@ -480,14 +667,25 @@
       return { newcomers: curr.filter((id) => !prev.has(id)), ids: curr };
     }
 
-    function mugScore(candidate, now, maxLevel) {
+    function mugScore(candidate, now, maxLevel, options) {
       const c = candidate || {};
+      const opts = options || {};
       const levelCap = Number(maxLevel) || 0;
       if (levelCap > 0 && isNum(c.level) && c.level > levelCap) {
         return { score: 0, tier: 'LOW', excluded: true, why: 'Above max level' };
       }
       if (BLOCKED_STATES.includes(c.state)) {
         return { score: 0, tier: 'LOW', excluded: true, why: c.state };
+      }
+      const clothing = !!(c.clothing || opts.clothing);
+      const hideClothing = opts.hideClothing != null ? !!opts.hideClothing : !!c.hideClothing;
+      if (clothing && hideClothing) {
+        return { score: 0, tier: 'LOW', excluded: true, why: 'CLOTHING (-75%)' };
+      }
+      const maxFF = Number(opts.maxFF != null ? opts.maxFF : c.maxFF) || 0;
+      const ff = parseFfNumber(c.fairFight != null ? c.fairFight : c.fair_fight);
+      if (maxFF > 0 && ff != null && ff > maxFF) {
+        return { score: 0, tier: 'LOW', excluded: true, why: 'Fair Fight ' + ff.toFixed(2) };
       }
       let score = 18;
       if (c.state === 'Okay') {
@@ -509,12 +707,20 @@
       if (age <= 30) score += 8;
       else if (age <= 120) score += 4;
       else if (age > 600) score -= 14;
+      if (ff != null && ff <= FF_SAFE) score += 8;
+      if (clothing) score -= CLOTHING_PENALTY;
       score = Math.max(0, Math.min(100, Math.round(score)));
-      return { score, tier: score >= 70 ? 'HIGH' : score >= 40 ? 'MED' : 'LOW', excluded: false, why: '' };
+      return { score, tier: score >= 70 ? 'HIGH' : score >= 40 ? 'MED' : 'LOW', excluded: false, why: clothing ? 'CLOTHING (-75%)' : '' };
     }
 
-    function radarAlertWorthy(candidate, scored, minSale) {
+    function radarAlertWorthy(candidate, scored, minSale, options) {
+      const opts = options || {};
       if (!scored || scored.excluded) return false;
+      const maxFF = Number(opts.maxFF) || 0;
+      const ff = parseFfNumber(candidate && (candidate.fairFight != null ? candidate.fairFight : candidate.fair_fight));
+      if (maxFF > 0 && ff != null && ff > maxFF) return false;
+      if (opts.hideClothing && candidate && candidate.clothing) return false;
+      if (opts.protectionActive && scored.tier === 'HIGH') return false;
       if (scored.tier === 'HIGH') return true;
       return !!(candidate && candidate.state === 'Okay' && (Number(candidate.saleValue) || 0) >= (Number(minSale) || 0));
     }
@@ -538,6 +744,9 @@
       summarize, groupByDay, makeLogEntry, firstPrice, firstCount, itemNameFromHash,
       parseItemIds, itemLabel, parseWeav3r, diffBazaar, parseActiveTraders, diffTraders, mugScore, radarAlertWorthy,
       looksLikeChallenge, radarBackoffSec,
+      isClothingStore, clothingRating, formatMugRange, mugProtection, formatProtBadge,
+      parseFfStats, ffTier, ffCacheFresh, incomingMuggers, parseRrGames, rrGameKey, finishedRrGames,
+      PROT_SEC, FF_CACHE_SEC, CLOTHING_TYPE, CLOTHING_PENALTY, FF_SAFE, FF_MID,
     };
   })();
 
@@ -629,6 +838,7 @@
     radar: false, radarWeav3r: true, radarExchange: true, radarAlerts: true,
     radarMinSale: Core.RADAR.minSale, radarMaxLevel: 0,
     radarItems: Core.RADAR.defaultItems.join(', '), radarPollSec: Core.RADAR.weav3rSec,
+    hideClothing: true, maxFF: 0,
   };
   const asList = (v) => (Array.isArray(v) ? v : []);
   const asMap = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
@@ -641,6 +851,27 @@
   const getTargets = () => asList(store.get('targets', [])).filter((t) => t && /^\d+$/.test(t.id));
   const getSnaps = () => asMap(store.get('snaps', {}));
   const getLog = () => asList(store.get('log', [])).filter((e) => e && Number.isFinite(e.amount) && Number.isFinite(e.at));
+  const getProt = () => asMap(store.get('prot', {}));
+  const getFfCache = () => asMap(store.get('ffcache', {}));
+  const getRrWatch = () => asList(store.get('rrwatch', [])).filter((g) => g && g.id && g.key);
+  function ffKey() {
+    const own = store.get('ffKey', '');
+    return typeof own === 'string' ? own : '';
+  }
+  function markMugged(id, at) {
+    const pid = Core.parseTargetId(id);
+    if (!pid) return;
+    const prot = getProt();
+    prot[pid] = Math.floor(Number(at) || tornNow());
+    store.keep('prot', prot);
+  }
+  function protectionOf(id, now) {
+    return Core.mugProtection(getProt()[id], now || tornNow());
+  }
+  function ffOf(id) {
+    const entry = getFfCache()[id];
+    return Core.ffCacheFresh(entry, localSec()) ? entry : (entry || null);
+  }
 
   // =====================================================================
   // TORN API: one queue, 40 calls per rolling minute across tabs, backs off on errors
@@ -714,7 +945,8 @@
   }
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  async function callTorn(path) {
+  async function callTorn(path, opts) {
+    const options = opts || {};
     const key = apiKey();
     if (!key) throw new ApiProblem({ action: 'stop', waitSec: 0, message: 'Add your API key in Settings to check targets.' });
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -732,20 +964,36 @@
           const code = Number(data.error.code);
           if (code === 1 && !keyInUrl) { keyInUrl = true; continue; } // the header was dropped on the way
           info = Core.describeApiError(code);
+          if (options.soft && (code === 16 || info.action === 'stop')) {
+            throw new ApiProblem({ action: 'soft', waitSec: 0, message: options.softMessage || info.message });
+          }
         } else if (data && res.status < 400) {
           return data;
         } else {
           info = { action: 'wait', waitSec: res.status === 429 ? 60 : 30, message: 'Torn sent a reply this script could not read. Checks resume shortly.' };
         }
       } catch (e) {
+        if (e instanceof ApiProblem) throw e;
         info = { action: 'wait', waitSec: 15, message: 'Could not reach the Torn API. Check your connection; checks resume in 15 seconds.' };
       }
       // A key that was replaced while this call was running must not be marked bad.
-      if (info.action === 'stop' && apiKey() === key) store.keep('pause', { stopped: true, message: info.message });
-      if (info.action === 'wait') store.keep('pause', { at: localSec(), until: localSec() + info.waitSec, message: info.message });
+      if (!options.soft && info.action === 'stop' && apiKey() === key) store.keep('pause', { stopped: true, message: info.message });
+      if (!options.soft && info.action === 'wait') store.keep('pause', { at: localSec(), until: localSec() + info.waitSec, message: info.message });
       throw new ApiProblem(info);
     }
     throw new ApiProblem({ action: 'stop', waitSec: 0, message: 'Torn did not receive your API key. Enter it again in Settings.' });
+  }
+
+  async function enrichSnapshot(id, data) {
+    const next = Core.toSnapshot(data, id, tornNow());
+    if (!next) return null;
+    if (data && (data.job || (data.profile && data.profile.job))) return next;
+    try {
+      const jobData = await callTorn('/user/' + encodeURIComponent(id) + '/job', { soft: true, softMessage: 'Could not read that player\'s job.' });
+      next.clothing = Core.isClothingStore(jobData);
+      next.clothingRating = next.clothing ? Core.clothingRating(jobData) : null;
+    } catch (e) { /* profile still usable without job */ }
+    return next;
   }
 
   // Hospital timers are in Torn's time, so measure how far this device's clock is off. Kept for 30 minutes,
@@ -799,7 +1047,7 @@
       await syncClock(false);
       if (clockOffset() !== offset) markTried(id);
       const data = await callTorn('/user/' + encodeURIComponent(id) + '/profile?striptags=true');
-      const next = Core.toSnapshot(data, id, tornNow());
+      const next = await enrichSnapshot(id, data);
       if (!next) throw new ApiProblem({ action: 'retry', waitSec: 0, message: 'Torn sent a profile without a status. Try again.' });
       if (!getTargets().some((t) => t.id === id)) return; // removed while the call was running
       const snaps = getSnaps();
@@ -973,6 +1221,8 @@
       maxLevel: Math.round(Core.clamp(s.radarMaxLevel, 0, 100, 0)),
       items: Core.parseItemIds(s.radarItems),
       pollSec: Core.clamp(s.radarPollSec, 12, 60, Core.RADAR.weav3rSec),
+      hideClothing: s.hideClothing !== false,
+      maxFF: Core.clamp(s.maxFF, 0, 10, 0),
     };
   }
 
@@ -1017,6 +1267,8 @@
 
   function scoredCandidate(c, now, maxLevel) {
     const snap = c.snap;
+    const s = radarSettings();
+    const ff = ffOf(c.id);
     const scored = Core.mugScore({
       state: snap && snap.state,
       activity: snap && snap.activity,
@@ -1024,10 +1276,24 @@
       level: snap && snap.level,
       saleValue: c.saleValue,
       detectedAt: c.detectedAt,
-    }, now, maxLevel);
+      clothing: !!(snap && snap.clothing),
+      fairFight: ff && ff.fair_fight,
+    }, now, maxLevel, { hideClothing: s.hideClothing, maxFF: s.maxFF });
+    const settings = getSettings();
+    const payout = (Number(c.saleValue) || 0) > 0
+      ? Core.mugEstimate({
+        cash: c.saleValue, merits: settings.merits, plunder: settings.plunder, other: 0,
+        clothing: !!(snap && snap.clothing),
+      })
+      : null;
     return Object.assign({}, c, scored, {
       name: (snap && snap.name) || c.name || ('Player ' + c.id),
       level: snap && snap.level,
+      clothing: !!(snap && snap.clothing),
+      fairFight: ff && ff.fair_fight,
+      bsHuman: ff && ff.bs_estimate_human,
+      payout,
+      protection: protectionOf(c.id, now),
     });
   }
 
@@ -1064,7 +1330,10 @@
     const s = radarSettings();
     if (!s.alerts || c.alerted) return;
     const scored = scoredCandidate(c, now, s.maxLevel);
-    if (!c.snap || !Core.radarAlertWorthy({ state: c.snap.state, saleValue: c.saleValue }, scored, s.minSale)) return;
+    const prot = protectionOf(c.id, now);
+    if (!c.snap || !Core.radarAlertWorthy({
+      state: c.snap.state, saleValue: c.saleValue, clothing: !!c.snap.clothing, fairFight: scored.fairFight,
+    }, scored, s.minSale, { hideClothing: s.hideClothing, maxFF: s.maxFF, protectionActive: prot.active })) return;
     c.alerted = true;
     const status = c.snap.state === 'Okay'
       ? (c.snap.activity || 'Okay')
@@ -1081,7 +1350,7 @@
     try {
       await syncClock(false);
       const data = await callTorn('/user/' + encodeURIComponent(id) + '/profile?striptags=true');
-      const next = Core.toSnapshot(data, id, tornNow());
+      const next = await enrichSnapshot(id, data);
       if (!next) return;
       const snaps = getSnaps();
       if (getTargets().some((t) => t.id === id)) {
@@ -1224,6 +1493,200 @@
     if (s.weav3r && localSec() - radar.lastWeav3r >= s.pollSec) pollWeav3r(false);
     if (s.exchange && localSec() - radar.lastExchange >= Core.RADAR.exchangeSec) pollExchange(false);
     if (!drawer.hidden && currentTab === 'radar') renderRadar();
+    queueFfLookup();
+  }
+
+  // =====================================================================
+  // FFSCOUTER: optional Fair Fight and battle-stat estimates, cached ~30 minutes
+  // =====================================================================
+  const ffState = { busy: false, pending: new Set(), note: '' };
+
+  function queueFfLookup(ids) {
+    if (!ffKey()) return;
+    const now = localSec();
+    const cache = getFfCache();
+    const want = ids && ids.length ? ids : getTargets().map((t) => t.id)
+      .concat(radar.feed.map((c) => c.id))
+      .concat(rrState.games.map((g) => g.id));
+    want.forEach((id) => {
+      const pid = Core.parseTargetId(id);
+      if (!pid) return;
+      if (Core.ffCacheFresh(cache[pid], now)) return;
+      ffState.pending.add(pid);
+    });
+    drainFfLookup();
+  }
+
+  async function drainFfLookup() {
+    if (ffState.busy || !ffKey() || document.hidden) return;
+    const ids = [...ffState.pending].slice(0, 50);
+    if (!ids.length) return;
+    ffState.busy = true;
+    ids.forEach((id) => ffState.pending.delete(id));
+    const key = ffKey();
+    try {
+      const url = 'https://ffscouter.com/api/v1/get-stats?key=' + encodeURIComponent(key)
+        + '&targets=' + ids.map(encodeURIComponent).join(',');
+      const res = await httpGet(url, { Accept: 'application/json' });
+      let data = null;
+      try { data = JSON.parse(res.text); } catch (e) { data = null; }
+      const parsed = Core.parseFfStats(data);
+      const cache = getFfCache();
+      const now = localSec();
+      ids.forEach((id) => {
+        const row = parsed.byId[id];
+        cache[id] = {
+          player_id: id,
+          fair_fight: row ? row.fair_fight : null,
+          bs_estimate: row ? row.bs_estimate : null,
+          bs_estimate_human: row ? row.bs_estimate_human : '',
+          last_updated: row ? row.last_updated : 0,
+          fetchedAt: now,
+          missing: !row,
+        };
+      });
+      store.set('ffcache', cache);
+      ffState.note = parsed.ok ? '' : (parsed.error || 'FFScouter did not return stats.');
+    } catch (e) {
+      ffState.note = 'Could not reach FFScouter.';
+    } finally {
+      ffState.busy = false;
+      renderTargets();
+      renderRadar();
+      renderRr();
+      if (ffState.pending.size) drainFfLookup();
+    }
+  }
+
+  // =====================================================================
+  // RUSSIAN ROULETTE: read open games already on the page, never fetch Torn HTML
+  // =====================================================================
+  const onRrPage = /russianRoulette/i.test(window.location.href);
+  const rrState = { games: [], observer: null, timer: 0, primed: false };
+
+  function readRrRows() {
+    if (!onRrPage) return [];
+    const rows = [];
+    let nodes = document.querySelectorAll('[class*="topSection"]');
+    if (!nodes.length) nodes = document.querySelectorAll('[class*="gameRow"], [class*="betBlock"]');
+    [...nodes].forEach((node) => {
+      const row = node.closest('[class*="topSection"], [class*="gameRow"], li, tr') || node;
+      if (row.closest && row.closest('#mugdesk-host')) return;
+      const link = row.querySelector && row.querySelector('a[href*="profiles.php?XID="], a[href*="XID="]');
+      if (!link) return;
+      const id = Core.parseTargetId(link.href);
+      if (!id) return;
+      const betNode = row.querySelector('[class*="betBlock"], [class*="bet"]');
+      const betText = betNode ? betNode.textContent : '';
+      const money = Core.firstPrice(betText) || Core.parseMoney(String(betText || '').replace(/[^0-9.,kmbt$]/gi, ''));
+      rows.push({ id, name: Core.cleanText(link.textContent, 40), bet: money || 0 });
+    });
+    return Core.parseRrGames(rows);
+  }
+
+  function watchRrGame(game) {
+    const watched = getRrWatch();
+    if (watched.some((g) => g.key === game.key)) return;
+    watched.push({ key: game.key, id: game.id, name: game.name, bet: game.bet, seen: true, alerted: false, at: tornNow() });
+    store.set('rrwatch', watched);
+    const added = addTarget(game.id, 'RR ' + (game.bet ? Core.formatShort(game.bet) : 'game'), 'RR');
+    say(added.ok ? 'Watching that RR game.' : added.message, !added.ok && added.message.indexOf('already') === -1);
+    renderRr();
+    renderTargets();
+  }
+
+  function scanRr() {
+    if (!onRrPage || document.hidden) return;
+    const games = readRrRows();
+    const live = new Set(games.map((g) => g.key));
+    const watched = getRrWatch();
+    let changed = false;
+    watched.forEach((g) => {
+      if (live.has(g.key)) {
+        if (!g.seen) { g.seen = true; changed = true; }
+      }
+    });
+    if (games.length) rrState.primed = true;
+    rrState.games = games;
+    if (rrState.primed) Core.finishedRrGames(watched, live).forEach((g) => {
+      g.alerted = true;
+      changed = true;
+      const text = (g.name || ('Player ' + g.id)) + ' [' + g.id + '] RR game finished'
+        + (g.bet ? ' · ' + Core.formatShort(g.bet) : '');
+      addAlert(g.id, text, 0);
+    });
+    if (changed) store.set('rrwatch', watched.filter((g) => !g.alerted || live.has(g.key)));
+    queueFfLookup(games.map((g) => g.id));
+    renderRr();
+    paintRrButtons();
+  }
+
+  function paintRrButtons() {
+    if (!onRrPage) return;
+    document.querySelectorAll('[class*="topSection"]').forEach((row) => {
+      const link = row.querySelector('a[href*="XID="]');
+      const id = link ? Core.parseTargetId(link.href) : null;
+      if (!id) return;
+      let btn = row.querySelector('.mugdesk-rr-watch');
+      if (!btn) {
+        btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'mugdesk-rr-watch';
+        btn.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const game = rrState.games.find((g) => g.id === id) || { id, name: Core.cleanText(link.textContent, 40), bet: 0, key: Core.rrGameKey({ id, bet: 0 }) };
+          watchRrGame(game);
+        });
+        row.append(btn);
+      }
+      const watched = getRrWatch().some((g) => g.id === id);
+      btn.disabled = watched;
+      btn.textContent = watched ? 'Watching RR' : 'Watch RR';
+    });
+  }
+
+  function startRrWatch() {
+    if (!onRrPage) return;
+    scanRr();
+    if (rrState.observer) rrState.observer.disconnect();
+    rrState.observer = new MutationObserver(() => {
+      clearTimeout(rrState.timer);
+      rrState.timer = setTimeout(scanRr, 250);
+    });
+    rrState.observer.observe(document.body, { childList: true, subtree: true });
+  }
+
+  async function importMuggers() {
+    if (!apiKey()) { say('Save an API key in Settings first.', true); return; }
+    say('Reading your recent incoming attacks...');
+    try {
+      const data = await callTorn('/user/attacks?filters=incoming&limit=50', {
+        soft: true,
+        softMessage: 'Import Muggers needs a Limited API key that can read attacks.',
+      });
+      let myId = '';
+      try {
+        const me = await callTorn('/user/profile?striptags=true', { soft: true });
+        myId = me && me.profile && me.profile.id ? String(me.profile.id) : '';
+      } catch (e) { /* incoming filter is enough */ }
+      const muggers = Core.incomingMuggers(data, myId);
+      if (!muggers.length) { say('No recent incoming mugs found.'); return; }
+      let added = 0;
+      let skipped = 0;
+      muggers.forEach((m) => {
+        const result = addTarget(m.id, 'Mugged you', 'Other');
+        if (result.ok) added++;
+        else skipped++;
+      });
+      say(added
+        ? 'Added ' + added + ' mugger' + (added === 1 ? '' : 's') + ' to the watchlist.'
+          + (skipped ? ' ' + skipped + ' already watched or the list is full.' : '')
+        : 'Those muggers are already on the watchlist, or the list is full.');
+      renderTargets();
+    } catch (e) {
+      say(e instanceof ApiProblem ? e.message : 'Could not import muggers.', true);
+    }
   }
 
   // =====================================================================
@@ -1381,6 +1844,14 @@
   .score.med { background: var(--raised); color: var(--brass); border: 1px solid var(--line); }
   .score.low { color: var(--quiet); border: 1px solid var(--line); }
   .radar-row .who { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; }
+  .flags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+  .flag { font-size: 12px; font-weight: 700; padding: 2px 6px; border-radius: 4px; letter-spacing: .02em; }
+  .flag.safe { background: #1f4d3a; color: var(--mint); }
+  .flag.mid { background: #4a3b12; color: var(--brass); }
+  .flag.hot { background: #4a2428; color: var(--rose); }
+  .flag.clothing { background: #4a2428; color: var(--rose); }
+  .flag.prot { border: 1px solid var(--line); color: var(--quiet); font-weight: 650; }
+  .rr-list { margin: 8px 0 12px; }
 
   /* Alerts sit at the bottom, away from Torn's header and menu. Taps pass through all but their buttons. */
   .notices { flex: none; display: grid; gap: 6px; padding: 8px; justify-items: center; }
@@ -1719,6 +2190,10 @@
   }
 
   const refreshButton = h('button', { type: 'button', onclick: () => { retryNow(); refreshAll(); } }, 'Check all now');
+  const importButton = h('button', { type: 'button', onclick: () => { retryNow(); importMuggers(); } }, 'Import Muggers');
+  const rrBox = h('div', { class: 'rr-list', hidden: true });
+  const rrList = h('ul');
+  rrBox.append(h('p', { class: 'note' }, 'Open Russian Roulette games on this page. Watch RR alerts you when a watched game leaves the table.'), rrList);
   const intervalSelect = h('select', {
     'aria-label': 'Check targets automatically',
     onchange: () => {
@@ -1730,8 +2205,8 @@
   const emptyTargets = h('p', { class: 'note' }, 'No targets yet. Add someone you spotted at Russian Roulette, a poker table or the Item Market, and their status and hospital timer show here.');
   const targetList = h('ul');
   panes.targets = h('div', null,
-    h('div', { class: 'bar' }, newButton, refreshButton, h('label', null, 'Auto', intervalSelect)),
-    adding, emptyTargets, targetList);
+    h('div', { class: 'bar' }, newButton, refreshButton, importButton, h('label', null, 'Auto', intervalSelect)),
+    adding, rrBox, emptyTargets, targetList);
 
   // Rows are kept and updated in place, in a fixed order, so a tap never lands on a different player.
   const rows = new Map();
@@ -1740,14 +2215,16 @@
       name: h('a', { href: Core.profileUrl(t.id) }), sub: h('span'), clock: h('div', { class: 'clock' }),
       state: h('div', { class: 'state' }), label: h('b'), detail: h('small'), memo: h('div', { class: 'memo' }),
       attack: h('a', { class: 'btn', href: Core.attackUrl(t.id) }, 'Attack'),
+      flags: h('div', { class: 'flags' }),
     };
     r.state.append(r.label, ' ', r.detail);
     r.node = h('li', { class: 'target' },
       h('div', { class: 'head' }, h('div', { class: 'who' }, r.name, ' ', r.sub), r.clock),
-      r.state, r.memo,
+      r.state, r.flags, r.memo,
       h('div', { class: 'acts' }, r.attack,
         h('a', { class: 'btn', href: Core.profileUrl(t.id) }, 'Profile'),
         h('button', { type: 'button', onclick: () => startLog(t.id) }, 'Log mug'),
+        h('button', { type: 'button', onclick: () => { markMugged(t.id); say('Mug protection started for 12 hours.'); renderTargets(); renderRadar(); } }, 'Mugged'),
         h('button', { type: 'button', class: 'plain', onclick: () => removeTarget(t.id) }, 'Remove')));
     return r;
   }
@@ -1801,6 +2278,19 @@
       renderRadar();
     },
   });
+  const radarHideClothing = h('input', { type: 'checkbox', onchange: () => {
+    setSetting('hideClothing', radarHideClothing.checked, radarHideClothing.checked ? 'Radar hides Clothing Store workers.' : 'Radar shows Clothing Store workers with a warning.');
+    renderRadar();
+  } });
+  const radarMaxFF = h('input', {
+    type: 'number', inputmode: 'decimal', min: 0, max: 10, step: 0.1,
+    onchange: () => {
+      const v = Core.clamp(radarMaxFF.value, 0, 10, 0);
+      setSetting('maxFF', v, v ? 'Radar ignores Fair Fight above ' + v + '.' : 'Radar has no Fair Fight cap.');
+      radarMaxFF.value = String(v);
+      renderRadar();
+    },
+  });
   const radarItems = h('input', {
     type: 'text', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false',
     onchange: () => {
@@ -1821,9 +2311,11 @@
     h('label', { class: 'check' }, radarWeav3r, 'Weav3r Sales'),
     h('label', { class: 'check' }, radarExchange, 'Torn Exchange Traders'),
     h('label', { class: 'check' }, radarAlerts, 'Alert Sound/Toast'),
+    h('label', { class: 'check' }, radarHideClothing, 'Hide Clothing Store'),
     h('div', { class: 'grid' },
       h('label', { class: 'field' }, 'Min Sale ($)', radarMinSale),
       h('label', { class: 'field' }, 'Max Level (0 = any)', radarMaxLevel),
+      h('label', { class: 'field' }, 'Max Fair Fight (0 = off)', radarMaxFF),
       h('label', { class: 'field wide' }, 'Item IDs', radarItems),
       radarScan),
     radarState, radarEmpty, radarList,
@@ -1836,6 +2328,7 @@
       sub: h('span'),
       badge: h('span', { class: 'score' }),
       summary: h('div', { class: 'memo' }),
+      flags: h('div', { class: 'flags' }),
       state: h('div', { class: 'state' }),
       label: h('b'),
       detail: h('small'),
@@ -1845,9 +2338,10 @@
     r.state.append(r.label, ' ', r.detail);
     r.node = h('li', { class: 'target radar-row' },
       h('div', { class: 'head' }, h('div', { class: 'who' }, r.name, ' ', r.sub, r.badge)),
-      r.summary, r.state,
+      r.summary, r.flags, r.state,
       h('div', { class: 'acts' }, r.attack,
         h('a', { class: 'btn', href: Core.profileUrl(id) }, 'Profile'),
+        h('button', { type: 'button', onclick: () => { markMugged(id); say('Mug protection started for 12 hours.'); renderRadar(); renderTargets(); } }, 'Mugged'),
         r.watch));
     return r;
   }
@@ -1868,8 +2362,10 @@
     radarWeav3r.checked = s.weav3r;
     radarExchange.checked = s.exchange;
     radarAlerts.checked = s.alerts;
+    radarHideClothing.checked = s.hideClothing;
     if (shadow.activeElement !== radarMinSale) radarMinSale.value = Core.formatMoney(s.minSale);
     if (shadow.activeElement !== radarMaxLevel) radarMaxLevel.value = String(s.maxLevel);
+    if (shadow.activeElement !== radarMaxFF) radarMaxFF.value = String(s.maxFF);
     if (shadow.activeElement !== radarItems) radarItems.value = settings.radarItems || Core.RADAR.defaultItems.join(', ');
     radarScan.disabled = radar.scanning;
     setText(radarScan, radar.scanning ? 'Scanning...' : 'Scan Now');
@@ -1879,6 +2375,7 @@
     const now = tornNow();
     const rows = radar.feed
       .map((c) => scoredCandidate(c, now, s.maxLevel))
+      .filter((c) => !(s.hideClothing && c.clothing) && !(s.maxFF > 0 && c.fairFight != null && c.fairFight > s.maxFF))
       .sort((a, b) => (b.score - a.score) || (b.detectedAt - a.detectedAt));
     const ids = rows.map((c) => c.id);
     [...radarRows.keys()].filter((id) => !ids.includes(id)).forEach((id) => { radarRows.get(id).node.remove(); radarRows.delete(id); });
@@ -1890,6 +2387,46 @@
     radarEmpty.hidden = rows.length > 0;
   }
 
+  function fillFlags(node, id, snap, extra, now) {
+    const flags = [];
+    const ff = extra && extra.fairFight != null ? extra : ffOf(id);
+    const fair = ff && (ff.fairFight != null ? ff.fairFight : ff.fair_fight);
+    const human = extra && extra.bsHuman ? extra.bsHuman : (ff && ff.bs_estimate_human);
+    const tier = Core.ffTier(fair);
+    if (tier) flags.push(h('span', { class: 'flag ' + tier }, 'FF ' + Number(fair).toFixed(2)));
+    if (human) flags.push(h('span', { class: 'flag' }, human));
+    if ((snap && snap.clothing) || (extra && extra.clothing)) flags.push(h('span', { class: 'flag clothing' }, 'CLOTHING (-75%)'));
+    const prot = extra && extra.protection ? extra.protection : protectionOf(id, now);
+    if (prot && prot.active) flags.push(h('span', { class: 'flag prot' }, Core.formatProtBadge(prot)));
+    node.replaceChildren(...flags);
+    node.hidden = !flags.length;
+  }
+
+  function renderRr() {
+    if (!rrBox) return;
+    rrBox.hidden = !onRrPage;
+    if (!onRrPage || drawer.hidden || currentTab !== 'targets') return;
+    const now = tornNow();
+    const watched = new Set(getRrWatch().map((g) => g.key));
+    rrList.replaceChildren(...rrState.games.map((g) => {
+      const snap = getSnaps()[g.id];
+      const ff = ffOf(g.id);
+      const bits = [g.name + ' [' + g.id + ']'];
+      if (g.bet) bits.push(Core.formatShort(g.bet));
+      if (ff && ff.fair_fight != null) bits.push('FF ' + Number(ff.fair_fight).toFixed(2));
+      if (snap) bits.push(Core.statusLabel(snap));
+      return h('li', { class: 'target' },
+        h('div', { class: 'who' }, bits.join(' · ')),
+        h('div', { class: 'acts' },
+          h('a', { class: 'btn', href: Core.attackUrl(g.id) }, 'Attack'),
+          h('button', {
+            type: 'button', disabled: watched.has(g.key),
+            onclick: () => watchRrGame(g),
+          }, watched.has(g.key) ? 'Watching RR' : 'Watch RR')));
+    }));
+    if (!rrState.games.length) rrList.replaceChildren(h('li', { class: 'note' }, 'No open RR games found on this page yet.'));
+  }
+
   function updateRadarRow(r, c, now) {
     const snap = c.snap;
     const left = Core.secondsLeft(snap, now);
@@ -1897,7 +2434,9 @@
     setText(r.sub, '[' + c.id + ']' + (c.level ? ' level ' + c.level : ''));
     setText(r.badge, c.tier + ' ' + c.score);
     r.badge.className = 'score ' + String(c.tier || 'LOW').toLowerCase();
-    setText(r.summary, c.summary || '');
+    const payout = c.payout ? ' · ' + Core.formatMugRange(c.payout) : '';
+    setText(r.summary, (c.summary || '') + payout);
+    fillFlags(r.flags, c.id, snap, c, now);
     const free = !!snap && snap.state === 'Okay';
     r.state.className = 'state ' + (free ? 'free' : snap ? 'held' : '');
     if (!snap) {
@@ -1950,7 +2489,8 @@
       setText(r.detail, parts.filter(Boolean).join(', '));
     }
     setText(r.memo, t.note ? t.source + ': ' + t.note : t.source === 'Other' ? '' : t.source);
-    r.attack.classList.toggle('strong', free || (left !== null && left <= Core.LIMITS.exitWarnSec && snap.state === 'Hospital'));
+    fillFlags(r.flags, t.id, snap, null, now);
+    r.attack.classList.toggle('strong', free || (left !== null && left <= Core.LIMITS.exitWarnSec && snap && snap.state === 'Hospital'));
   }
 
   function renderPill() {
@@ -1983,7 +2523,7 @@
       h('label', { class: 'field' }, 'Energy per mug', calc.energy),
       h('label', { class: 'check wide' }, calc.clothing, 'Target works at a 7-star Clothing Store (75% less)')),
     h('div', { class: 'yield', role: 'status' }, calc.result, calc.detail),
-    h('p', { class: 'note' }, 'Base take is 5% to 10% of cash on hand, and low rolls are more common. Merits and Plunder add together; other bonuses are added the same way, which is an assumption. Plunder counts only if that weapon lands the final hit. If the target was mugged in the last 12 hours, expect less.'));
+    h('p', { class: 'note' }, 'Mug 2.0 take is 5% to 10% of cash on hand, times 1 + 5% per Masterful Looting merit + Plunder. Clothing Store Secret Pockets cuts the take to 25%. Low rolls are more common. If the target was mugged in the last 12 hours, expect less.'));
 
   function renderCalc(save) {
     const bonus = {
@@ -2031,9 +2571,12 @@
         const log = getLog();
         if (log.length >= Core.LIMITS.maxLog) { say('The log is full at ' + Core.LIMITS.maxLog + ' mugs. Delete some old ones first.', true); return; }
         if (!store.set('log', [made.entry].concat(log))) { say('This device would not save the mug. Its storage may be full.', true); return; }
+        if (made.entry.targetId) markMugged(made.entry.targetId, made.entry.at);
         logTarget.value = ''; logAmount.value = '';
         say('Logged ' + Core.formatMoney(made.entry.amount) + '.');
         renderLog();
+        renderTargets();
+        renderRadar();
       },
     },
     h('label', { class: 'field' }, 'Target', logTarget),
@@ -2093,6 +2636,22 @@
   const keyInput = h('input', { type: 'password', autocomplete: 'off', placeholder: '16-character key', maxlength: 32 });
   const keyState = h('p', { class: 'note', role: 'status' });
   const forgetKey = h('button', { type: 'button', onclick: () => { store.del('key'); store.del('pause'); say('Key removed from this device.'); renderSettings(); } }, 'Remove key');
+  const ffKeyInput = h('input', { type: 'password', autocomplete: 'off', placeholder: 'FFScouter key', maxlength: 32 });
+  const ffKeyState = h('p', { class: 'note', role: 'status' });
+  const forgetFfKey = h('button', { type: 'button', onclick: () => { store.del('ffKey'); store.del('ffcache'); say('FFScouter key removed from this device.'); renderSettings(); } }, 'Remove FFScouter key');
+  const settingsHideClothing = h('input', { type: 'checkbox', onchange: () => {
+    setSetting('hideClothing', settingsHideClothing.checked, settingsHideClothing.checked ? 'Clothing Store workers are hidden on Radar.' : 'Clothing Store workers stay visible with a warning.');
+    renderSettings(); renderRadar();
+  } });
+  const settingsMaxFF = h('input', {
+    type: 'number', inputmode: 'decimal', min: 0, max: 10, step: 0.1,
+    onchange: () => {
+      const v = Core.clamp(settingsMaxFF.value, 0, 10, 0);
+      setSetting('maxFF', v, v ? 'Radar ignores Fair Fight above ' + v + '.' : 'Radar has no Fair Fight cap.');
+      settingsMaxFF.value = String(v);
+      renderRadar();
+    },
+  });
   const checkSetting = (name, label, after) => {
     const box = h('input', { type: 'checkbox', onchange: () => { setSetting(name, box.checked); renderSettings(); if (after) after(); } });
     return { box, node: h('label', { class: 'check' }, box, label), name };
@@ -2141,7 +2700,27 @@
       term('Data sharing', 'Nobody'),
       term('Purpose of use', 'Competitive advantage: status and hospital timers of players you add, plus Radar sale and trader alerts'),
       term('Key storage and sharing', 'Stored on this device, sent to api.torn.com and, when Torn Exchange Radar is on, to tornexchange.com'),
-      term('Key access level', 'Public: user profile, user timestamp'))),
+      term('Key access level', 'Public: profile, job, timestamp. Limited: Import Muggers reads your attacks'))),
+    h('form', {
+      class: 'grid',
+      onsubmit: (e) => {
+        e.preventDefault();
+        const key = ffKeyInput.value.trim();
+        if (!/^[A-Za-z0-9]{8,32}$/.test(key)) { say('Enter the FFScouter API key.', true); return; }
+        ffKeyInput.value = '';
+        if (!store.set('ffKey', key)) { say('This device would not save the FFScouter key. Its storage may be full.', true); return; }
+        say('FFScouter key saved on this device.');
+        queueFfLookup();
+        renderSettings();
+      },
+    },
+    h('label', { class: 'field wide' }, 'FFScouter API key (optional)', ffKeyInput),
+    h('button', { type: 'submit', class: 'strong' }, 'Save FFScouter key'), forgetFfKey),
+    ffKeyState,
+    h('label', { class: 'check' }, settingsHideClothing, 'Hide Clothing Store'),
+    h('label', { class: 'field' }, 'Max Fair Fight (0 = off)', settingsMaxFF),
+    h('button', { type: 'button', onclick: () => { retryNow(); importMuggers(); } }, 'Import Muggers'),
+    h('p', { class: 'note' }, 'FFScouter is optional. The key is stored on this device and sent only to ffscouter.com. Import Muggers needs a Limited Torn key.'),
     h('h3', null, 'Alerts'), soundCheck.node, activityCheck.node,
     h('button', {
       type: 'button',
@@ -2155,14 +2734,18 @@
     h('h3', null, 'Item Market'), marketCheck.node, watchAllCheck.node,
     h('label', { class: 'field' }, 'Highlight listings worth at least', thresholdInput),
     marketState,
-    h('p', { class: 'note' }, 'Mug Desk ' + Core.VERSION + '. Uses up to ' + Core.LIMITS.callsPerMinute + ' of your 100 API calls per minute on each device. Other scripts on your account count toward the same 100. Radar reads Weav3r without a key and Torn Exchange with your key.'));
+    h('p', { class: 'note' }, 'Mug Desk ' + Core.VERSION + '. Uses up to ' + Core.LIMITS.callsPerMinute + ' of your 100 API calls per minute on each device. Other scripts on your account count toward the same 100. Radar reads Weav3r without a key and Torn Exchange with your key. FFScouter lookups are cached for 30 minutes.'));
 
   function renderSettings() {
     const s = getSettings();
     checks.forEach((c) => { c.box.checked = !!s[c.name]; });
     if (shadow.activeElement !== thresholdInput) thresholdInput.value = Core.formatMoney(s.threshold);
+    settingsHideClothing.checked = s.hideClothing !== false;
+    if (shadow.activeElement !== settingsMaxFF) settingsMaxFF.value = String(Core.clamp(s.maxFF, 0, 10, 0));
     const own = !!store.get('key', '');
     forgetKey.disabled = !own;
+    forgetFfKey.disabled = !ffKey();
+    setText(ffKeyState, ffKey() ? 'An FFScouter key is saved on this device.' : 'No FFScouter key saved. Fair Fight badges stay hidden until you add one.');
     const pause = getPause();
     setText(keyState, !apiKey() ? 'No key saved yet. In Torn, open Settings, then API Keys, and create a Public key.'
       : pause.stopped ? pause.message
@@ -2193,6 +2776,11 @@
   .mugdesk-strip button:disabled { opacity: .7; cursor: default; }
   .mugdesk-strip button:focus-visible { outline: 2px solid #f0f4f5; outline-offset: 1px; }
   [data-mugdesk-high] { outline: 2px solid #e9b949 !important; outline-offset: -2px; }`;
+  const RR_CSS = `
+  .mugdesk-rr-watch { font: 13px/1.3 system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; min-height: 36px;
+    padding: 0 10px; margin: 4px 8px; border: 1px solid #e9b949; border-radius: 6px; background: #22303b; color: #e9b949;
+    cursor: pointer; touch-action: manipulation; }
+  .mugdesk-rr-watch:disabled { opacity: .7; cursor: default; }`;
 
   // Text with a space between separate pieces, so "$950" beside "120" is never read as 950120.
   function spacedText(node) {
@@ -2335,12 +2923,15 @@
   body.append(...TABS.map(([id]) => panes[id]));
   document.body.append(host);
   if (onMarketPage) document.head.append(h('style', null, MARKET_CSS));
+  if (onRrPage) document.head.append(h('style', null, RR_CSS));
   placePill();
   const saved = getSettings();
   calc.plunder.value = saved.plunder; calc.merits.value = saved.merits; calc.other.value = saved.other;
   renderCalc(false);
   renderPill();
   refreshMarket();
+  startRrWatch();
+  queueFfLookup();
 
   fitScreen();
   window.addEventListener('resize', () => { placePill(); fitScreen(); });
@@ -2349,11 +2940,12 @@
   ['pointerup', 'touchend', 'keydown'].forEach((type) => document.addEventListener(type, unlockAudio, { capture: true, passive: true }));
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !drawer.hidden) toggleDrawer(false); });
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) { if (observer) observer.disconnect(); refreshMarket(); startTicker(); return; }
+    if (document.hidden) { if (observer) observer.disconnect(); if (rrState.observer) rrState.observer.disconnect(); refreshMarket(); startTicker(); return; }
     stopTicker();
     placeAgain(); // what matters most may have changed while you were away
     tick();
     refreshMarket();
+    startRrWatch();
     if (!drawer.hidden && currentTab === 'log') renderLog();
   });
   function tick() {
@@ -2363,10 +2955,12 @@
     if (document.hidden) return;
     autoCheck();
     radarTick();
+    if (onRrPage) scanRr();
     tickAlerts();
     renderPill();
     renderTargets();
     if (!drawer.hidden && currentTab === 'radar') renderRadar();
+    if (!drawer.hidden && currentTab === 'targets') renderRr();
     if (!drawer.hidden && currentTab === 'log' && logDay !== Core.dayStart(tornNow())) renderLog();
   }
   if (store.full) say(FULL_MESSAGE, true);
