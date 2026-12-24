@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Mug Desk
 // @namespace    mug-desk
-// @version      1.0.0
+// @version      1.1.0
 // @description  Personal mugging helper for Torn: a small target watchlist with hospital countdowns, an Item Market highlighter, a mug yield calculator and a profit log. Uses only your own API key. Never attacks or clicks for you.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/ogchigs/torn-scripts/main/mug-desk.user.js
@@ -14,13 +14,16 @@
 // @grant        GM_deleteValue
 // @grant        GM_xmlhttpRequest
 // @connect      api.torn.com
+// @connect      weav3r.dev
+// @connect      tornexchange.com
 // ==/UserScript==
 
 // Compliance notes
-//   * Talks to api.torn.com only, read-only, with your own key. No request is ever made to a Torn
-//     game page or to any third-party site, and nothing is read from Torn's live data feeds.
-//   * Endpoints: /v2/user/{id}/profile for players you added, /v2/user/timestamp for the clock.
-//     Both need only a Public key.
+//   * Talks to api.torn.com, read-only, with your own key. Radar may also read public Weav3r bazaar
+//     listings (no key) and Torn Exchange active traders (your key). No request is ever made to a
+//     Torn game page, and nothing is read from Torn's live data feeds.
+//   * Endpoints: /v2/user/{id}/profile for players you added or Radar found, /v2/user/timestamp
+//     for the clock. Both need only a Public key.
 //   * At most 40 calls in any 60 seconds per device (Torn allows 100), shared between open tabs.
 //     Automatic checks are off until you turn them on, and pause while the tab is hidden.
 //   * The Item Market helper only marks up listings on the page you are looking at. It stops when
@@ -36,7 +39,7 @@
   // CORE: pure logic, no browser access (tested in Node)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.0.0';
+    const VERSION = '1.1.0';
     const LIMITS = {
       callsPerMinute: 40,
       windowMs: 60000,
@@ -342,11 +345,199 @@
       try { return cleanText(decodeURIComponent(m[1].replace(/\+/g, ' ')), 40); } catch (e) { return ''; }
     }
 
+    const RADAR = {
+      defaultItems: [206, 367, 366, 370, 283, 818],
+      itemNames: {
+        206: 'Xanax',
+        367: 'Feathery Hotel Coupon',
+        366: 'Erotic DVD',
+        370: 'Drug Pack',
+        283: 'Donator Pack',
+        818: 'Six Pack of Energy Drink',
+      },
+      weav3rSec: 15,
+      exchangeSec: 75,
+      minSale: 5000000,
+      cooldownSec: 90,
+      feedTtlSec: 1200,
+      hospitalWatchSec: 300,
+    };
+    const BLOCKED_STATES = ['Traveling', 'Jail', 'Federal', 'Fallen', 'Abroad'];
+
+    function parseItemIds(text) {
+      const seen = new Set();
+      const out = [];
+      String(text == null ? '' : text).split(/[^\d]+/).forEach((part) => {
+        const n = Number(part);
+        if (!part || !Number.isInteger(n) || n <= 0 || n > 999999 || seen.has(n)) return;
+        seen.add(n);
+        out.push(n);
+      });
+      return out.length ? out : RADAR.defaultItems.slice();
+    }
+
+    function itemLabel(id, fallback) {
+      return RADAR.itemNames[id] || cleanText(fallback, 40) || ('item ' + id);
+    }
+
+    function normalizeListing(raw) {
+      if (!raw || typeof raw !== 'object') return null;
+      const id = raw.id != null && raw.id !== '' ? String(raw.id) : '';
+      const playerId = parseTargetId(raw.player_id);
+      if (!id && !playerId) return null;
+      const quantity = Number(raw.quantity);
+      const price = Number(raw.price);
+      const total = Number(raw.total_value);
+      const qty = Number.isFinite(quantity) ? quantity : 0;
+      const unit = Number.isFinite(price) ? price : 0;
+      return {
+        id,
+        playerId: playerId || '',
+        playerName: cleanText(raw.player_name, 40),
+        quantity: qty,
+        price: unit,
+        totalValue: Number.isFinite(total) ? total : Math.round(qty * unit),
+      };
+    }
+
+    function parseWeav3r(data) {
+      if (!data || typeof data !== 'object' || !Array.isArray(data.listings)) return null;
+      return {
+        itemId: Number(data.item_id) || 0,
+        itemName: cleanText(data.item_name, 40),
+        listings: data.listings.map(normalizeListing).filter(Boolean),
+      };
+    }
+
+    // Consecutive Weav3r snapshots: quantity drops are sales, vanished listings at or above minSale
+    // are likely sell-outs. The first snapshot is a baseline and never alerts.
+    function diffBazaar(prevSnap, currSnap, options) {
+      const opts = options || {};
+      const minSale = Number(opts.minSale) || 0;
+      const itemId = (currSnap && currSnap.itemId) || (prevSnap && prevSnap.itemId) || 0;
+      const itemName = itemLabel(itemId, (currSnap && currSnap.itemName) || (prevSnap && prevSnap.itemName));
+      if (opts.baseline || !prevSnap || !currSnap) return { events: [], baseline: true };
+      const prev = prevSnap.listings || [];
+      const curr = currSnap.listings || [];
+      const used = new Set();
+      const currById = new Map();
+      curr.forEach((listing, i) => { if (listing.id) currById.set(listing.id, i); });
+      const events = [];
+      prev.forEach((before) => {
+        let idx = before.id && currById.has(before.id) ? currById.get(before.id) : -1;
+        if (idx >= 0 && used.has(idx)) idx = -1;
+        if (idx < 0 && before.playerId && (!before.id || curr.every((l) => !l.id))) {
+          idx = curr.findIndex((listing, i) => !used.has(i) && listing.playerId === before.playerId);
+        }
+        if (idx >= 0) {
+          used.add(idx);
+          const after = curr[idx];
+          if (before.quantity > after.quantity && before.playerId) {
+            const deltaQty = before.quantity - after.quantity;
+            const value = Math.round(deltaQty * before.price);
+            if (value >= minSale) {
+              events.push({
+                kind: 'sale',
+                playerId: before.playerId,
+                playerName: after.playerName || before.playerName,
+                itemId, itemName, deltaQty, value,
+                summary: 'Sold ' + deltaQty.toLocaleString('en-US') + 'x ' + itemName + ' (~' + formatShort(value) + ')',
+              });
+            }
+          }
+        } else if (before.playerId && before.totalValue >= minSale) {
+          events.push({
+            kind: 'sellout',
+            playerId: before.playerId,
+            playerName: before.playerName,
+            itemId, itemName,
+            deltaQty: before.quantity,
+            value: before.totalValue,
+            summary: 'Likely sold out ' + itemName + ' (~' + formatShort(before.totalValue) + ')',
+          });
+        }
+      });
+      return { events, baseline: false };
+    }
+
+    function parseActiveTraders(data) {
+      if (!data || data.status !== 'success' || !data.data || !Array.isArray(data.data.ids)) return null;
+      const ids = [];
+      const seen = new Set();
+      data.data.ids.forEach((raw) => {
+        const id = parseTargetId(raw);
+        if (!id || seen.has(id)) return;
+        seen.add(id);
+        ids.push(id);
+      });
+      return ids;
+    }
+
+    function diffTraders(prevIds, currIds, baseline) {
+      const curr = Array.isArray(currIds) ? currIds.slice() : [];
+      if (baseline || !Array.isArray(prevIds)) return { newcomers: [], ids: curr };
+      const prev = new Set(prevIds);
+      return { newcomers: curr.filter((id) => !prev.has(id)), ids: curr };
+    }
+
+    function mugScore(candidate, now, maxLevel) {
+      const c = candidate || {};
+      const levelCap = Number(maxLevel) || 0;
+      if (levelCap > 0 && isNum(c.level) && c.level > levelCap) {
+        return { score: 0, tier: 'LOW', excluded: true, why: 'Above max level' };
+      }
+      if (BLOCKED_STATES.includes(c.state)) {
+        return { score: 0, tier: 'LOW', excluded: true, why: c.state };
+      }
+      let score = 18;
+      if (c.state === 'Okay') {
+        if (c.activity === 'Offline') score = 84;
+        else if (c.activity === 'Idle') score = 80;
+        else if (c.activity === 'Online') score = 70;
+        else score = 62;
+      } else if (c.state === 'Hospital') {
+        const left = isNum(c.until) && c.until > 0 ? Math.max(0, c.until - now) : 9999;
+        score = left < RADAR.hospitalWatchSec ? 52 + Math.round((1 - left / RADAR.hospitalWatchSec) * 16) : 24;
+      } else if (c.state) {
+        score = 12;
+      }
+      const value = Number(c.saleValue) || 0;
+      if (value >= 100000000) score += 14;
+      else if (value >= 25000000) score += 10;
+      else if (value >= 5000000) score += 5;
+      const age = Math.max(0, now - (Number(c.detectedAt) || now));
+      if (age <= 30) score += 8;
+      else if (age <= 120) score += 4;
+      else if (age > 600) score -= 14;
+      score = Math.max(0, Math.min(100, Math.round(score)));
+      return { score, tier: score >= 70 ? 'HIGH' : score >= 40 ? 'MED' : 'LOW', excluded: false, why: '' };
+    }
+
+    function radarAlertWorthy(candidate, scored, minSale) {
+      if (!scored || scored.excluded) return false;
+      if (scored.tier === 'HIGH') return true;
+      return !!(candidate && candidate.state === 'Okay' && (Number(candidate.saleValue) || 0) >= (Number(minSale) || 0));
+    }
+
+    function looksLikeChallenge(text) {
+      const body = String(text || '');
+      return /^\s*</.test(body) && /cloudflare|cf-challenge|just a moment|attention required|cf-browser-verification/i.test(body);
+    }
+
+    function radarBackoffSec(status, text, failures) {
+      if (Number(status) === 429) return 60;
+      if (looksLikeChallenge(text)) return 90;
+      const n = Math.max(1, Number(failures) || 1);
+      return Math.min(180, 15 * Math.pow(2, n - 1));
+    }
+
     return {
-      VERSION, LIMITS, SOURCES, INTERVALS, MUG, clamp, parseMoney, formatMoney, formatShort, parseTargetId,
+      VERSION, LIMITS, SOURCES, INTERVALS, MUG, RADAR, BLOCKED_STATES, clamp, parseMoney, formatMoney, formatShort, parseTargetId,
       attackUrl, profileUrl, cleanText, toSnapshot, isTimed, secondsLeft, formatCountdown, formatAgo, statusLabel,
       statusLine, exitAlert, releaseText, byMoment, statusChange, dueTargets, rollingWindow, describeApiError, mugEstimate, dayStart, weekStart,
       summarize, groupByDay, makeLogEntry, firstPrice, firstCount, itemNameFromHash,
+      parseItemIds, itemLabel, parseWeav3r, diffBazaar, parseActiveTraders, diffTraders, mugScore, radarAlertWorthy,
+      looksLikeChallenge, radarBackoffSec,
     };
   })();
 
@@ -435,6 +626,9 @@
     interval: 0, sound: true, activityAlerts: true,
     market: true, threshold: 50000000, watchAll: true, usePdaKey: true,
     plunder: 0, merits: 0, other: 0,
+    radar: false, radarWeav3r: true, radarExchange: true, radarAlerts: true,
+    radarMinSale: Core.RADAR.minSale, radarMaxLevel: 0,
+    radarItems: Core.RADAR.defaultItems.join(', '), radarPollSec: Core.RADAR.weav3rSec,
   };
   const asList = (v) => (Array.isArray(v) ? v : []);
   const asMap = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
@@ -749,6 +943,290 @@
   }
 
   // =====================================================================
+  // RADAR: Weav3r bazaar sales and Torn Exchange traders, then a live Torn status check
+  // =====================================================================
+  const radar = {
+    snapshots: {},
+    ready: {},
+    itemIndex: 0,
+    lastWeav3r: 0,
+    lastExchange: 0,
+    traders: null,
+    feed: [],
+    cooldown: {},
+    pending: [],
+    checking: false,
+    backoffUntil: 0,
+    failures: 0,
+    note: '',
+    scanning: false,
+  };
+
+  function radarSettings() {
+    const s = getSettings();
+    return {
+      on: !!s.radar,
+      weav3r: s.radarWeav3r !== false,
+      exchange: s.radarExchange !== false,
+      alerts: s.radarAlerts !== false,
+      minSale: Core.clamp(s.radarMinSale, 0, Number.MAX_SAFE_INTEGER, Core.RADAR.minSale),
+      maxLevel: Math.round(Core.clamp(s.radarMaxLevel, 0, 100, 0)),
+      items: Core.parseItemIds(s.radarItems),
+      pollSec: Core.clamp(s.radarPollSec, 12, 60, Core.RADAR.weav3rSec),
+    };
+  }
+
+  function radarPaused() {
+    return Date.now() < radar.backoffUntil;
+  }
+
+  function radarFail(status, text) {
+    radar.failures += 1;
+    const wait = Core.radarBackoffSec(status, text, radar.failures);
+    radar.backoffUntil = Date.now() + wait * 1000;
+    radar.note = 'Radar paused for ' + wait + 's after a blocked or failed trade-site reply.';
+  }
+
+  function radarOk() {
+    radar.failures = 0;
+    radar.backoffUntil = 0;
+  }
+
+  async function radarGet(url) {
+    const res = await httpGet(url, { Accept: 'application/json' });
+    if (res.status === 429 || res.status >= 500 || Core.looksLikeChallenge(res.text)) {
+      radarFail(res.status, res.text);
+      return { ok: false, status: res.status, text: res.text, data: null };
+    }
+    let data = null;
+    try { data = JSON.parse(res.text); } catch (e) { data = null; }
+    if (!data || res.status >= 400) {
+      radarFail(res.status, res.text);
+      return { ok: false, status: res.status, text: res.text, data: null };
+    }
+    radarOk();
+    return { ok: true, status: res.status, text: res.text, data };
+  }
+
+  function pruneRadar(now) {
+    radar.feed = radar.feed.filter((c) => now - c.detectedAt <= Core.RADAR.feedTtlSec);
+    Object.keys(radar.cooldown).forEach((id) => {
+      if (now - radar.cooldown[id] > Core.RADAR.cooldownSec) delete radar.cooldown[id];
+    });
+  }
+
+  function scoredCandidate(c, now, maxLevel) {
+    const snap = c.snap;
+    const scored = Core.mugScore({
+      state: snap && snap.state,
+      activity: snap && snap.activity,
+      until: snap && snap.until,
+      level: snap && snap.level,
+      saleValue: c.saleValue,
+      detectedAt: c.detectedAt,
+    }, now, maxLevel);
+    return Object.assign({}, c, scored, {
+      name: (snap && snap.name) || c.name || ('Player ' + c.id),
+      level: snap && snap.level,
+    });
+  }
+
+  function rememberRadar(event, now) {
+    const id = String(event.playerId || event.id || '');
+    if (!id) return;
+    if (radar.cooldown[id] && now - radar.cooldown[id] < Core.RADAR.cooldownSec) {
+      const existing = radar.feed.find((c) => c.id === id);
+      if (existing) {
+        existing.saleValue = Math.max(existing.saleValue || 0, event.value || 0);
+        existing.summary = event.summary || existing.summary;
+        existing.detectedAt = now;
+        if (event.playerName) existing.name = event.playerName;
+      }
+      return;
+    }
+    radar.cooldown[id] = now;
+    const prev = radar.feed.find((c) => c.id === id);
+    const next = {
+      id,
+      name: event.playerName || (prev && prev.name) || ('Player ' + id),
+      saleValue: Math.max((prev && prev.saleValue) || 0, event.value || 0),
+      summary: event.summary,
+      source: event.source || 'Weav3r',
+      detectedAt: now,
+      snap: (prev && prev.snap) || getSnaps()[id] || null,
+      alerted: false,
+    };
+    radar.feed = [next].concat(radar.feed.filter((c) => c.id !== id)).slice(0, 40);
+    if (!radar.pending.includes(id)) radar.pending.push(id);
+  }
+
+  function maybeRadarAlert(c, now) {
+    const s = radarSettings();
+    if (!s.alerts || c.alerted) return;
+    const scored = scoredCandidate(c, now, s.maxLevel);
+    if (!c.snap || !Core.radarAlertWorthy({ state: c.snap.state, saleValue: c.saleValue }, scored, s.minSale)) return;
+    c.alerted = true;
+    const status = c.snap.state === 'Okay'
+      ? (c.snap.activity || 'Okay')
+      : c.snap.state + (c.snap.state === 'Hospital' && c.snap.until ? ' ' + Core.formatCountdown(Core.secondsLeft(c.snap, now)) : '');
+    const text = scored.name + ' [' + c.id + '] ' + scored.tier + ' ' + scored.score
+      + ' · ' + (c.summary || 'Radar hit') + ' · ' + status;
+    const alert = addAlert(c.id, text, 0);
+    alert.radar = true;
+  }
+
+  async function checkRadarTarget(id) {
+    if (!apiKey() || checking.has(id) || radar.checking) return;
+    radar.checking = true;
+    try {
+      await syncClock(false);
+      const data = await callTorn('/user/' + encodeURIComponent(id) + '/profile?striptags=true');
+      const next = Core.toSnapshot(data, id, tornNow());
+      if (!next) return;
+      const snaps = getSnaps();
+      if (getTargets().some((t) => t.id === id)) {
+        snaps[id] = next;
+        store.keep('snaps', snaps);
+      }
+      const row = radar.feed.find((c) => c.id === id);
+      if (row) {
+        row.snap = next;
+        row.name = next.name;
+        maybeRadarAlert(row, tornNow());
+      }
+    } catch (e) {
+      radar.note = e instanceof ApiProblem ? e.message : 'Could not check a Radar target.';
+    } finally {
+      radar.checking = false;
+      renderRadar();
+    }
+  }
+
+  function drainRadarChecks() {
+    if (!apiKey() || radar.checking || checking.size >= 2 || store.full || pauseLeft() > 0 || document.hidden) return;
+    const id = radar.pending.shift();
+    if (!id) return;
+    if (checking.has(id)) { radar.pending.unshift(id); return; }
+    const row = radar.feed.find((c) => c.id === id);
+    if (row && row.snap && Math.abs(tornNow() - row.snap.fetchedAt) < Core.LIMITS.freshSec) {
+      maybeRadarAlert(row, tornNow());
+      return;
+    }
+    checkRadarTarget(id);
+  }
+
+  async function pollWeav3r(force) {
+    const s = radarSettings();
+    if (!s.weav3r || radarPaused() || radar.weav3rBusy) return;
+    radar.weav3rBusy = true;
+    try {
+      await pollWeav3rOnce(force);
+    } finally {
+      radar.weav3rBusy = false;
+    }
+  }
+
+  async function pollWeav3rOnce(force) {
+    const s = radarSettings();
+    if (!s.weav3r || radarPaused()) return;
+    const now = localSec();
+    if (!force && now - radar.lastWeav3r < s.pollSec) return;
+    const items = s.items;
+    if (!items.length) return;
+    const itemId = items[radar.itemIndex % items.length];
+    radar.itemIndex = (radar.itemIndex + 1) % items.length;
+    radar.lastWeav3r = now;
+    try {
+      const res = await radarGet('https://weav3r.dev/api/marketplace/' + encodeURIComponent(itemId));
+      if (!res.ok) return;
+      const snap = Core.parseWeav3r(res.data);
+      if (!snap) { radarFail(res.status, res.text); return; }
+      const prev = radar.snapshots[itemId];
+      const baseline = !radar.ready[itemId];
+      const diff = Core.diffBazaar(prev, snap, { baseline, minSale: s.minSale });
+      radar.snapshots[itemId] = snap;
+      radar.ready[itemId] = true;
+      const detectedAt = tornNow();
+      diff.events.forEach((event) => rememberRadar(Object.assign({ source: 'Weav3r' }, event), detectedAt));
+      radar.note = baseline
+        ? 'Radar baseline saved for ' + Core.itemLabel(itemId, snap.itemName) + '.'
+        : 'Radar checked ' + Core.itemLabel(itemId, snap.itemName) + (diff.events.length ? ', ' + diff.events.length + ' sale' + (diff.events.length === 1 ? '' : 's') : ', no new sales') + '.';
+    } catch (e) {
+      radarFail(0, '');
+    }
+    pruneRadar(tornNow());
+    renderRadar();
+  }
+
+  async function pollExchange(force) {
+    const s = radarSettings();
+    if (!s.exchange || radarPaused() || radar.exchangeBusy) return;
+    radar.exchangeBusy = true;
+    try {
+      await pollExchangeOnce(force);
+    } finally {
+      radar.exchangeBusy = false;
+    }
+  }
+
+  async function pollExchangeOnce(force) {
+    const s = radarSettings();
+    if (!s.exchange || radarPaused()) return;
+    const key = apiKey();
+    if (!key) {
+      radar.note = 'Save an API key in Settings to watch Torn Exchange traders.';
+      return;
+    }
+    const now = localSec();
+    if (!force && now - radar.lastExchange < Core.RADAR.exchangeSec) return;
+    radar.lastExchange = now;
+    try {
+      const res = await radarGet('https://tornexchange.com/api/active_traders?key=' + encodeURIComponent(key));
+      if (!res.ok) return;
+      const ids = Core.parseActiveTraders(res.data);
+      if (!ids) { radarFail(res.status, res.text); return; }
+      const baseline = radar.traders === null;
+      const diff = Core.diffTraders(radar.traders, ids, baseline);
+      radar.traders = diff.ids;
+      const detectedAt = tornNow();
+      diff.newcomers.forEach((id) => rememberRadar({
+        playerId: id, value: 0, source: 'Torn Exchange', summary: 'Active on Torn Exchange',
+      }, detectedAt));
+      if (baseline) radar.note = 'Radar baseline saved for Torn Exchange traders.';
+    } catch (e) {
+      radarFail(0, '');
+    }
+    pruneRadar(tornNow());
+    renderRadar();
+  }
+
+  async function scanRadar(force) {
+    const s = radarSettings();
+    if ((!s.on && !force) || radar.scanning || document.hidden) return;
+    radar.scanning = true;
+    try {
+      if (s.weav3r) await pollWeav3r(true);
+      if (s.exchange) await pollExchange(true);
+    } finally {
+      radar.scanning = false;
+      renderRadar();
+    }
+  }
+
+  function radarTick() {
+    const s = radarSettings();
+    pruneRadar(tornNow());
+    drainRadarChecks();
+    if (!s.on || document.hidden || radar.scanning || radarPaused()) {
+      if (!drawer.hidden && currentTab === 'radar') renderRadar();
+      return;
+    }
+    if (s.weav3r && localSec() - radar.lastWeav3r >= s.pollSec) pollWeav3r(false);
+    if (s.exchange && localSec() - radar.lastExchange >= Core.RADAR.exchangeSec) pollExchange(false);
+    if (!drawer.hidden && currentTab === 'radar') renderRadar();
+  }
+
+  // =====================================================================
   // SOUND: short tones made in the browser. Browsers allow it only after you touch the page.
   // =====================================================================
   let audio = null;
@@ -898,6 +1376,11 @@
   .mug { display: flex; align-items: center; gap: 8px; border-top: 1px solid var(--line); padding: 6px 0; }
   .mug div { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
   .mug small { color: var(--quiet); display: block; }
+  .score { flex: none; font-size: 12px; font-weight: 700; padding: 2px 6px; border-radius: 4px; letter-spacing: .02em; }
+  .score.high { background: var(--brass); color: var(--brass-ink); }
+  .score.med { background: var(--raised); color: var(--brass); border: 1px solid var(--line); }
+  .score.low { color: var(--quiet); border: 1px solid var(--line); }
+  .radar-row .who { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; }
 
   /* Alerts sit at the bottom, away from Torn's header and menu. Taps pass through all but their buttons. */
   .notices { flex: none; display: grid; gap: 6px; padding: 8px; justify-items: center; }
@@ -986,7 +1469,7 @@
   });
 
   // ---- drawer ---------------------------------------------------------
-  const TABS = [['targets', 'Targets'], ['calc', 'Calculator'], ['log', 'Mug log'], ['settings', 'Settings']];
+  const TABS = [['targets', 'Targets'], ['radar', 'Radar'], ['calc', 'Calculator'], ['log', 'Mug log'], ['settings', 'Settings']];
   const messageText = h('span', { role: 'status' });
   const undoButton = h('button', { type: 'button', hidden: true }, 'Undo');
   const message = h('div', { class: 'message', hidden: true }, messageText, undoButton);
@@ -1017,6 +1500,7 @@
     drawer.style.height = '';
     if (id === 'log') renderLog();
     if (id === 'targets') { suggestTarget(); renderTargets(); }
+    if (id === 'radar') renderRadar();
     if (id === 'settings') renderSettings();
     showAlerts();
   }
@@ -1159,6 +1643,10 @@
     const snaps = getSnaps();
     notes = notes.filter((n) => --n.ttl > 0);
     alerts.forEach((a) => {
+      if (a.radar) {
+        if (a.place >= 0 || !isFresh(a.at, now)) a.ttl--;
+        return;
+      }
       const snap = snaps[a.id];
       const current = snap && (a.until
         ? snap.state === 'Hospital' && snap.until === a.until && now - a.until <= Core.LIMITS.exitReturnSec
@@ -1284,6 +1772,151 @@
     setText(refreshButton, refreshing ? 'Checking...' : 'Check all now');
     const interval = String(getSettings().interval);
     if (intervalSelect.value !== interval && shadow.activeElement !== intervalSelect) intervalSelect.value = interval;
+  }
+
+  // ---- radar tab ------------------------------------------------------
+  const radarOn = h('input', { type: 'checkbox', onchange: () => {
+    setSetting('radar', radarOn.checked, radarOn.checked ? 'Radar is on while this tab is showing.' : 'Radar is off.');
+    renderRadar();
+  } });
+  const radarWeav3r = h('input', { type: 'checkbox', onchange: () => { setSetting('radarWeav3r', radarWeav3r.checked); renderRadar(); } });
+  const radarExchange = h('input', { type: 'checkbox', onchange: () => { setSetting('radarExchange', radarExchange.checked); renderRadar(); } });
+  const radarAlerts = h('input', { type: 'checkbox', onchange: () => { setSetting('radarAlerts', radarAlerts.checked); renderRadar(); } });
+  const radarMinSale = h('input', {
+    type: 'text', autocomplete: 'off', autocapitalize: 'off',
+    onchange: () => {
+      const v = Core.parseMoney(radarMinSale.value);
+      if (v === null) { say('Enter the minimum sale like 5m or 5,000,000.', true); return; }
+      setSetting('radarMinSale', v, 'Radar watches sales worth ' + Core.formatMoney(v) + ' or more.');
+      radarMinSale.value = Core.formatMoney(getSettings().radarMinSale);
+      renderRadar();
+    },
+  });
+  const radarMaxLevel = h('input', {
+    type: 'number', inputmode: 'numeric', min: 0, max: 100, step: 1,
+    onchange: () => {
+      const v = Math.round(Core.clamp(radarMaxLevel.value, 0, 100, 0));
+      setSetting('radarMaxLevel', v, v ? 'Radar ignores players above level ' + v + '.' : 'Radar has no level cap.');
+      radarMaxLevel.value = String(v);
+      renderRadar();
+    },
+  });
+  const radarItems = h('input', {
+    type: 'text', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false',
+    onchange: () => {
+      const ids = Core.parseItemIds(radarItems.value);
+      setSetting('radarItems', ids.join(', '), 'Radar rotates through ' + ids.length + ' item' + (ids.length === 1 ? '' : 's') + '.');
+      radarItems.value = ids.join(', ');
+      radar.ready = {};
+      radar.snapshots = {};
+      renderRadar();
+    },
+  });
+  const radarScan = h('button', { type: 'button', onclick: () => { retryNow(); scanRadar(true); } }, 'Scan Now');
+  const radarState = h('p', { class: 'note', role: 'status' });
+  const radarEmpty = h('p', { class: 'note' }, 'No Radar hits yet. Turn Radar on, or press Scan Now. The first poll of each source is a baseline and does not alert.');
+  const radarList = h('ul');
+  panes.radar = h('div', null,
+    h('label', { class: 'check' }, radarOn, 'Radar On'),
+    h('label', { class: 'check' }, radarWeav3r, 'Weav3r Sales'),
+    h('label', { class: 'check' }, radarExchange, 'Torn Exchange Traders'),
+    h('label', { class: 'check' }, radarAlerts, 'Alert Sound/Toast'),
+    h('div', { class: 'grid' },
+      h('label', { class: 'field' }, 'Min Sale ($)', radarMinSale),
+      h('label', { class: 'field' }, 'Max Level (0 = any)', radarMaxLevel),
+      h('label', { class: 'field wide' }, 'Item IDs', radarItems),
+      radarScan),
+    radarState, radarEmpty, radarList,
+    h('p', { class: 'note' }, 'Weav3r is polled one item at a time. Torn Exchange uses the API key saved in Settings. Attack and Profile are links you tap.'));
+
+  const radarRows = new Map();
+  function buildRadarRow(id) {
+    const r = {
+      name: h('a', { href: Core.profileUrl(id) }),
+      sub: h('span'),
+      badge: h('span', { class: 'score' }),
+      summary: h('div', { class: 'memo' }),
+      state: h('div', { class: 'state' }),
+      label: h('b'),
+      detail: h('small'),
+      attack: h('a', { class: 'btn', href: Core.attackUrl(id) }, 'Attack'),
+      watch: h('button', { type: 'button', onclick: () => watchRadar(id) }, '+ Watch'),
+    };
+    r.state.append(r.label, ' ', r.detail);
+    r.node = h('li', { class: 'target radar-row' },
+      h('div', { class: 'head' }, h('div', { class: 'who' }, r.name, ' ', r.sub, r.badge)),
+      r.summary, r.state,
+      h('div', { class: 'acts' }, r.attack,
+        h('a', { class: 'btn', href: Core.profileUrl(id) }, 'Profile'),
+        r.watch));
+    return r;
+  }
+
+  function watchRadar(id) {
+    const row = radar.feed.find((c) => c.id === id);
+    const result = addTarget(id, row ? row.summary : 'Radar', 'Other');
+    say(result.message, !result.ok);
+    renderRadar();
+    renderTargets();
+  }
+
+  function renderRadar() {
+    if (!panes.radar) return;
+    const s = radarSettings();
+    const settings = getSettings();
+    radarOn.checked = s.on;
+    radarWeav3r.checked = s.weav3r;
+    radarExchange.checked = s.exchange;
+    radarAlerts.checked = s.alerts;
+    if (shadow.activeElement !== radarMinSale) radarMinSale.value = Core.formatMoney(s.minSale);
+    if (shadow.activeElement !== radarMaxLevel) radarMaxLevel.value = String(s.maxLevel);
+    if (shadow.activeElement !== radarItems) radarItems.value = settings.radarItems || Core.RADAR.defaultItems.join(', ');
+    radarScan.disabled = radar.scanning;
+    setText(radarScan, radar.scanning ? 'Scanning...' : 'Scan Now');
+    const wait = Math.max(0, Math.ceil((radar.backoffUntil - Date.now()) / 1000));
+    setText(radarState, wait ? 'Radar backing off for ' + wait + 's.' : (radar.note || (s.on ? 'Radar is watching while this tab is showing.' : 'Radar is off.')));
+    if (drawer.hidden || currentTab !== 'radar') return;
+    const now = tornNow();
+    const rows = radar.feed
+      .map((c) => scoredCandidate(c, now, s.maxLevel))
+      .sort((a, b) => (b.score - a.score) || (b.detectedAt - a.detectedAt));
+    const ids = rows.map((c) => c.id);
+    [...radarRows.keys()].filter((id) => !ids.includes(id)).forEach((id) => { radarRows.get(id).node.remove(); radarRows.delete(id); });
+    rows.forEach((c, i) => {
+      if (!radarRows.has(c.id)) radarRows.set(c.id, buildRadarRow(c.id));
+      if (radarList.children[i] !== radarRows.get(c.id).node) radarList.insertBefore(radarRows.get(c.id).node, radarList.children[i] || null);
+      updateRadarRow(radarRows.get(c.id), c, now);
+    });
+    radarEmpty.hidden = rows.length > 0;
+  }
+
+  function updateRadarRow(r, c, now) {
+    const snap = c.snap;
+    const left = Core.secondsLeft(snap, now);
+    setText(r.name, c.name);
+    setText(r.sub, '[' + c.id + ']' + (c.level ? ' level ' + c.level : ''));
+    setText(r.badge, c.tier + ' ' + c.score);
+    r.badge.className = 'score ' + String(c.tier || 'LOW').toLowerCase();
+    setText(r.summary, c.summary || '');
+    const free = !!snap && snap.state === 'Okay';
+    r.state.className = 'state ' + (free ? 'free' : snap ? 'held' : '');
+    if (!snap) {
+      setText(r.label, radar.pending.includes(c.id) || radar.checking ? 'Checking...' : 'Not checked yet');
+      setText(r.detail, Core.formatAgo(now - c.detectedAt));
+    } else {
+      const line = Core.statusLine(snap);
+      const live = snap.state === 'Okay' ? ((snap.state + ' · ' + (snap.activity || 'Okay'))) : (left !== null ? line.label + ' ' + Core.formatCountdown(left) : line.label);
+      setText(r.label, live);
+      const bits = [];
+      if (c.excluded && c.why) bits.push(c.why);
+      bits.push(Core.formatAgo(now - c.detectedAt));
+      if (snap.fetchedAt) bits.push('checked ' + Core.formatAgo(now - snap.fetchedAt));
+      setText(r.detail, bits.join(', '));
+    }
+    r.attack.classList.toggle('strong', free || (left !== null && left <= Core.RADAR.hospitalWatchSec && snap && snap.state === 'Hospital'));
+    const watching = getTargets().some((t) => t.id === c.id);
+    r.watch.disabled = watching;
+    setText(r.watch, watching ? 'Watching' : '+ Watch');
   }
 
   function updateRow(r, t, snap) {
@@ -1506,8 +2139,8 @@
     h('table', { class: 'terms' }, h('tbody', null,
       term('Data storage', 'Only on this device, until you delete it'),
       term('Data sharing', 'Nobody'),
-      term('Purpose of use', 'Competitive advantage: status and hospital timers of players you add'),
-      term('Key storage and sharing', 'Stored on this device, sent only to api.torn.com'),
+      term('Purpose of use', 'Competitive advantage: status and hospital timers of players you add, plus Radar sale and trader alerts'),
+      term('Key storage and sharing', 'Stored on this device, sent to api.torn.com and, when Torn Exchange Radar is on, to tornexchange.com'),
       term('Key access level', 'Public: user profile, user timestamp'))),
     h('h3', null, 'Alerts'), soundCheck.node, activityCheck.node,
     h('button', {
@@ -1522,7 +2155,7 @@
     h('h3', null, 'Item Market'), marketCheck.node, watchAllCheck.node,
     h('label', { class: 'field' }, 'Highlight listings worth at least', thresholdInput),
     marketState,
-    h('p', { class: 'note' }, 'Mug Desk ' + Core.VERSION + '. Uses up to ' + Core.LIMITS.callsPerMinute + ' of your 100 API calls per minute on each device. Other scripts on your account count toward the same 100.'));
+    h('p', { class: 'note' }, 'Mug Desk ' + Core.VERSION + '. Uses up to ' + Core.LIMITS.callsPerMinute + ' of your 100 API calls per minute on each device. Other scripts on your account count toward the same 100. Radar reads Weav3r without a key and Torn Exchange with your key.'));
 
   function renderSettings() {
     const s = getSettings();
@@ -1729,9 +2362,11 @@
     checkTimers();
     if (document.hidden) return;
     autoCheck();
+    radarTick();
     tickAlerts();
     renderPill();
     renderTargets();
+    if (!drawer.hidden && currentTab === 'radar') renderRadar();
     if (!drawer.hidden && currentTab === 'log' && logDay !== Core.dayStart(tornNow())) renderLog();
   }
   if (store.full) say(FULL_MESSAGE, true);
