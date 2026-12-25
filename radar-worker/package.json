@@ -1,0 +1,10 @@
+{
+  "name": "mug-radar-worker",
+  "private": true,
+  "type": "module",
+  "description": "Zero-dependency Cloudflare Worker that watches Torn bazaar sales and posts mug alerts.",
+  "scripts": {
+    "test": "node --test test/core.test.js",
+    "check": "node --check src/core.js && node --check src/index.js"
+  }
+}
