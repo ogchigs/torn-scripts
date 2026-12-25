@@ -41,10 +41,10 @@ function seat(partial) {
   }, partial);
 }
 
-test('Barracuda 1.5.3 stays DOM-only on RR and Hold\'em pages', () => {
-  assert.equal(Core.VERSION, '1.5.3');
-  assert.match(source, /@version\s+1\.5\.3/);
-  assert.match(source, /VERSION = '1\.5\.3'/);
+test('Barracuda 1.5.4 stays DOM-only on RR and Hold\'em pages', () => {
+  assert.equal(Core.VERSION, '1.5.4');
+  assert.match(source, /@version\s+1\.5\.4/);
+  assert.match(source, /VERSION = '1\.5\.4'/);
   assert.match(source, /@match\s+https:\/\/www\.torn\.com\/\*/);
   assert.match(source, /sid=holdem/);
   assert.match(source, /requestAnimationFrame/);
@@ -62,6 +62,11 @@ test('Barracuda 1.5.3 stays DOM-only on RR and Hold\'em pages', () => {
   assert.match(source, /renderMugBanners\(\)/);
   assert.match(source, /paintRrButtons\(\)/);
   assert.match(source, /renderPokerExits\(\)/);
+  assert.match(source, /hashchange/);
+  assert.match(source, /popstate/);
+  assert.match(source, /pokerState\.roomKey/);
+  assert.match(source, /pokerState\.tracker = Core\.emptyExitTracker\(\)/);
+  assert.doesNotMatch(source, /\.click\s*\(/);
 });
 
 test('formatBsEstimate prefers the human string and falls back to compact K/M/B/T', () => {
@@ -242,4 +247,140 @@ test('spectating tables still detect high-stakes poker exits', () => {
   assert.equal(fired.length, 1);
   assert.equal(fired[0].name, 'Charlie');
   assert.equal(fired[0].attackUrl, 'https://www.torn.com/loader.php?sid=attack&user2ID=200003');
+});
+
+test('pokerRoomKey combines href, hash, and table title text', () => {
+  const high = Core.pokerRoomKey({
+    href: 'https://www.torn.com/page.php?sid=holdem#/table/high',
+    hash: '#/table/high',
+    title: '  High  Stakes  ',
+    header: 'Hold\'em',
+    stakes: '$50,000 / $100,000',
+  });
+  const low = Core.pokerRoomKey({
+    href: 'https://www.torn.com/page.php?sid=holdem#/table/low',
+    hash: '#/table/low',
+    title: '$200k table',
+  });
+  assert.match(high, /sid=holdem/);
+  assert.match(high, /#\/table\/high/);
+  assert.match(high, /high stakes/);
+  assert.notEqual(high, low);
+  assert.equal(
+    Core.pokerRoomKey({ href: 'https://www.torn.com/page.php?sid=holdem', hash: '#A', title: 'Room' }),
+    Core.pokerRoomKey({ href: 'https://www.torn.com/page.php?sid=holdem', hash: '#a', title: '  room  ' }),
+  );
+});
+
+test('switching Hold\'em rooms emits zero poker exit alerts across multiple ticks', () => {
+  const hero = seat({ name: 'Hero', userId: '111111', stack: 4000000, isHero: true });
+  const highRoom = [
+    hero,
+    seat({ name: 'Der_Alex', userId: '310001', stack: 135000000 }),
+    seat({ name: 'starczy', userId: '310002', stack: 32800000 }),
+  ];
+  const lowRoom = [
+    seat({ name: 'Ninja3113', userId: '410001', stack: 180000 }),
+    seat({ name: 'Kingodong', userId: '410002', stack: 200000 }),
+    seat({ name: 'xXStumpyeeXx', userId: '410003', stack: 150000 }),
+    seat({ name: 'xHomeGrownx', userId: '410004', stack: 190000 }),
+  ];
+  const opts = { tracker: Core.emptyExitTracker(), minExitCash: 5000000, now: 1000 };
+  assert.deepEqual(Core.detectTableExits([], highRoom, opts), []);
+  assert.deepEqual(Core.detectTableExits(highRoom, lowRoom, Object.assign({}, opts, { now: 1400 })), []);
+  assert.deepEqual(Core.detectTableExits(lowRoom, lowRoom, Object.assign({}, opts, { now: 1800 })), []);
+  assert.deepEqual(Core.detectTableExits(lowRoom, lowRoom, Object.assign({}, opts, { now: 2200 })), []);
+  assert.deepEqual(opts.tracker.exits, []);
+  assert.deepEqual(Core.occupiedSeatIds(lowRoom).sort(), ['u:410001', 'u:410002', 'u:410003', 'u:410004']);
+});
+
+test('leaving a Hold\'em room to an empty lobby emits zero poker exit alerts', () => {
+  const table = [
+    seat({ name: 'Der_Alex', userId: '310001', stack: 135000000 }),
+    seat({ name: 'starczy', userId: '310002', stack: 32800000 }),
+    seat({ name: 'Hero', userId: '111111', stack: 9000000, isHero: true }),
+  ];
+  const opts = { tracker: Core.emptyExitTracker(), minExitCash: 5000000, now: 1000 };
+  assert.deepEqual(Core.detectTableExits([], table, opts), []);
+  assert.deepEqual(Core.detectTableExits(table, [], Object.assign({}, opts, { now: 1400 })), []);
+  assert.deepEqual(Core.detectTableExits([], [], Object.assign({}, opts, { now: 1800 })), []);
+  assert.deepEqual(Core.detectTableExits([], [], Object.assign({}, opts, { now: 2200 })), []);
+  assert.deepEqual(opts.tracker.exits, []);
+  assert.deepEqual(opts.tracker.seated, {});
+});
+
+test('changing roomKey resets the exit tracker with zero alerts', () => {
+  const highRoom = [
+    seat({ name: 'Der_Alex', userId: '310001', stack: 135000000 }),
+    seat({ name: 'starczy', userId: '310002', stack: 32800000 }),
+  ];
+  const lowRoom = [
+    seat({ name: 'Ninja3113', userId: '410001', stack: 180000 }),
+    seat({ name: 'Kingodong', userId: '410002', stack: 200000 }),
+    seat({ name: 'xXStumpyeeXx', userId: '410003', stack: 150000 }),
+    seat({ name: 'xHomeGrownx', userId: '410004', stack: 190000 }),
+  ];
+  const highKey = Core.pokerRoomKey({
+    href: 'https://www.torn.com/page.php?sid=holdem#/high',
+    hash: '#/high',
+    title: 'High stakes Hold\'em',
+  });
+  const lowKey = Core.pokerRoomKey({
+    href: 'https://www.torn.com/page.php?sid=holdem#/low',
+    hash: '#/low',
+    title: '$200k table',
+  });
+  const tracker = Core.emptyExitTracker();
+  const opts = { tracker, minExitCash: 5000000, now: 1000, roomKey: highKey };
+  assert.deepEqual(Core.detectTableExits([], highRoom, opts), []);
+  assert.equal(tracker.roomKey, highKey);
+  const switched = Core.detectTableExits(highRoom, lowRoom, Object.assign({}, opts, { now: 1400, roomKey: lowKey }));
+  assert.deepEqual(switched, []);
+  assert.equal(tracker.roomKey, lowKey);
+  assert.deepEqual(Core.detectTableExits(lowRoom, lowRoom, Object.assign({}, opts, { now: 1800, roomKey: lowKey })), []);
+  assert.deepEqual(Core.detectTableExits(lowRoom, lowRoom, Object.assign({}, opts, { now: 2200, roomKey: lowKey })), []);
+  assert.deepEqual(tracker.exits, []);
+  assert.equal(tracker.seated['u:310001'], undefined);
+  assert.ok(tracker.seated['u:410001']);
+});
+
+test('a genuine high-stakes leave still fires after two missing ticks when others stay seated', () => {
+  const table = [
+    seat({ name: 'Hero', userId: '111111', stack: 8000000, isHero: true }),
+    seat({ name: 'Der_Alex', userId: '310001', stack: 135000000 }),
+    seat({ name: 'starczy', userId: '310002', stack: 32800000 }),
+    seat({ name: 'Ninja3113', userId: '410001', stack: 200000 }),
+  ];
+  const withoutAlex = table.filter((s) => s.name !== 'Der_Alex');
+  const opts = { tracker: Core.emptyExitTracker(), minExitCash: 5000000, now: 1000, roomKey: 'holdem|#/high|high stakes' };
+  assert.deepEqual(Core.detectTableExits([], table, opts), []);
+  assert.deepEqual(Core.detectTableExits(table, withoutAlex, Object.assign({}, opts, { now: 1400 })), []);
+  const fired = Core.detectTableExits(withoutAlex, withoutAlex, Object.assign({}, opts, { now: 1800 }));
+  assert.equal(fired.length, 1);
+  assert.equal(fired[0].name, 'Der_Alex');
+  assert.equal(fired[0].userId, '310001');
+  assert.equal(fired[0].stack, 135000000);
+  assert.equal(fired[0].attackUrl, 'https://www.torn.com/loader.php?sid=attack&user2ID=310001');
+});
+
+test('a two-tick table swap with brand-new seats is treated as a room switch', () => {
+  const highRoom = [
+    seat({ name: 'Der_Alex', userId: '310001', stack: 135000000 }),
+    seat({ name: 'starczy', userId: '310002', stack: 32800000 }),
+    seat({ name: 'Hero', userId: '111111', stack: 5000000, isHero: true }),
+  ];
+  const lowRoom = [
+    seat({ name: 'Ninja3113', userId: '410001', stack: 180000 }),
+    seat({ name: 'Kingodong', userId: '410002', stack: 200000 }),
+  ];
+  const opts = {
+    tracker: Core.emptyExitTracker(),
+    minExitCash: 5000000,
+    now: 1000,
+    logLines: ['Der_Alex left the table', 'starczy stood up'],
+  };
+  assert.deepEqual(Core.detectTableExits([], highRoom, Object.assign({}, opts, { logLines: [] })), []);
+  assert.deepEqual(Core.detectTableExits(highRoom, lowRoom, Object.assign({}, opts, { now: 1400 })), []);
+  assert.deepEqual(Core.detectTableExits(lowRoom, lowRoom, Object.assign({}, opts, { now: 1800 })), []);
+  assert.deepEqual(opts.tracker.exits, []);
 });
