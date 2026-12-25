@@ -4,9 +4,10 @@ Personal Torn userscripts. Each script is self-contained and installs from its r
 
 ## Shark - Torn Poker HUD
 
-`poker-hud.user.js` is a 100% local, strictly read-only Texas Hold'em HUD for Torn PDA and desktop Tampermonkey / Violentmonkey. Version 2.0.0 keeps every read on the visible table DOM.
+`poker-hud.user.js` is a 100% local, strictly read-only Texas Hold'em HUD for Torn PDA and desktop Tampermonkey / Violentmonkey. Version 2.1.0 keeps every read on the visible table DOM.
 
 - Live win equity, pot odds, clean outs, SPR, and a color-coded FOLD / CHECK / CALL / RAISE pill
+- Optional on-screen glow on Torn's matching action button for the current Shark recommendation
 - Profile-weighted villain ranges from VPIP, PFR, 3-bet, and AFq, preflop and postflop
 - Exploitative advice vs NIT / FISH / CALLING STATION / MANIAC / LAG, with implied odds and exact dollar bet sizing
 - Board-danger warnings for 4-flushes, 4-straights, paired boards, and counterfeited two pair
