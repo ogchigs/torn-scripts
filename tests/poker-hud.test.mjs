@@ -11,12 +11,15 @@ const source = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.
 
 test('userscript stays local, read-only, and free of innerHTML writes', () => {
   assert.match(source, /@name\s+Shark - Torn Poker HUD/);
-  assert.match(source, /@version\s+1\.0\.0/);
+  assert.match(source, /@version\s+2\.0\.0/);
+  assert.match(source, /VERSION = '2\.0\.0'/);
   assert.doesNotMatch(source, /\bfetch\s*\(/);
   assert.doesNotMatch(source, /XMLHttpRequest/);
   assert.doesNotMatch(source, /GM_xmlhttpRequest/);
   assert.doesNotMatch(source, /\.click\s*\(/);
   assert.doesNotMatch(source, /\.innerHTML\s*=/);
+  assert.doesNotMatch(source, /\beval\s*\(/);
+  assert.doesNotMatch(source, /WebSocket/);
   assert.match(source, /localStorage/);
   assert.match(source, /GM_getValue/);
 });
@@ -311,4 +314,351 @@ test('Torn DOM parser helpers: currency, card classes, labels, VPIP/PFR tags', (
 
   assert.equal(Core.preflopTier(['As', 'Ah']), 'Premium');
   assert.ok(['Trash', 'Speculative'].includes(Core.preflopTier(['7c', '2d'])));
+});
+
+function seededRng(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0;
+    a = a + 0x6D2B79F5 | 0;
+    let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+
+function trackedPlayer(name, stats) {
+  const p = Core.emptyPlayer(name);
+  Object.assign(p, stats);
+  return p;
+}
+
+test('profile-weighted ranges: raising NIT equity is lower than limping FISH', () => {
+  const nit = trackedPlayer('Nit', {
+    hands: 20, vpip: 3, pfr: 2, threeBet: 1, threeBetOpp: 12, bets: 2, raises: 2, calls: 8,
+  });
+  const fish = trackedPlayer('Fish', {
+    hands: 20, vpip: 11, pfr: 2, bets: 4, raises: 2, calls: 8,
+  });
+  assert.equal(Core.classifyOpponent(nit), 'NIT');
+  assert.equal(Core.classifyOpponent(fish), 'FISH');
+
+  const nitTight = Core.estimateVillainTightness(nit, 'preflop', true, false);
+  const fishWide = Core.estimateVillainTightness(fish, 'preflop', false, false);
+  assert.ok(nitTight.width >= 0.10 && nitTight.width <= 0.16, 'raising NIT width ~10-15%, got ' + nitTight.width);
+  assert.ok(fishWide.width >= 0.55 && fishWide.width <= 0.70, 'limping FISH width ~55-70%, got ' + fishWide.width);
+  assert.ok(nitTight.tightness > fishWide.tightness);
+
+  const unknown = Core.estimateVillainTightness(Core.emptyPlayer('New'), 'preflop', false, false);
+  assert.ok(unknown.weight < 1);
+  const seasoned = Core.estimateVillainTightness(nit, 'preflop', false, false);
+  assert.equal(seasoned.weight, 1);
+
+  Core.clearEquityCache();
+  const vsNit = Core.computeEquity({
+    hero: ['Ah', 'Kd'],
+    board: ['Qc', '7d', '2s'],
+    opponents: 1,
+    facingRaise: true,
+    street: 'flop',
+    villainProfiles: [nit],
+    iterations: 2800,
+    skipCache: true,
+    rng: seededRng(21),
+  });
+  const vsFish = Core.computeEquity({
+    hero: ['Ah', 'Kd'],
+    board: ['Qc', '7d', '2s'],
+    opponents: 1,
+    facingRaise: false,
+    street: 'flop',
+    villainProfiles: [fish],
+    iterations: 2800,
+    skipCache: true,
+    rng: seededRng(21),
+  });
+  assert.ok(vsNit.equity < vsFish.equity - 0.04, 'Hero equity vs raising NIT should trail limping FISH, got ' + vsNit.equity + ' vs ' + vsFish.equity);
+
+  const vsNitPre = Core.computeEquity({
+    hero: ['Ah', 'Kd'],
+    board: [],
+    opponents: 1,
+    facingRaise: true,
+    street: 'preflop',
+    villainProfiles: [nit],
+    iterations: 2400,
+    skipCache: true,
+    rng: seededRng(33),
+  });
+  const vsFishPre = Core.computeEquity({
+    hero: ['Ah', 'Kd'],
+    board: [],
+    opponents: 1,
+    facingRaise: false,
+    street: 'preflop',
+    villainProfiles: [fish],
+    iterations: 2400,
+    skipCache: true,
+    rng: seededRng(33),
+  });
+  assert.ok(vsNitPre.equity < vsFishPre.equity, 'preflop AKo equity vs raising NIT should be lower than vs limping FISH');
+});
+
+test('exploitative adviseAction: NIT, station, maniac, implied odds, dollar sizing', () => {
+  const steal = Core.adviseAction({
+    equity: 0.46,
+    pot: 15000,
+    callAmount: 10000,
+    canCheck: false,
+    street: 'preflop',
+    handCategory: 0,
+    handDesc: 'King-Ten offsuit',
+    tier: 'Playable',
+    position: 'BTN',
+    unopened: true,
+    primaryVillain: { tag: 'NIT' },
+    stack: 500000,
+    bigBlind: 10000,
+    mode: 'balanced',
+  });
+  assert.equal(steal.action, 'RAISE');
+  assert.match(steal.reason, /vs NIT/);
+  assert.match(steal.reason, /steal spot/);
+  assert.match(steal.sizing, /\$/);
+
+  const nitFold = Core.adviseAction({
+    equity: 0.48,
+    pot: 100,
+    callAmount: 70,
+    canCheck: false,
+    street: 'flop',
+    handCategory: 1,
+    handDesc: 'Top Pair (Q kicker)',
+    primaryVillain: { tag: 'NIT' },
+    mode: 'balanced',
+  });
+  const plainCall = Core.adviseAction({
+    equity: 0.48,
+    pot: 100,
+    callAmount: 70,
+    canCheck: false,
+    street: 'flop',
+    handCategory: 1,
+    handDesc: 'Top Pair (Q kicker)',
+    mode: 'balanced',
+  });
+  assert.equal(plainCall.action, 'CALL');
+  assert.equal(nitFold.action, 'FOLD');
+  assert.match(nitFold.reason, /vs NIT/);
+
+  const station = Core.adviseAction({
+    equity: 0.58,
+    pot: 100000,
+    callAmount: 0,
+    canCheck: true,
+    street: 'flop',
+    handCategory: 1,
+    handDesc: 'Top Pair (A kicker)',
+    primaryVillain: { tag: 'CALLING STATION' },
+    stack: 1000000,
+    bigBlind: 10000,
+    mode: 'balanced',
+  });
+  assert.equal(station.action, 'RAISE');
+  assert.match(station.reason, /vs STATION/);
+  assert.match(station.reason, /thin value/);
+  assert.match(station.sizing, /8[0-9]% pot|9[0-9]% pot|100% pot/);
+  const stationPct = Number((station.sizing.match(/(\d+)% pot/) || [])[1]);
+  assert.ok(stationPct >= 75 && stationPct <= 100, 'station value size 75-100% pot, got ' + station.sizing);
+
+  const stationNoBluff = Core.adviseAction({
+    equity: 0.28,
+    pot: 80000,
+    callAmount: 0,
+    canCheck: true,
+    street: 'flop',
+    handCategory: 0,
+    handDesc: 'High Card, Ace',
+    primaryVillain: { tag: 'FISH' },
+    mode: 'balanced',
+  });
+  assert.equal(stationNoBluff.action, 'CHECK');
+
+  const maniac = Core.adviseAction({
+    equity: 0.32,
+    pot: 100,
+    callAmount: 50,
+    canCheck: false,
+    street: 'flop',
+    handCategory: 1,
+    handDesc: 'Top Pair (J kicker)',
+    primaryVillain: { tag: 'MANIAC' },
+    mode: 'balanced',
+  });
+  const maniacPlain = Core.adviseAction({
+    equity: 0.32,
+    pot: 100,
+    callAmount: 50,
+    canCheck: false,
+    street: 'flop',
+    handCategory: 1,
+    handDesc: 'Top Pair (J kicker)',
+    mode: 'balanced',
+  });
+  assert.equal(maniacPlain.action, 'FOLD');
+  assert.equal(maniac.action, 'CALL');
+  assert.match(maniac.reason, /vs MANIAC/);
+
+  const implied = Core.adviseAction({
+    equity: 0.22,
+    pot: 80,
+    callAmount: 40,
+    canCheck: false,
+    street: 'preflop',
+    handDesc: 'Pocket Twos',
+    pocketPair: true,
+    heroCards: ['2c', '2d'],
+    spr: 10,
+    stack: 800,
+    bigBlind: 10,
+    mode: 'balanced',
+  });
+  assert.equal(implied.action, 'CALL');
+  assert.match(implied.reason, /implied odds/);
+
+  const drawCall = Core.adviseAction({
+    equity: 0.28,
+    pot: 100,
+    callAmount: 45,
+    canCheck: false,
+    street: 'flop',
+    handCategory: 0,
+    handDesc: 'High Card, Ace',
+    cleanOuts: 9,
+    spr: 8,
+    mode: 'balanced',
+  });
+  assert.equal(drawCall.action, 'CALL');
+  assert.match(drawCall.reason, /implied odds/);
+
+  const clamped = Core.adviseAction({
+    equity: 0.93,
+    pot: 200000,
+    callAmount: 40000,
+    canCheck: false,
+    street: 'river',
+    handCategory: 6,
+    handDesc: 'Full House, Kings full of Twos',
+    stack: 80000,
+    bigBlind: 10000,
+    mode: 'balanced',
+  });
+  assert.equal(clamped.action, 'RAISE');
+  assert.equal(clamped.amount, 80000);
+  assert.match(clamped.sizing, /\$80k/);
+  assert.ok(clamped.amount <= 80000);
+
+  const dangerCheck = Core.adviseAction({
+    equity: 0.72,
+    pot: 200,
+    callAmount: 0,
+    canCheck: true,
+    street: 'turn',
+    handCategory: 1,
+    handDesc: 'Top Pair (K kicker)',
+    boardDanger: Core.analyzeBoardDanger(['Ad', 'Kc'], ['2h', '7h', '9h', 'Jh']),
+    mode: 'balanced',
+  });
+  assert.equal(dangerCheck.action, 'CHECK');
+});
+
+test('analyzeBoardDanger flags 4-flush, 4-straight, paired, counterfeit, and dry boards', () => {
+  const fourFlush = Core.analyzeBoardDanger(['Ac', 'Kd'], ['2h', '7h', '9h', 'Jh']);
+  assert.ok(fourFlush.flags.includes('4-flush'));
+  assert.ok(fourFlush.score >= 2);
+  assert.match(fourFlush.warning, /4-flush/);
+
+  const fourStraight = Core.analyzeBoardDanger(['Ah', '2d'], ['9c', '8d', '7s', '6h']);
+  assert.ok(fourStraight.flags.includes('4-straight'));
+  assert.ok(fourStraight.score >= 2);
+  assert.match(fourStraight.warning, /4-straight/);
+
+  const paired = Core.analyzeBoardDanger(['Ah', 'Kd'], ['Kc', '7d', '7s']);
+  assert.ok(paired.flags.includes('paired'));
+  assert.ok(paired.score >= 1);
+
+  const counterfeit = Core.analyzeBoardDanger(['9h', '8d'], ['9c', '8s', 'Kh', 'Kd']);
+  assert.ok(counterfeit.flags.includes('counterfeit'));
+  assert.ok(counterfeit.score >= 2);
+  assert.match(counterfeit.warning, /Counterfeited/);
+
+  const dry = Core.analyzeBoardDanger(['Ah', 'Kd'], ['Kc', '7d', '2s']);
+  assert.equal(dry.score, 0);
+  assert.equal(dry.flags.length, 0);
+  assert.equal(dry.warning, '');
+});
+
+test('showdown hand memory caps at 8 and dedupes the same holding', () => {
+  const player = Core.emptyPlayer('ShowdownVillain');
+  const boards = [
+    ['2c', '3d', '4h', '8s', '9c'],
+    ['2c', '3d', '4h', '8s', '9d'],
+    ['2c', '3d', '4h', '8s', '9h'],
+    ['2c', '3d', '4h', '8s', 'Tc'],
+    ['2c', '3d', '4h', '8s', 'Td'],
+    ['2c', '3d', '4h', '8s', 'Th'],
+    ['2c', '3d', '4h', '8s', 'Jc'],
+    ['2c', '3d', '4h', '8s', 'Jd'],
+    ['2c', '3d', '4h', '8s', 'Jh'],
+    ['2c', '3d', '4h', '8s', 'Qc'],
+  ];
+  boards.forEach((board, i) => {
+    const added = Core.recordShowdown(player, {
+      ts: i + 1,
+      cards: ['Jh', '7d'],
+      board,
+      pot: 25000,
+    });
+    assert.equal(added, true);
+  });
+  assert.equal(player.showdowns.length, 8);
+  assert.equal(player.showdowns[0].board.join(''), '2c3d4h8s9h');
+  assert.equal(Core.recordShowdown(player, { cards: ['7d', 'Jh'], board: boards[9], pot: 25000 }), false);
+  assert.equal(player.showdowns.length, 8);
+  assert.match(Core.formatShowdownLine(player.showdowns[7]), /J7o/);
+
+  const store = { players: { ShowdownVillain: player }, order: ['ShowdownVillain'] };
+  assert.equal(store.players.ShowdownVillain.showdowns.length, 8);
+  assert.equal(Core.SHOWDOWN_CAP, 8);
+});
+
+test('computeTableSoftness marks fish tables JUICY and nit tables SHARK TANK', () => {
+  const juicy = { players: {}, order: [] };
+  ['FishA', 'FishB', 'StatA', 'StatB'].forEach((name, i) => {
+    juicy.players[name] = trackedPlayer(name, i < 2
+      ? { hands: 20, vpip: 12, pfr: 2, bets: 4, raises: 2, calls: 8 }
+      : { hands: 20, vpip: 12, pfr: 2, bets: 1, raises: 1, calls: 16, facedBet: 10, foldToBet: 2 });
+    juicy.order.push(name);
+  });
+  const juicySeats = juicy.order.map((name) => ({ name, id: name, isHero: false, folded: false }));
+  const juicySoft = Core.computeTableSoftness(juicySeats, juicy);
+  assert.ok(juicySoft.score >= 75, 'juicy score, got ' + juicySoft.score);
+  assert.equal(juicySoft.label, 'JUICY');
+  assert.ok(juicySoft.fishCount >= 3);
+  assert.equal(juicySoft.trackedCount, 4);
+  assert.ok(juicySoft.avgVpip >= 0.5);
+
+  const shark = { players: {}, order: [] };
+  ['NitA', 'NitB', 'TagA', 'TagB'].forEach((name, i) => {
+    shark.players[name] = trackedPlayer(name, i < 2
+      ? { hands: 20, vpip: 2, pfr: 2, bets: 2, raises: 2, calls: 8 }
+      : { hands: 20, vpip: 5, pfr: 4, bets: 4, raises: 3, calls: 6 });
+    shark.order.push(name);
+  });
+  const sharkSeats = shark.order.map((name) => ({ name, id: name, isHero: false, folded: false }));
+  const sharkSoft = Core.computeTableSoftness(sharkSeats, shark);
+  assert.ok(sharkSoft.score < 25, 'shark tank score, got ' + sharkSoft.score);
+  assert.equal(sharkSoft.label, 'SHARK TANK');
+  assert.equal(sharkSoft.fishCount, 0);
+  assert.equal(sharkSoft.trackedCount, 4);
 });
