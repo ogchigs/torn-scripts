@@ -28,7 +28,7 @@ node --test tests/poker-hud.test.mjs
 
 ## Barracuda
 
-`mug-desk.user.js` is the personal mugging helper. Version 1.5.2 watches Russian Roulette and Hold'em tables from the open page only, then shows a one-tap Attack banner. Attack and Profile stay ordinary links you tap yourself.
+`mug-desk.user.js` is the personal mugging helper. Version 1.5.3 watches Russian Roulette and Hold'em tables from the open page only, then shows a one-tap Attack banner with FFScouter battle-stat estimates. Attack and Profile stay ordinary links you tap yourself.
 
 Tests:
 

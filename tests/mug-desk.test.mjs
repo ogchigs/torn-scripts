@@ -41,10 +41,10 @@ function seat(partial) {
   }, partial);
 }
 
-test('Barracuda 1.5.2 stays DOM-only on RR and Hold\'em pages', () => {
-  assert.equal(Core.VERSION, '1.5.2');
-  assert.match(source, /@version\s+1\.5\.2/);
-  assert.match(source, /VERSION = '1\.5\.2'/);
+test('Barracuda 1.5.3 stays DOM-only on RR and Hold\'em pages', () => {
+  assert.equal(Core.VERSION, '1.5.3');
+  assert.match(source, /@version\s+1\.5\.3/);
+  assert.match(source, /VERSION = '1\.5\.3'/);
   assert.match(source, /@match\s+https:\/\/www\.torn\.com\/\*/);
   assert.match(source, /sid=holdem/);
   assert.match(source, /requestAnimationFrame/);
@@ -56,6 +56,36 @@ test('Barracuda 1.5.2 stays DOM-only on RR and Hold\'em pages', () => {
   assert.match(source, /loader\.php\?sid=attack&user2ID=/);
   assert.doesNotMatch(source, /\.innerHTML\s*=/);
   assert.doesNotMatch(source, /fetch\s*\(\s*['"]https:\/\/www\.torn\.com/);
+  assert.match(source, /mugdesk-stat-pill/);
+  assert.match(source, /mugdesk-rr-stat/);
+  assert.match(source, /formatStatEstimate/);
+  assert.match(source, /renderMugBanners\(\)/);
+  assert.match(source, /paintRrButtons\(\)/);
+  assert.match(source, /renderPokerExits\(\)/);
+});
+
+test('formatBsEstimate prefers the human string and falls back to compact K/M/B/T', () => {
+  assert.equal(Core.formatBsEstimate({ bs_estimate_human: '450M', bs_estimate: 1 }), '450M');
+  assert.equal(Core.formatBsEstimate({ bsHuman: '1.2B' }), '1.2B');
+  assert.equal(Core.formatBsEstimate({ bs_estimate_human: '85k' }), '85k');
+  assert.equal(Core.formatBsEstimate({ bs_estimate: 450000000 }), '450M');
+  assert.equal(Core.formatBsEstimate({ bsEstimate: 1200000000 }), '1.2B');
+  assert.equal(Core.formatBsEstimate({ bs_estimate: 85000 }), '85K');
+  assert.equal(Core.formatBsEstimate({ bs_estimate_human: '   ' }), '');
+  assert.equal(Core.formatBsEstimate({}), '');
+  assert.equal(Core.formatBsEstimate(null), '');
+});
+
+test('formatStatEstimate combines battle stats and Fair Fight', () => {
+  assert.equal(Core.formatStatEstimate({ bs_estimate_human: '450M', fair_fight: 2.15 }), 'Est 450M · FF 2.15');
+  assert.equal(Core.formatStatEstimate({ bs_estimate: 1200000000, fairFight: 3.5 }), 'Est 1.2B · FF 3.50');
+  assert.equal(Core.formatStatEstimate({ bs_estimate_human: '85k' }), 'Est 85k');
+  assert.equal(Core.formatStatEstimate({ fair_fight: 2.1 }), 'FF 2.10');
+  assert.equal(Core.formatStatEstimate({}), '');
+  assert.equal(Core.formatStatEstimate(null), '');
+  assert.equal(Core.ffTier(2.1), 'safe');
+  assert.equal(Core.ffTier(3.0), 'mid');
+  assert.equal(Core.ffTier(4.2), 'hot');
 });
 
 test('autoWatchRrGames watches games at or above the threshold and respects Off', () => {

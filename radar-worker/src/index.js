@@ -475,6 +475,7 @@ async function runTick(env) {
         activity: target.activity,
         fairFight: target.fairFight,
         bsHuman: ff.bsHuman,
+        bsEstimate: ff.bsEstimate,
         mugMin: range.min,
         mugMax: range.max,
         clothing: item.clothing,

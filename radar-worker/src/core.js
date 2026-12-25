@@ -502,6 +502,8 @@ function compactFeedAlert(alert, now) {
   const mugMin = Number(a.mugMin != null ? a.mugMin : (range && (range.min != null ? range.min : range.low)));
   const mugMax = Number(a.mugMax != null ? a.mugMax : (range && (range.max != null ? range.max : range.high)));
   const ff = parseFfNumber(a.fairFight != null ? a.fairFight : a.fair_fight);
+  const bsHuman = cleanText(a.bsHuman || a.bs_estimate_human || a.bsEstimateHuman || '', 24);
+  const bsEstimate = parseFfNumber(a.bsEstimate != null ? a.bsEstimate : a.bs_estimate);
   return {
     id,
     playerId,
@@ -513,7 +515,10 @@ function compactFeedAlert(alert, now) {
     status,
     statusDesc,
     fairFight: ff,
-    bsHuman: cleanText(a.bsHuman || a.bs_estimate_human || '', 24),
+    bsHuman,
+    bsEstimate,
+    bs_estimate: bsEstimate,
+    bs_estimate_human: bsHuman,
     mugMin: Number.isFinite(mugMin) ? mugMin : 0,
     mugMax: Number.isFinite(mugMax) ? mugMax : 0,
     clothing: !!(a.clothing),
