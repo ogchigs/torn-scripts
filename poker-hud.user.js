@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Shark
 // @namespace    https://github.com/ogchigs/torn-scripts
-// @version      2.1.0
-// @description  100% local, read-only Torn PDA & desktop Texas Hold'em HUD: profile-weighted equity, exploitative advice, board danger, showdown memory, table softness, and on-screen action highlighting.
+// @version      2.2.0
+// @description  100% local, read-only Torn PDA & desktop Texas Hold'em HUD: profile-weighted equity, exploitative advice, board danger, showdown memory, table softness, high-stakes exit monitor, and on-screen action highlighting.
 // @author       OGChigs
 // @match        *://www.torn.com/page.php?sid=holdem*
 // @match        *://torn.com/page.php?sid=holdem*
@@ -21,7 +21,13 @@
 (function () {
   'use strict';
 
-  const VERSION = '2.1.0';
+  const VERSION = '2.2.0';
+  const DEFAULT_MIN_EXIT_CASH = 5000000;
+  const EXIT_MISSING_TICKS = 2;
+  const EXIT_COOLDOWN_MS = 90000;
+  const EXIT_HISTORY_CAP = 20;
+  const EXIT_BANNER_CAP = 2;
+  const EXIT_CASH_OPTIONS = [1000000, 5000000, 10000000, 50000000, 100000000];
   const INACTIVE_SEAT_RE = /\b(fold(?:ed)?|waiting\s*bb|wait(?:ing)?\s+for\s+bb|sit(?:ting)?\s*out|away|joining|empty|open\s*seat|bust(?:ed)?|out)\b/i;
   const HIGHLIGHT_CLASSES = [
     'shark-btn-highlight',
@@ -443,7 +449,13 @@
     return { equity: total ? share / total : 0, samples: total, method: 'exact' };
   }
 
-  function knownVillainEquity(hero, board, villainHands) {
+  function rngFromOpts(opts) {
+    if (opts && typeof opts.rng === 'function') return opts.rng;
+    if (opts && opts.seed != null && Number.isFinite(Number(opts.seed))) return mulberry32(Number(opts.seed));
+    return Math.random;
+  }
+
+  function knownVillainEquity(hero, board, villainHands, rng) {
     const villains = villainHands.map((h) => normalizeCards(h));
     const used = hero.concat(board);
     villains.forEach((v) => used.push.apply(used, v));
@@ -479,11 +491,11 @@
       return { equity: total ? share / total : 0, samples: total, method: 'exact' };
     }
     const iterations = 4000;
-    const rng = Math.random;
+    const rand = typeof rng === 'function' ? rng : Math.random;
     let share = 0;
     for (let n = 0; n < iterations; n++) {
       const live = deck.slice();
-      shuffleInPlace(live, rng);
+      shuffleInPlace(live, rand);
       const full = board.concat(live.slice(0, need));
       const hs = evaluateCards(hero.concat(full)).score;
       const vs = villains.map((v) => evaluateCards(v.concat(full)).score);
@@ -765,6 +777,7 @@
       rangeSignature(opts.villainProfiles),
       (opts.villainHands || []).map((h) => cardIds(h).join('')).join('|'),
       String(opts.iterations || 0),
+      opts.seed != null ? 's' + String(opts.seed) : '',
     ].join('/');
   }
 
@@ -784,8 +797,9 @@
       return { equity: hit.equity, samples: hit.samples, method: hit.method, cached: true };
     }
     let result;
+    const rng = rngFromOpts(opts);
     if (opts.villainHands && opts.villainHands.length) {
-      result = knownVillainEquity(hero, board, opts.villainHands);
+      result = knownVillainEquity(hero, board, opts.villainHands, rng);
     }
     const ranged = Array.isArray(opts.villainProfiles) && opts.villainProfiles.length > 0;
     if (!result && opponents === 1 && board.length >= 4 && !opts.facingRaise && !ranged) {
@@ -794,7 +808,6 @@
     if (!result) {
       const iterations = opts.iterations || (board.length === 0 ? 2000 : 1800);
       const budget = opts.timeBudgetMs == null ? 0 : opts.timeBudgetMs;
-      const rng = opts.rng || Math.random;
       result = monteCarloEquity(
         hero, board, opponents, iterations, budget, !!opts.facingRaise, rng,
         opts.villainProfiles, street, !!opts.facing3Bet
@@ -1395,6 +1408,7 @@
       facedBet: 0,
       note: '',
       lastSeen: 0,
+      userId: null,
       showdowns: [],
     };
   }
@@ -1755,6 +1769,254 @@
     return null;
   }
 
+  function normalizeUserId(value) {
+    const raw = String(value == null ? '' : value).trim();
+    if (!/^\d+$/.test(raw)) return null;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 100) return null;
+    return String(Math.round(n));
+  }
+
+  function hrefOf(el) {
+    if (!el) return '';
+    if (el.getAttribute) {
+      const attr = el.getAttribute('href');
+      if (attr) return String(attr);
+    }
+    return el.href ? String(el.href) : '';
+  }
+
+  function attrOf(el, name) {
+    if (!el) return '';
+    if (el.getAttribute) {
+      const v = el.getAttribute(name);
+      if (v != null && v !== '') return String(v);
+    }
+    if (el.dataset) {
+      if (name === 'data-user-id' && el.dataset.userId) return String(el.dataset.userId);
+      if (name === 'data-player-id' && el.dataset.playerId) return String(el.dataset.playerId);
+    }
+    if (el[name] != null && el[name] !== '') return String(el[name]);
+    const camel = name.replace(/^data-/, '').replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+    if (el[camel] != null && el[camel] !== '') return String(el[camel]);
+    return '';
+  }
+
+  function collectSeatNodes(root, out) {
+    if (!root) return out;
+    out.push(root);
+    const kids = root.children || root.childNodes || [];
+    for (let i = 0; i < kids.length; i++) collectSeatNodes(kids[i], out);
+    return out;
+  }
+
+  function extractSeatUserId(seatEl) {
+    if (!seatEl) return null;
+    const root = seatEl.el || seatEl;
+    const nodes = [];
+    if (typeof root.querySelectorAll === 'function') {
+      try {
+        Array.prototype.slice.call(root.querySelectorAll('a[href], [href], [data-user-id], [data-player-id]')).forEach((n) => nodes.push(n));
+      } catch (e) { /* fall through to tree walk */ }
+    }
+    collectSeatNodes(root, nodes);
+    for (let i = 0; i < nodes.length; i++) {
+      const href = hrefOf(nodes[i]);
+      const m = href.match(/[?&#]XID=(\d+)/i);
+      const fromXid = m ? normalizeUserId(m[1]) : null;
+      if (fromXid) return fromXid;
+    }
+    const dataNames = ['data-user-id', 'data-player-id'];
+    for (let i = 0; i < nodes.length; i++) {
+      for (let j = 0; j < dataNames.length; j++) {
+        const fromData = normalizeUserId(attrOf(nodes[i], dataNames[j]));
+        if (fromData) return fromData;
+      }
+    }
+    const idMatch = String(root.id || seatEl.id || '').match(/^player-(\d+)$/);
+    if (idMatch) return normalizeUserId(idMatch[1]);
+    return normalizeUserId(seatEl.userId);
+  }
+
+  function seatOccupied(seat) {
+    if (!seat) return false;
+    if (seat.isHero) return true;
+    return !!(seat.name || seat.userId);
+  }
+
+  function seatTrackKey(seat) {
+    if (!seat) return '';
+    if (seat.userId) return 'u:' + String(seat.userId);
+    const name = String(seat.name || '').trim().toLowerCase();
+    if (name) return 'n:' + name;
+    return seat.id ? 's:' + seat.id : '';
+  }
+
+  function seatsMatch(a, b) {
+    if (!a || !b) return false;
+    if (a.userId && b.userId && String(a.userId) === String(b.userId)) return true;
+    const an = String(a.name || '').trim().toLowerCase();
+    const bn = String(b.name || '').trim().toLowerCase();
+    return !!(an && bn && an === bn);
+  }
+
+  function emptyExitTracker() {
+    return { seated: {}, lastAlert: {}, exits: [] };
+  }
+
+  function logShowsExit(name, logLines) {
+    const n = String(name || '').trim();
+    if (!n) return false;
+    return (logLines || []).some((line) => {
+      const text = String(line || '');
+      if (text.indexOf(n) === -1) return false;
+      return /left the table/i.test(text) || /stood up/i.test(text);
+    });
+  }
+
+  function attackUrlFor(userId) {
+    return userId ? 'https://www.torn.com/loader.php?sid=attack&user2ID=' + userId : '';
+  }
+
+  function profileUrlFor(userId) {
+    return userId ? 'https://www.torn.com/profiles.php?XID=' + userId : '';
+  }
+
+  function rememberSeat(tracker, seat, now) {
+    const key = seatTrackKey(seat);
+    if (!key) return;
+    const prev = tracker.seated[key] || {};
+    const stack = seat.stack != null && Number.isFinite(Number(seat.stack)) ? Number(seat.stack) : prev.stack;
+    tracker.seated[key] = {
+      name: seat.name || prev.name || '',
+      userId: seat.userId || prev.userId || null,
+      stack: stack,
+      lastSeenTs: now,
+      missingTicks: 0,
+      isHero: !!seat.isHero,
+      id: seat.id || prev.id || '',
+    };
+  }
+
+  function findTrackedKey(tracker, seat) {
+    const direct = seatTrackKey(seat);
+    if (direct && tracker.seated[direct]) return direct;
+    const keys = Object.keys(tracker.seated);
+    for (let i = 0; i < keys.length; i++) {
+      if (seatsMatch(tracker.seated[keys[i]], seat)) return keys[i];
+    }
+    return direct;
+  }
+
+  function currHasPlayer(currSeats, rec) {
+    return (currSeats || []).some((seat) => seatOccupied(seat) && seatsMatch(seat, rec));
+  }
+
+  function detectTableExits(prevSeats, currSeats, opts) {
+    const options = opts || {};
+    const tracker = options.tracker || emptyExitTracker();
+    if (!options.tracker) options.tracker = tracker;
+    if (!tracker.seated) tracker.seated = {};
+    if (!tracker.lastAlert) tracker.lastAlert = {};
+    if (!tracker.exits) tracker.exits = [];
+    const now = options.now != null ? options.now : Date.now();
+    const minExitCash = options.minExitCash != null ? Number(options.minExitCash) : DEFAULT_MIN_EXIT_CASH;
+    const cooldownMs = options.cooldownMs != null ? Number(options.cooldownMs) : EXIT_COOLDOWN_MS;
+    const logLines = options.logLines || [];
+    const curr = (currSeats || []).filter(Boolean);
+    const prev = (prevSeats || []).filter(Boolean);
+    const fired = [];
+
+    if (!curr.length) {
+      tracker.seated = {};
+      return fired;
+    }
+
+    prev.forEach((seat) => {
+      if (!seatOccupied(seat)) return;
+      const key = findTrackedKey(tracker, seat) || seatTrackKey(seat);
+      if (!key) return;
+      if (!tracker.seated[key]) rememberSeat(tracker, seat, now);
+    });
+
+    curr.forEach((seat) => {
+      if (!seatOccupied(seat)) return;
+      const existingKey = findTrackedKey(tracker, seat);
+      if (existingKey && existingKey !== seatTrackKey(seat) && tracker.seated[existingKey]) {
+        const rec = tracker.seated[existingKey];
+        delete tracker.seated[existingKey];
+        rememberSeat(tracker, Object.assign({}, rec, seat, { stack: seat.stack != null ? seat.stack : rec.stack }), now);
+      } else {
+        rememberSeat(tracker, seat, now);
+      }
+    });
+
+    Object.keys(tracker.seated).forEach((key) => {
+      const rec = tracker.seated[key];
+      if (currHasPlayer(curr, rec)) {
+        rec.missingTicks = 0;
+        rec.lastSeenTs = now;
+        return;
+      }
+      rec.missingTicks = (rec.missingTicks || 0) + 1;
+      const immediate = logShowsExit(rec.name, logLines);
+      if (!immediate && rec.missingTicks < EXIT_MISSING_TICKS) return;
+      delete tracker.seated[key];
+      if (rec.isHero) return;
+      const stack = Number(rec.stack);
+      if (!Number.isFinite(stack) || stack <= 0) return;
+      if (stack < minExitCash) return;
+      const coolKey = rec.userId ? 'u:' + rec.userId : 'n:' + String(rec.name || key).trim().toLowerCase();
+      const last = tracker.lastAlert[coolKey];
+      if (last != null && now - last < cooldownMs) return;
+      tracker.lastAlert[coolKey] = now;
+      const userId = rec.userId ? String(rec.userId) : '';
+      const exit = {
+        id: coolKey + ':' + now,
+        name: rec.name || 'Unknown',
+        userId: userId || null,
+        stack: stack,
+        mugMin: Math.round(stack * 0.05),
+        mugMax: Math.round(stack * 0.10),
+        ts: now,
+        attackUrl: attackUrlFor(userId),
+        profileUrl: profileUrlFor(userId),
+      };
+      fired.push(exit);
+      tracker.exits = [exit].concat(tracker.exits).slice(0, EXIT_HISTORY_CAP);
+    });
+
+    return fired;
+  }
+
+  function isSpectating(snap) {
+    if (!snap) return true;
+    const seatedHero = (snap.seats || []).some((s) => s && s.isHero);
+    const cards = snap.hero || [];
+    return !seatedHero || cards.length < 2;
+  }
+
+  function seatedPlayers(snap) {
+    return ((snap && snap.seats) || []).filter((s) => seatOccupied(s));
+  }
+
+  function tableCash(snap) {
+    return seatedPlayers(snap).reduce((sum, s) => sum + (Number(s.stack) || 0), 0);
+  }
+
+  function watchingSummary(snap) {
+    const seated = seatedPlayers(snap);
+    return 'WATCHING · ' + seated.length + ' seated · ' + formatMoney(tableCash(snap)) + ' on table';
+  }
+
+  function formatAgo(ts, now) {
+    const sec = Math.max(0, Math.round(((now != null ? now : Date.now()) - (ts || 0)) / 1000));
+    if (sec < 60) return sec + 's ago';
+    const min = Math.floor(sec / 60);
+    if (min < 60) return min + 'm ago';
+    return Math.floor(min / 60) + 'h ago';
+  }
+
   function readName(seat) {
     const el = qs(seat, '[class*="name___"], [class*="playerName"], [class*="userName"]');
     const text = ((el && el.textContent) || '').trim();
@@ -1882,6 +2144,7 @@
       return {
         id: seat.id || '',
         name: readName(seat),
+        userId: extractSeatUserId(seat),
         stack: readStack(seat),
         bet: readBet(seat),
         cards,
@@ -1976,6 +2239,17 @@
     computeTableSoftness,
     compactHoleLabel,
     formatShowdownLine,
+    extractSeatUserId,
+    detectTableExits,
+    emptyExitTracker,
+    isSpectating,
+    watchingSummary,
+    formatAgo,
+    seatedPlayers,
+    tableCash,
+    DEFAULT_MIN_EXIT_CASH,
+    EXIT_COOLDOWN_MS,
+    EXIT_HISTORY_CAP,
     SHOWDOWN_CAP,
     MAX_PLAYERS,
   };
@@ -2032,8 +2306,18 @@
     expanded: false,
     highlightAction: true,
     pos: null,
+    exitAlerts: true,
+    minExitCash: DEFAULT_MIN_EXIT_CASH,
+    exitSound: false,
+    exitVibrate: true,
   }, storeGet('settings', {}));
   if (settings.highlightAction == null) settings.highlightAction = true;
+  if (settings.exitAlerts == null) settings.exitAlerts = true;
+  if (settings.minExitCash == null || EXIT_CASH_OPTIONS.indexOf(Number(settings.minExitCash)) === -1) {
+    settings.minExitCash = DEFAULT_MIN_EXIT_CASH;
+  }
+  if (settings.exitSound == null) settings.exitSound = false;
+  if (settings.exitVibrate == null) settings.exitVibrate = true;
 
   let profileStore = storeGet('profiles', { players: {}, order: [] });
   if (!profileStore.players) profileStore = { players: {}, order: [] };
@@ -2059,9 +2343,24 @@
   let lastSoftness = { score: 50, label: 'NEUTRAL', avgVpip: 0.3, fishCount: 0, trackedCount: 0 };
   let tickTimer = 0;
   let observer = null;
+  const exitTracker = storeGet('exits', emptyExitTracker());
+  if (!exitTracker.seated) exitTracker.seated = {};
+  if (!exitTracker.lastAlert) exitTracker.lastAlert = {};
+  if (!Array.isArray(exitTracker.exits)) exitTracker.exits = [];
+  exitTracker.seated = {};
+  let unseenExits = Number(storeGet('unseenExits', 0)) || 0;
+  let activeBanners = [];
 
   function saveSettings() { storeSet('settings', settings); }
   function saveProfiles() { storeSet('profiles', profileStore); }
+  function saveExits() {
+    storeSet('exits', {
+      seated: {},
+      lastAlert: exitTracker.lastAlert || {},
+      exits: (exitTracker.exits || []).slice(0, EXIT_HISTORY_CAP),
+    });
+    storeSet('unseenExits', unseenExits);
+  }
 
   function playerKey(seat) {
     return (seat.name || seat.id || '').trim() || seat.id;
@@ -2074,6 +2373,7 @@
     lruTouch(profileStore, key);
     profileStore.players[key].lastSeen = Date.now();
     if (seat.name) profileStore.players[key].name = seat.name;
+    if (seat.userId) profileStore.players[key].userId = seat.userId;
     return profileStore.players[key];
   }
 
@@ -2378,6 +2678,21 @@
     '.drawerhead b { font-size: 15px; letter-spacing: .04em; }',
     '.badges { position: fixed; inset: 0; pointer-events: none; z-index: 2147482000; }',
     '.badge { position: absolute; pointer-events: none; font: 10px/1 system-ui, sans-serif; padding: 2px 5px; border-radius: 6px; background: rgba(20,17,13,.88); color: #f4efe4; border: 1px solid #c9a227; }',
+    '.alerts { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; width: min(390px, calc(100vw - 12px)); }',
+    '.cashout { background: #2a1208; border: 1px solid #f59e0b; border-radius: 12px; padding: 8px; color: #fff7ed; box-shadow: 0 8px 20px rgba(0,0,0,.5); }',
+    '.cashout b { display: block; font-size: 13px; letter-spacing: .02em; }',
+    '.cashout .mug { color: #fde68a; margin-top: 2px; }',
+    '.cashout .ago { color: #fdba74; font-size: 11px; }',
+    '.cashout .acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; align-items: center; }',
+    '.cashout a.atk { background: #dc2626; color: #fff; font-weight: 800; text-decoration: none; border-radius: 8px; padding: 8px 12px; min-height: 36px; display: inline-flex; align-items: center; }',
+    '.cashout a.prof, .cashout button.fallback { background: #3f2e10; color: #fde68a; text-decoration: none; border: 1px solid #c9a227; border-radius: 8px; padding: 8px 10px; min-height: 36px; display: inline-flex; align-items: center; cursor: pointer; }',
+    '.cashout button.dismiss { margin-left: auto; min-width: 36px; min-height: 36px; border: 0; background: transparent; color: #fff7ed; font-size: 18px; cursor: pointer; }',
+    '.tabs button .badgecount { display: inline-block; min-width: 16px; margin-left: 4px; padding: 0 5px; border-radius: 99px; background: #b42318; color: #fff; font-size: 10px; font-weight: 800; }',
+    '.exitrow { border-bottom: 1px solid #2a241b; padding: 8px 0; }',
+    '.exitrow .acts { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; }',
+    '.exitrow a.atk { background: #dc2626; color: #fff; font-weight: 800; text-decoration: none; border-radius: 8px; padding: 6px 10px; }',
+    '.exitrow a.prof, .exitrow button.fallback { background: #3f2e10; color: #fde68a; text-decoration: none; border: 1px solid #c9a227; border-radius: 8px; padding: 6px 10px; cursor: pointer; }',
+    '@media (prefers-reduced-motion: reduce) { .cashout { transition: none; } }',
   ].join('\n');
 
   const host = document.createElement('div');
@@ -2397,9 +2712,10 @@
   softEl.hidden = true;
   const expBtn = h('button', { class: 'exp', type: 'button' }, 'Expand');
   pill.append(actEl, eqEl, oddsEl, outsEl, softEl, expBtn);
+  const alerts = h('div', { class: 'alerts', role: 'region', 'aria-label': 'Cash-out alerts', 'aria-live': 'polite' });
   const drawer = h('div', { class: 'drawer' });
   drawer.hidden = true;
-  wrap.append(pill, drawer);
+  wrap.append(pill, alerts, drawer);
   const badges = h('div', { class: 'badges' });
   shadow.append(wrap, badges);
   document.documentElement.appendChild(host);
@@ -2552,6 +2868,149 @@
     return box;
   }
 
+  function playExitChime() {
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      const ctx = new Ctx();
+      function beep(at, freq) {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = freq;
+        gain.gain.setValueAtTime(0.0001, at);
+        gain.gain.exponentialRampToValueAtTime(0.07, at + 0.01);
+        gain.gain.exponentialRampToValueAtTime(0.0001, at + 0.09);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(at);
+        osc.stop(at + 0.1);
+      }
+      const t0 = ctx.currentTime;
+      beep(t0, 880);
+      beep(t0 + 0.14, 1175);
+    } catch (e) { /* audio unavailable */ }
+  }
+
+  function pingExitAlert() {
+    if (settings.exitVibrate !== false) {
+      try { if (navigator.vibrate) navigator.vibrate([120, 60, 120]); } catch (e) { /* vibrate unsupported */ }
+    }
+    if (settings.exitSound) playExitChime();
+  }
+
+  function dismissBanner(id) {
+    activeBanners = activeBanners.filter((b) => b.id !== id);
+    renderExitBanners();
+  }
+
+  function openExitsTab() {
+    settings.expanded = true;
+    tab = 'exits';
+    unseenExits = 0;
+    saveSettings();
+    saveExits();
+    renderPill();
+  }
+
+  function exitActionNodes(exit, compact) {
+    const nodes = [];
+    if (exit.userId && exit.attackUrl) {
+      nodes.push(h('a', { class: 'atk', href: exit.attackUrl, target: '_blank', rel: 'noopener noreferrer' }, 'ATTACK'));
+    }
+    if (exit.userId && exit.profileUrl) {
+      nodes.push(h('a', { class: 'prof', href: exit.profileUrl, target: '_blank', rel: 'noopener noreferrer' }, 'Profile'));
+    }
+    if (!exit.userId) {
+      const searchBtn = h('button', { class: 'fallback', type: 'button' }, 'Search');
+      searchBtn.addEventListener('click', function () { openExitsTab(); });
+      const logBtn = h('button', { class: 'fallback', type: 'button' }, 'Log');
+      logBtn.addEventListener('click', function () { openExitsTab(); });
+      nodes.push(searchBtn, logBtn);
+    }
+    if (compact) return nodes;
+    return nodes;
+  }
+
+  function renderExitBanners() {
+    while (alerts.firstChild) alerts.removeChild(alerts.firstChild);
+    const now = Date.now();
+    activeBanners.slice(0, EXIT_BANNER_CAP).forEach((exit) => {
+      const card = h('div', { class: 'cashout' });
+      card.append(h('b', {}, 'CASH OUT · ' + (exit.name || 'Unknown') + ' left with ' + formatMoney(exit.stack)));
+      card.append(h('div', { class: 'mug' }, 'Est. mug ' + formatMoney(exit.mugMin) + '–' + formatMoney(exit.mugMax)));
+      const ago = h('div', { class: 'ago' });
+      ago.textContent = formatAgo(exit.ts, now);
+      card.append(ago);
+      const acts = h('div', { class: 'acts' });
+      exitActionNodes(exit, true).forEach((n) => acts.append(n));
+      const dismiss = h('button', { class: 'dismiss', type: 'button', 'aria-label': 'Dismiss cash-out alert' }, '×');
+      dismiss.addEventListener('click', function () { dismissBanner(exit.id); });
+      acts.append(dismiss);
+      card.append(acts);
+      alerts.append(card);
+    });
+  }
+
+  function renderExitsTab() {
+    const box = h('div');
+    const head = h('div', { class: 'tablehead' });
+    head.append(h('b', {}, 'High-stakes exits'));
+    const clear = h('button', { type: 'button' }, 'Clear Exits');
+    clear.addEventListener('click', function () {
+      exitTracker.exits = [];
+      activeBanners = [];
+      unseenExits = 0;
+      saveExits();
+      renderExitBanners();
+      renderDrawer();
+    });
+    head.append(clear);
+    box.append(head);
+    const rows = (exitTracker.exits || []).slice(0, EXIT_HISTORY_CAP);
+    if (!rows.length) {
+      box.append(h('div', { class: 'muted' }, 'No qualifying cash-outs yet. Shark watches this table while you play or spectate.'));
+      return box;
+    }
+    const now = Date.now();
+    rows.forEach((exit) => {
+      const row = h('div', { class: 'exitrow' });
+      row.append(h('div', {}, (exit.name || 'Unknown') + ' · ' + formatMoney(exit.stack)));
+      row.append(h('div', { class: 'muted' }, 'Est. mug ' + formatMoney(exit.mugMin) + '–' + formatMoney(exit.mugMax) + ' · ' + formatAgo(exit.ts, now)));
+      const acts = h('div', { class: 'acts' });
+      exitActionNodes(exit, false).forEach((n) => acts.append(n));
+      row.append(acts);
+      box.append(row);
+    });
+    return box;
+  }
+
+  function handleTableExits(prev, snap) {
+    const fired = detectTableExits(prev && prev.seats, snap && snap.seats, {
+      tracker: exitTracker,
+      minExitCash: settings.minExitCash,
+      logLines: readLogLines(document),
+      now: Date.now(),
+    });
+    if (!fired.length) {
+      renderExitBanners();
+      return;
+    }
+    fired.forEach((exit) => {
+      unseenExits += 1;
+      if (settings.exitAlerts !== false) {
+        activeBanners = [exit].concat(activeBanners).slice(0, EXIT_BANNER_CAP);
+        pingExitAlert();
+      }
+    });
+    saveExits();
+    renderExitBanners();
+    if (settings.expanded && tab === 'exits') {
+      unseenExits = 0;
+      saveExits();
+    }
+  }
+
   function renderSettingsTab() {
     const box = h('div');
     box.append(h('div', { class: 'muted' }, 'Mode'));
@@ -2597,6 +3056,45 @@
     });
     hlLabel.append(hl, document.createTextNode(' Highlight action button'));
     box.append(hlLabel);
+    const exitLabel = h('label');
+    const exitToggle = h('input', { type: 'checkbox' });
+    exitToggle.checked = settings.exitAlerts !== false;
+    exitToggle.addEventListener('change', function () {
+      settings.exitAlerts = exitToggle.checked;
+      saveSettings();
+    });
+    exitLabel.append(exitToggle, document.createTextNode(' High-stakes exit alerts'));
+    box.append(exitLabel);
+    box.append(h('div', { class: 'muted' }, 'Exit alert threshold'));
+    const exitCash = h('select');
+    [['$1M', 1000000], ['$5M', 5000000], ['$10M', 10000000], ['$50M', 50000000], ['$100M', 100000000]].forEach((pair) => {
+      const opt = h('option', { value: String(pair[1]) }, pair[0]);
+      if (Number(settings.minExitCash) === pair[1]) opt.selected = true;
+      exitCash.append(opt);
+    });
+    exitCash.addEventListener('change', function () {
+      settings.minExitCash = Number(exitCash.value) || DEFAULT_MIN_EXIT_CASH;
+      saveSettings();
+    });
+    box.append(exitCash);
+    const soundLabel = h('label');
+    const sound = h('input', { type: 'checkbox' });
+    sound.checked = !!settings.exitSound;
+    sound.addEventListener('change', function () {
+      settings.exitSound = sound.checked;
+      saveSettings();
+    });
+    soundLabel.append(sound, document.createTextNode(' Exit alert chime'));
+    box.append(soundLabel);
+    const vibLabel = h('label');
+    const vib = h('input', { type: 'checkbox' });
+    vib.checked = settings.exitVibrate !== false;
+    vib.addEventListener('change', function () {
+      settings.exitVibrate = vib.checked;
+      saveSettings();
+    });
+    vibLabel.append(vib, document.createTextNode(' Exit alert vibrate'));
+    box.append(vibLabel);
     const dbgLabel = h('label');
     const dbg = h('input', { type: 'checkbox' });
     dbg.checked = !!settings.debug;
@@ -2644,24 +3142,49 @@
     head.append(h('b', {}, 'Shark'), h('span', { class: 'muted' }, 'v' + VERSION));
     drawer.append(head);
     const tabs = h('div', { class: 'tabs' });
-    [['hand', 'Live Hand'], ['table', 'Table'], ['settings', 'Settings']].forEach((pair) => {
-      const btn = h('button', { type: 'button', class: tab === pair[0] ? 'on' : '' }, pair[1]);
-      btn.addEventListener('click', function () { tab = pair[0]; renderDrawer(); });
+    [['hand', 'Live Hand'], ['table', 'Table'], ['exits', 'Exits'], ['settings', 'Settings']].forEach((pair) => {
+      const btn = h('button', { type: 'button', class: tab === pair[0] ? 'on' : '' });
+      btn.append(document.createTextNode(pair[1]));
+      if (pair[0] === 'exits' && unseenExits > 0) {
+        const badge = h('span', { class: 'badgecount' });
+        badge.textContent = String(unseenExits);
+        btn.append(badge);
+      }
+      btn.addEventListener('click', function () {
+        tab = pair[0];
+        if (tab === 'exits') {
+          unseenExits = 0;
+          saveExits();
+        }
+        renderDrawer();
+      });
       tabs.append(btn);
     });
     drawer.append(tabs);
     if (tab === 'hand') drawer.append(renderHandTab());
     else if (tab === 'table') drawer.append(renderTableTab());
+    else if (tab === 'exits') drawer.append(renderExitsTab());
     else drawer.append(renderSettingsTab());
   }
 
   function renderPill() {
-    const action = (lastAdvice && lastAdvice.action) || 'WAIT';
-    actEl.className = 'act ' + action;
-    setText(actEl, action);
-    setText(eqEl, 'Eq: ' + (lastEquity && lastSnap && lastSnap.hero.length === 2 ? pct(lastEquity.equity) : '--'));
-    setText(oddsEl, 'Pot Odds: ' + (lastAdvice && lastAdvice.odds ? pct(lastAdvice.odds) : (lastAdvice && lastAdvice.canCheck ? '0%' : '--')));
-    setText(outsEl, 'Outs: ' + (lastOuts && lastSnap && lastSnap.board.length >= 3 && lastSnap.board.length < 5 ? String(lastOuts.cleanOuts) : '--'));
+    const spectating = isSpectating(lastSnap);
+    if (spectating) {
+      actEl.className = 'act WAIT';
+      setText(actEl, 'WATCHING');
+      setText(eqEl, watchingSummary(lastSnap).replace(/^WATCHING · /, ''));
+      oddsEl.hidden = true;
+      outsEl.hidden = true;
+    } else {
+      oddsEl.hidden = false;
+      outsEl.hidden = false;
+      const action = (lastAdvice && lastAdvice.action) || 'WAIT';
+      actEl.className = 'act ' + action;
+      setText(actEl, action);
+      setText(eqEl, 'Eq: ' + (lastEquity && lastSnap && lastSnap.hero.length === 2 ? pct(lastEquity.equity) : '--'));
+      setText(oddsEl, 'Pot Odds: ' + (lastAdvice && lastAdvice.odds ? pct(lastAdvice.odds) : (lastAdvice && lastAdvice.canCheck ? '0%' : '--')));
+      setText(outsEl, 'Outs: ' + (lastOuts && lastSnap && lastSnap.board.length >= 3 && lastSnap.board.length < 5 ? String(lastOuts.cleanOuts) : '--'));
+    }
     setText(expBtn, settings.expanded ? 'Close' : 'Expand');
     if (settings.expanded && lastSoftness && lastSoftness.label) {
       softEl.hidden = false;
@@ -2672,6 +3195,7 @@
     }
     drawer.hidden = !settings.expanded;
     if (settings.expanded) renderDrawer();
+    renderExitBanners();
   }
 
   function tick(force) {
@@ -2680,6 +3204,7 @@
     updateProfiles(lastSnap, snap);
     updateSession(snap);
     maybeRecordShowdowns(snap);
+    handleTableExits(lastSnap, snap);
     lastSnap = snap;
     if (changed) analyze(snap);
     else lastSoftness = computeTableSoftness(snap.seats, profileStore);
