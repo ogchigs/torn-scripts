@@ -16,6 +16,12 @@ import {
   applyClientSync,
   checkFeedAuth,
   emptyState,
+  extractXanaxReceipts,
+  applyXanaxPayments,
+  grantSubscription,
+  revokeSubscription,
+  licenseStatus,
+  emptyBillingState,
   COLOR_HIGH,
   COLOR_MID,
 } from '../src/core.js';
@@ -462,5 +468,169 @@ describe('checkFeedAuth', () => {
     assert.equal(missing.status, 401);
     assert.equal(wrong.ok, false);
     assert.equal(wrong.status, 401);
+  });
+});
+
+describe('extractXanaxReceipts', () => {
+  it('reads Torn v2 array logs with data.items', () => {
+    const receipts = extractXanaxReceipts({
+      log: [
+        {
+          id: 'v2-a',
+          timestamp: 1700000100,
+          data: { sender: 111, items: [{ id: 206, qty: 2 }] },
+        },
+        {
+          id: 'v2-skip',
+          timestamp: 1700000101,
+          data: { sender: 222, items: [{ id: 180, qty: 1 }] },
+        },
+      ],
+    });
+    assert.equal(receipts.length, 1);
+    assert.deepEqual(receipts[0], { logId: 'v2-a', senderId: '111', qty: 2, timestamp: 1700000100 });
+  });
+
+  it('reads Torn v1 object logs with data.item and data.from', () => {
+    const receipts = extractXanaxReceipts({
+      log: {
+        abc123: {
+          log: 4100,
+          timestamp: 1700000200,
+          data: { from: 333, item: 206, quantity: 3 },
+        },
+        def456: {
+          timestamp: 1700000201,
+          data: { sender: 444, item: 206 },
+        },
+      },
+    });
+    assert.equal(receipts.length, 2);
+    const byId = Object.fromEntries(receipts.map((row) => [row.logId, row]));
+    assert.deepEqual(byId.abc123, { logId: 'abc123', senderId: '333', qty: 3, timestamp: 1700000200 });
+    assert.deepEqual(byId.def456, { logId: 'def456', senderId: '444', qty: 1, timestamp: 1700000201 });
+  });
+
+  it('reads Torn item maps keyed by item id', () => {
+    const receipts = extractXanaxReceipts({
+      log: {
+        map1: { timestamp: 1, data: { sender: 555, items: { 206: 4 } } },
+      },
+    }, 206);
+    assert.equal(receipts.length, 1);
+    assert.equal(receipts[0].qty, 4);
+    assert.equal(receipts[0].senderId, '555');
+  });
+});
+
+describe('applyXanaxPayments', () => {
+  const now = 1_700_000_000;
+
+  it('credits 1 Xanax as 15 days and 2 Xanax as 30 days', () => {
+    const one = applyXanaxPayments(emptyBillingState(), [
+      { logId: 'p1', senderId: '111', qty: 1, timestamp: now },
+    ], now, 1, 15);
+    assert.equal(one.credited.length, 1);
+    assert.equal(one.state.subscribers['111'].expiresAt, now + 15 * 86400);
+    assert.equal(one.state.subscribers['111'].totalXanax, 1);
+
+    const two = applyXanaxPayments(emptyBillingState(), [
+      { logId: 'p2', senderId: '222', qty: 2, timestamp: now },
+    ], now, 1, 15);
+    assert.equal(two.state.subscribers['222'].expiresAt, now + 30 * 86400);
+    assert.equal(two.state.subscribers['222'].totalXanax, 2);
+  });
+
+  it('stacks renewals from the later of now or the previous expiry', () => {
+    const first = applyXanaxPayments(emptyBillingState(), [
+      { logId: 's1', senderId: '111', qty: 1, timestamp: now },
+    ], now, 1, 15);
+    const later = now + 5 * 86400;
+    const second = applyXanaxPayments(first.state, [
+      { logId: 's2', senderId: '111', qty: 1, timestamp: later },
+    ], later, 1, 15);
+    assert.equal(second.state.subscribers['111'].expiresAt, now + 30 * 86400);
+    assert.equal(second.state.subscribers['111'].totalXanax, 2);
+    assert.equal(second.state.subscribers['111'].lastPaidAt, later);
+  });
+
+  it('dedupes by logId and keeps the latest 500 processed IDs', () => {
+    const first = applyXanaxPayments(emptyBillingState(), [
+      { logId: 'dup', senderId: '111', qty: 1, timestamp: now },
+    ], now, 1, 15);
+    const again = applyXanaxPayments(first.state, [
+      { logId: 'dup', senderId: '111', qty: 1, timestamp: now },
+    ], now + 10, 1, 15);
+    assert.equal(again.credited.length, 0);
+    assert.equal(again.state.subscribers['111'].expiresAt, now + 15 * 86400);
+
+    const many = [];
+    for (let i = 0; i < 510; i++) many.push({ logId: 'n' + i, senderId: '999', qty: 0, timestamp: now });
+    const capped = applyXanaxPayments(emptyBillingState(), many, now, 1, 15);
+    assert.equal(capped.state.processedLogs.length, 500);
+    assert.equal(capped.state.processedLogs[0], 'n10');
+    assert.equal(capped.state.processedLogs[499], 'n509');
+  });
+});
+
+describe('grantSubscription and revokeSubscription', () => {
+  const now = 1_700_000_000;
+
+  it('grants and extends days from now or the current expiry', () => {
+    const granted = grantSubscription(emptyBillingState(), '111', 15, now, 'manual');
+    assert.equal(granted.subscribers['111'].expiresAt, now + 15 * 86400);
+    assert.equal(granted.subscribers['111'].note, 'manual');
+    const extended = grantSubscription(granted, 111, 10, now + 86400, 'again');
+    assert.equal(extended.subscribers['111'].expiresAt, now + 25 * 86400);
+    assert.equal(extended.subscribers['111'].note, 'again');
+  });
+
+  it('revokes a subscriber', () => {
+    const granted = grantSubscription(emptyBillingState(), '111', 15, now, '');
+    const revoked = revokeSubscription(granted, '111');
+    assert.equal(revoked.subscribers['111'], undefined);
+  });
+});
+
+describe('licenseStatus', () => {
+  const now = 1_700_000_000;
+  const config = {
+    ownerId: '2133812',
+    ownerName: 'OGChigs',
+    priceXanax: 1,
+    periodDays: 15,
+  };
+
+  it('lets owner 2133812 bypass payment', () => {
+    const license = licenseStatus(emptyBillingState(), 2133812, now, config);
+    assert.deepEqual(license, {
+      active: true,
+      owner: true,
+      playerId: '2133812',
+      expiresAt: null,
+      daysLeft: null,
+    });
+  });
+
+  it('reports an active subscriber with days left and pay-to details', () => {
+    const state = grantSubscription(emptyBillingState(), '555', 15, now, '');
+    const license = licenseStatus(state, '555', now, config);
+    assert.equal(license.active, true);
+    assert.equal(license.owner, false);
+    assert.equal(license.playerId, '555');
+    assert.equal(license.expiresAt, now + 15 * 86400);
+    assert.equal(license.daysLeft, 15);
+    assert.equal(license.payToId, '2133812');
+    assert.equal(license.payToName, 'OGChigs');
+    assert.equal(license.priceXanax, 1);
+    assert.equal(license.periodDays, 15);
+  });
+
+  it('reports an expired subscriber as inactive', () => {
+    const state = grantSubscription(emptyBillingState(), '555', 15, now, '');
+    const license = licenseStatus(state, '555', now + 16 * 86400, config);
+    assert.equal(license.active, false);
+    assert.equal(license.daysLeft, 0);
+    assert.equal(license.owner, false);
   });
 });
