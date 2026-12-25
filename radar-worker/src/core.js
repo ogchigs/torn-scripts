@@ -1,0 +1,525 @@
+/**
+ * Pure Mug Radar logic. No network, no Worker bindings, no secrets.
+ * Scoring and Mug 2.0 math follow Mug Desk.
+ */
+
+export const CLOTHING_TYPE = 5;
+export const CLOTHING_PENALTY = 40;
+export const FF_SAFE = 2.5;
+export const FF_MID = 3.5;
+export const HOT_VALUE_MULT = 5;
+export const FIRST_RUN_HOT_CAP = 3;
+export const HOT_LISTING_CAP = 5;
+export const COLOR_HIGH = 0x2ecc71;
+export const COLOR_MID = 0xf39c12;
+
+const BLOCKED_STATES = ['Traveling', 'Jail', 'Federal', 'Fallen', 'Abroad'];
+
+const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
+
+export function clamp(v, min, max, fallback) {
+  const n = typeof v === 'string' && v.trim() === '' ? NaN : Number(v);
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
+}
+
+export function parseBool(v, fallback) {
+  if (v == null || v === '') return !!fallback;
+  const s = String(v).trim().toLowerCase();
+  if (s === 'true' || s === '1' || s === 'yes') return true;
+  if (s === 'false' || s === '0' || s === 'no') return false;
+  return !!fallback;
+}
+
+export function parseItemIds(text) {
+  const seen = new Set();
+  const out = [];
+  String(text == null ? '' : text).split(/[^\d]+/).forEach((part) => {
+    const n = Number(part);
+    if (!part || !Number.isInteger(n) || n <= 0 || n > 999999 || seen.has(n)) return;
+    seen.add(n);
+    out.push(n);
+  });
+  return out;
+}
+
+export function parseTargetId(raw) {
+  const s = String(raw == null ? '' : raw).trim();
+  if (!/^\d{1,10}$/.test(s)) return null;
+  const n = Number(s);
+  return n > 0 && n <= 2147483647 ? String(n) : null;
+}
+
+export function formatMoney(n) {
+  if (!isNum(n)) return '-';
+  return (n < 0 ? '-$' : '$') + Math.abs(Math.round(n)).toLocaleString('en-US');
+}
+
+export function cleanText(v, max) {
+  return String(v == null ? '' : v).replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim().slice(0, max || 120);
+}
+
+/**
+ * Rotate `perTick` items from `items`, wrapping at the end.
+ * Returns { items, cursor } where cursor is the index for the next tick.
+ */
+export function pickItemsForTick(items, cursor, perTick) {
+  const list = Array.isArray(items) ? items.filter((id) => Number.isInteger(Number(id)) && Number(id) > 0).map(Number) : [];
+  if (!list.length) return { items: [], cursor: 0 };
+  const n = list.length;
+  const take = Math.max(1, Math.min(n, Math.floor(Number(perTick) || 1)));
+  let start = Math.floor(Number(cursor) || 0) % n;
+  if (start < 0) start += n;
+  const picked = [];
+  for (let i = 0; i < take; i++) picked.push(list[(start + i) % n]);
+  return { items: picked, cursor: (start + take) % n };
+}
+
+export function normalizeListing(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = raw.id != null && raw.id !== '' ? String(raw.id) : '';
+  const playerId = parseTargetId(raw.player_id != null ? raw.player_id : raw.playerId);
+  if (!id && !playerId) return null;
+  const quantity = Number(raw.quantity);
+  const price = Number(raw.price);
+  const total = Number(raw.total_value != null ? raw.total_value : raw.totalValue);
+  const qty = Number.isFinite(quantity) ? quantity : 0;
+  const unit = Number.isFinite(price) ? price : 0;
+  return {
+    id,
+    playerId: playerId || '',
+    playerName: cleanText(raw.player_name != null ? raw.player_name : raw.playerName, 40),
+    quantity: qty,
+    price: unit,
+    totalValue: Number.isFinite(total) ? total : Math.round(qty * unit),
+  };
+}
+
+export function listingsToMap(listings) {
+  const map = {};
+  (Array.isArray(listings) ? listings : []).forEach((raw) => {
+    const listing = normalizeListing(raw);
+    if (!listing) return;
+    const key = listing.id || ('p:' + listing.playerId);
+    map[key] = listing;
+  });
+  return map;
+}
+
+function prevEntries(prevMap) {
+  if (!prevMap) return [];
+  if (prevMap instanceof Map) return [...prevMap.values()].map(normalizeListing).filter(Boolean);
+  if (Array.isArray(prevMap)) return prevMap.map(normalizeListing).filter(Boolean);
+  if (typeof prevMap === 'object') {
+    return Object.keys(prevMap).map((k) => normalizeListing(prevMap[k])).filter(Boolean);
+  }
+  return [];
+}
+
+function findPrev(prevById, prevByPlayer, listing) {
+  if (listing.id && prevById.has(listing.id)) return prevById.get(listing.id);
+  if (listing.playerId && prevByPlayer.has(listing.playerId)) return prevByPlayer.get(listing.playerId);
+  return null;
+}
+
+/**
+ * Diff a Weav3r snapshot against the previous listing map.
+ * Quantity drops count when droppedQty * price >= minSaleValue.
+ * Brand-new listings count when total_value >= minSaleValue * 5.
+ * First run (empty prevMap) is capped so Discord is not flooded.
+ */
+export function diffWeav3rListings(prevMap, listings, minSaleValue, options) {
+  const opts = options || {};
+  const minSale = Number(minSaleValue) || 0;
+  const curr = (Array.isArray(listings) ? listings : []).map(normalizeListing).filter(Boolean);
+  const prev = prevEntries(prevMap);
+  const baseline = opts.baseline != null ? !!opts.baseline : prev.length === 0;
+  const hotCap = Math.max(0, Number(opts.hotCap != null ? opts.hotCap : (baseline ? FIRST_RUN_HOT_CAP : HOT_LISTING_CAP)));
+  const nextMap = listingsToMap(curr);
+
+  const prevById = new Map();
+  const prevByPlayer = new Map();
+  prev.forEach((row) => {
+    if (row.id) prevById.set(row.id, row);
+    if (row.playerId && !prevByPlayer.has(row.playerId)) prevByPlayer.set(row.playerId, row);
+  });
+
+  const events = [];
+  const hot = [];
+  const seenPlayers = new Set();
+
+  curr.forEach((listing) => {
+    const before = findPrev(prevById, prevByPlayer, listing);
+    if (!baseline && before && listing.playerId && before.quantity > listing.quantity) {
+      const droppedQty = before.quantity - listing.quantity;
+      const unit = before.price || listing.price;
+      const value = Math.round(droppedQty * unit);
+      if (value >= minSale) {
+        events.push({
+          kind: 'sale',
+          playerId: listing.playerId,
+          playerName: listing.playerName || before.playerName,
+          droppedQty,
+          price: unit,
+          value,
+          listingId: listing.id || before.id,
+        });
+        seenPlayers.add(listing.playerId);
+      }
+    }
+
+    const isNew = !before;
+    if (isNew && listing.playerId && listing.totalValue >= minSale * HOT_VALUE_MULT) {
+      hot.push({
+        kind: 'hot',
+        playerId: listing.playerId,
+        playerName: listing.playerName,
+        droppedQty: listing.quantity,
+        price: listing.price,
+        value: listing.totalValue,
+        listingId: listing.id,
+      });
+    }
+  });
+
+  hot.sort((a, b) => b.value - a.value);
+  hot.slice(0, hotCap).forEach((row) => {
+    if (seenPlayers.has(row.playerId)) return;
+    events.push(row);
+    seenPlayers.add(row.playerId);
+  });
+
+  return { events, nextMap, baseline };
+}
+
+export function extractExchangeTraders(payload) {
+  if (!payload || typeof payload !== 'object') return [];
+  let ids = [];
+  if (payload.status === 'success' && payload.data && Array.isArray(payload.data.ids)) {
+    ids = payload.data.ids;
+  } else if (Array.isArray(payload.ids)) {
+    ids = payload.ids;
+  } else if (Array.isArray(payload.data)) {
+    ids = payload.data;
+  } else if (Array.isArray(payload)) {
+    ids = payload;
+  }
+  const seen = new Set();
+  const out = [];
+  ids.forEach((raw) => {
+    const id = parseTargetId(raw && typeof raw === 'object' ? (raw.id != null ? raw.id : raw.player_id) : raw);
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    out.push(id);
+  });
+  return out;
+}
+
+/**
+ * Mug 2.0 payout range.
+ * base 5%–10% * (1 + 0.05 * merits + plunder / 100).
+ * Clothing Store (company_type === 5) multiplies both ends by 0.25.
+ * `plunder` is a percent (0–100). `clothing` may be a boolean or company type 5.
+ */
+export function mugRange(cash, merits, plunder, clothing) {
+  const money = clamp(cash, 0, Number.MAX_SAFE_INTEGER, 0);
+  const meritN = clamp(merits, 0, 10, 0);
+  const plunderPct = clamp(plunder, 0, 100, 0);
+  const isClothing = clothing === true || Number(clothing) === CLOTHING_TYPE;
+  const bonus = 1 + 0.05 * meritN + plunderPct / 100;
+  const cut = isClothing ? 0.25 : 1;
+  const roundRate = (r) => Math.round(r * 1e6) / 1e6;
+  const lowRate = roundRate(0.05 * bonus * cut);
+  const highRate = roundRate(0.10 * bonus * cut);
+  const min = Math.floor(money * lowRate + 1e-6);
+  const max = Math.floor(money * highRate + 1e-6);
+  return { min, max, low: min, high: max, lowRate, highRate, clothing: isClothing };
+}
+
+export function parseFfNumber(v) {
+  if (v == null || v === '') return null;
+  const n = typeof v === 'number' ? v : Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+export function isClothingStore(data) {
+  if (data === true || Number(data) === CLOTHING_TYPE) return true;
+  if (!data || typeof data !== 'object') return false;
+  const jobs = [data, data.job, data.profile && data.profile.job, data.company];
+  return jobs.some((job) => {
+    if (!job || typeof job !== 'object') return false;
+    const type = Number(job.company_type != null ? job.company_type : job.type_id);
+    if (type === CLOTHING_TYPE) return true;
+    const name = String(job.company_name || job.name || '').toLowerCase();
+    return name.indexOf('clothing store') !== -1;
+  });
+}
+
+export function factionIdFromProfile(data) {
+  const p = data && (data.profile || data);
+  if (!p || typeof p !== 'object') return null;
+  if (p.faction_id != null && p.faction_id !== '') {
+    const n = Number(p.faction_id);
+    return Number.isFinite(n) ? n : null;
+  }
+  if (p.faction && p.faction.faction_id != null) {
+    const n = Number(p.faction.faction_id);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+/**
+ * 0–100 Mug Score matching Mug Desk:
+ * Okay Offline/Idle/Online base, sale-size bonus, freshness, FF bonus/penalty,
+ * Clothing Store −40.
+ */
+export function computeMugScore(candidate, now, options) {
+  const c = candidate || {};
+  const opts = options || {};
+  const t = Number(now) || Math.floor(Date.now() / 1000);
+  const levelCap = Number(opts.maxLevel != null ? opts.maxLevel : c.maxLevel) || 0;
+  if (levelCap > 0 && isNum(Number(c.level)) && Number(c.level) > levelCap) {
+    return { score: 0, tier: 'LOW', excluded: true, why: 'Above max level' };
+  }
+  if (BLOCKED_STATES.includes(c.state)) {
+    return { score: 0, tier: 'LOW', excluded: true, why: c.state };
+  }
+  const clothing = !!(c.clothing || opts.clothing);
+  const hideClothing = opts.hideClothing != null ? !!opts.hideClothing : !!c.hideClothing;
+  if (clothing && hideClothing) {
+    return { score: 0, tier: 'LOW', excluded: true, why: 'CLOTHING (-75%)' };
+  }
+  const maxFF = Number(opts.maxFF != null ? opts.maxFF : c.maxFF) || 0;
+  const ff = parseFfNumber(c.fairFight != null ? c.fairFight : c.fair_fight);
+  if (maxFF > 0 && ff != null && ff > maxFF) {
+    return { score: 0, tier: 'LOW', excluded: true, why: 'Fair Fight ' + ff.toFixed(2) };
+  }
+
+  let score = 18;
+  if (c.state === 'Okay') {
+    if (c.activity === 'Offline') score = 84;
+    else if (c.activity === 'Idle') score = 80;
+    else if (c.activity === 'Online') score = 70;
+    else score = 62;
+  } else if (c.state === 'Hospital') {
+    const until = Number(c.until) || 0;
+    const left = until > 0 ? Math.max(0, until - t) : 9999;
+    score = left < 300 ? 52 + Math.round((1 - left / 300) * 16) : 24;
+  } else if (c.state) {
+    score = 12;
+  }
+
+  const value = Number(c.saleValue != null ? c.saleValue : c.value) || 0;
+  if (value >= 100000000) score += 14;
+  else if (value >= 25000000) score += 10;
+  else if (value >= 5000000) score += 5;
+
+  const detectedAt = Number(c.detectedAt) || t;
+  const age = Math.max(0, t - detectedAt);
+  if (age <= 30) score += 8;
+  else if (age <= 120) score += 4;
+  else if (age > 600) score -= 14;
+
+  if (ff != null && ff <= FF_SAFE) score += 8;
+  else if (ff != null && ff > FF_MID) score -= 8;
+
+  if (clothing) score -= CLOTHING_PENALTY;
+  score = Math.max(0, Math.min(100, Math.round(score)));
+  return {
+    score,
+    tier: score >= 70 ? 'HIGH' : score >= 40 ? 'MED' : 'LOW',
+    excluded: false,
+    why: clothing ? 'CLOTHING (-75%)' : '',
+  };
+}
+
+export function isRejected(cache, id, now, ttlSec) {
+  if (!cache || typeof cache !== 'object') return false;
+  const key = parseTargetId(id) || String(id || '');
+  if (!key) return false;
+  const at = Number(cache[key]);
+  if (!Number.isFinite(at) || at <= 0) return false;
+  const ttl = Number(ttlSec);
+  if (!Number.isFinite(ttl) || ttl <= 0) return false;
+  return (Number(now) - at) < ttl;
+}
+
+export function pruneMap(map, now, ttlSec) {
+  const out = {};
+  const t = Number(now) || 0;
+  const ttl = Number(ttlSec) || 0;
+  if (!map || typeof map !== 'object') return out;
+  Object.keys(map).forEach((key) => {
+    const at = Number(map[key]);
+    if (!Number.isFinite(at) || at <= 0) return;
+    if (ttl > 0 && t - at >= ttl) return;
+    out[key] = at;
+  });
+  return out;
+}
+
+export function onCooldown(cooldown, id, now, cooldownSec) {
+  if (!cooldown || typeof cooldown !== 'object') return false;
+  const key = parseTargetId(id) || String(id || '');
+  const at = Number(cooldown[key]);
+  const windowSec = Number(cooldownSec) || 0;
+  if (!Number.isFinite(at) || at <= 0 || windowSec <= 0) return false;
+  return (Number(now) - at) < windowSec;
+}
+
+/**
+ * Skip checks used before alerting: Clothing Store, own faction, max FF,
+ * max level, and the per-target alert cooldown.
+ */
+export function shouldSkipTarget(target, options) {
+  const t = target || {};
+  const o = options || {};
+  const now = Number(o.now) || Math.floor(Date.now() / 1000);
+
+  if (parseBool(o.hideClothing, false) && (t.clothing || isClothingStore(t.companyType) || isClothingStore(t))) {
+    return { skip: true, reject: true, reason: 'clothing' };
+  }
+
+  const skipFaction = Number(o.skipFactionId);
+  const factionId = t.factionId != null ? Number(t.factionId) : factionIdFromProfile(t);
+  if (skipFaction > 0 && Number.isFinite(factionId) && factionId === skipFaction) {
+    return { skip: true, reject: true, reason: 'faction' };
+  }
+
+  const maxFF = Number(o.maxFF) || 0;
+  const ff = parseFfNumber(t.fairFight != null ? t.fairFight : t.fair_fight);
+  if (maxFF > 0 && ff != null && ff > maxFF) {
+    return { skip: true, reject: true, reason: 'fair_fight' };
+  }
+
+  const maxLevel = Number(o.maxLevel) || 0;
+  if (maxLevel > 0 && t.level != null && Number(t.level) > maxLevel) {
+    return { skip: true, reject: true, reason: 'level' };
+  }
+
+  const cooldownSec = Number(o.alertCooldownSec != null ? o.alertCooldownSec : o.cooldownSec) || 0;
+  if (onCooldown(o.cooldown, t.id, now, cooldownSec)) {
+    return { skip: true, reject: false, reason: 'cooldown' };
+  }
+
+  return { skip: false, reject: false, reason: '' };
+}
+
+function statusLine(alert) {
+  const state = cleanText(alert.status || alert.state, 20) || 'Unknown';
+  const activity = cleanText(alert.activity, 20);
+  const level = alert.level != null && alert.level !== '' ? String(alert.level) : '?';
+  const label = state === 'Okay' && activity ? activity : state;
+  return label + ' · Level ' + level;
+}
+
+function ffLine(alert) {
+  const ff = parseFfNumber(alert.fairFight != null ? alert.fairFight : alert.fair_fight);
+  const bs = cleanText(alert.bsHuman || alert.bs_estimate_human || '', 24)
+    || (parseFfNumber(alert.bsEstimate != null ? alert.bsEstimate : alert.bs_estimate) != null
+      ? String(alert.bsEstimate != null ? alert.bsEstimate : alert.bs_estimate)
+      : '');
+  if (ff == null && !bs) return '';
+  const parts = [];
+  if (ff != null) parts.push('FF ' + ff.toFixed(2));
+  if (bs) parts.push('BS ' + bs);
+  return parts.join(' · ');
+}
+
+export function attackUrl(id) {
+  return 'https://www.torn.com/loader.php?sid=attack&user2ID=' + encodeURIComponent(id);
+}
+export function bazaarUrl(id) {
+  return 'https://www.torn.com/bazaar.php?userID=' + encodeURIComponent(id) + '#/';
+}
+export function profileUrl(id) {
+  return 'https://www.torn.com/profiles.php?XID=' + encodeURIComponent(id);
+}
+
+/**
+ * Discord webhook JSON with a single embed.
+ * Green at score >= 75, amber at 55–74.
+ */
+export function buildDiscordPayload(alert) {
+  const a = alert || {};
+  const id = parseTargetId(a.id) || String(a.id || '');
+  const name = cleanText(a.name, 40) || ('Player ' + id);
+  const score = Math.max(0, Math.min(100, Math.round(Number(a.score) || 0)));
+  const sale = Number(a.saleValue != null ? a.saleValue : a.value) || 0;
+  const trigger = cleanText(a.trigger || a.summary || a.kind || 'Radar hit', 120);
+  const range = a.mugRange || mugRange(sale, a.merits, a.plunder, a.clothing);
+  const min = range.min != null ? range.min : range.low;
+  const max = range.max != null ? range.max : range.high;
+  const fields = [
+    { name: 'Trigger / Sale value', value: trigger + (sale ? ' · ' + formatMoney(sale) : ''), inline: false },
+    { name: 'Status + Level', value: statusLine(a), inline: true },
+  ];
+  const ff = ffLine(a);
+  if (ff) fields.push({ name: 'Fair Fight / BS', value: ff, inline: true });
+  fields.push({
+    name: 'Est. Mug Range',
+    value: formatMoney(min) + ' – ' + formatMoney(max),
+    inline: true,
+  });
+  fields.push({
+    name: 'Direct Links',
+    value: '[Attack](' + attackUrl(id) + ') · [Bazaar](' + bazaarUrl(id) + ') · [Profile](' + profileUrl(id) + ')',
+    inline: false,
+  });
+
+  return {
+    embeds: [{
+      title: '🎯 ' + name + ' [' + id + '] — Score ' + score + '/100',
+      color: score >= 75 ? COLOR_HIGH : COLOR_MID,
+      fields,
+    }],
+  };
+}
+
+export function readConfig(env) {
+  const e = env || {};
+  return {
+    watchItems: parseItemIds(e.WATCH_ITEMS || '206,367,370,283,329,330,331,332'),
+    itemsPerTick: Math.max(1, Math.floor(Number(e.ITEMS_PER_TICK) || 3)),
+    minSaleValue: Math.max(0, Number(e.MIN_SALE_VALUE) || 1000000),
+    minScore: Math.max(0, Math.min(100, Number(e.MIN_SCORE) || 55)),
+    skipFactionId: Math.max(0, Number(e.SKIP_FACTION_ID) || 0),
+    hideClothing: parseBool(e.HIDE_CLOTHING, true),
+    maxFF: Math.max(0, Number(e.MAX_FF) || 0),
+    maxLevel: Math.max(0, Number(e.MAX_LEVEL) || 0),
+    mugMerits: clamp(e.MUG_MERITS, 0, 10, 10),
+    plunderPct: clamp(e.PLUNDER_PCT, 0, 100, 0),
+    alertCooldownSec: Math.max(0, Number(e.ALERT_COOLDOWN_SEC) || 1800),
+    rejectTtlSec: Math.max(0, Number(e.REJECT_TTL_SEC) || 86400),
+  };
+}
+
+export function emptyState() {
+  return {
+    cursor: 0,
+    snapshots: {},
+    ready: {},
+    rejected: {},
+    cooldown: {},
+    lastExchangeAt: 0,
+    traders: [],
+  };
+}
+
+export function hydrateState(raw) {
+  const base = emptyState();
+  if (!raw || typeof raw !== 'object') return base;
+  base.cursor = Math.max(0, Math.floor(Number(raw.cursor) || 0));
+  base.lastExchangeAt = Math.max(0, Number(raw.lastExchangeAt) || 0);
+  base.traders = Array.isArray(raw.traders) ? raw.traders.map(parseTargetId).filter(Boolean) : [];
+  base.rejected = raw.rejected && typeof raw.rejected === 'object' ? raw.rejected : {};
+  base.cooldown = raw.cooldown && typeof raw.cooldown === 'object' ? raw.cooldown : {};
+  base.ready = raw.ready && typeof raw.ready === 'object' ? raw.ready : {};
+  const snaps = raw.snapshots && typeof raw.snapshots === 'object' ? raw.snapshots : {};
+  Object.keys(snaps).forEach((itemId) => {
+    base.snapshots[itemId] = listingsToMap(
+      Array.isArray(snaps[itemId]) ? snaps[itemId] : Object.values(snaps[itemId] || {}),
+    );
+  });
+  return base;
+}
