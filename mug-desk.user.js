@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Barracuda
 // @namespace    mug-desk
-// @version      1.5.0
+// @version      1.5.1
 // @description  Personal mugging helper for Torn: a small target watchlist with hospital countdowns, an Item Market highlighter, a mug yield calculator, a profit log, and the 24/7 Barracuda Radar feed. Uses only your own API key. Never attacks or clicks for you.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/ogchigs/torn-scripts/main/mug-desk.user.js
@@ -50,7 +50,7 @@
   // CORE: pure logic, no browser access (tested in Node)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.5.0';
+    const VERSION = '1.5.1';
     const LIMITS = {
       callsPerMinute: 40,
       windowMs: 60000,
@@ -844,8 +844,6 @@
       snapshotTtlSec: 900,
       maxListingsPerItem: 80,
       persistFeed: 30,
-      hotListingCap: 5,
-      hotRecentSec: 300,
       exchangeSeed: 10,
       catalogTtlSec: 86400,
       presets: [
@@ -904,8 +902,8 @@
       };
     }
 
-    // Consecutive Weav3r snapshots: quantity drops are sales, vanished listings at or above minSale
-    // are likely sell-outs. The first snapshot is a baseline for diffs; hot listings still surface.
+    // Consecutive Weav3r snapshots: alert only on confirmed quantity drops.
+    // First scans, brand-new listings, restocks, and vanished listings emit zero alerts.
     function diffBazaar(prevSnap, currSnap, options) {
       const opts = options || {};
       const minSale = Number(opts.minSale) || 0;
@@ -924,32 +922,21 @@
         if (idx < 0 && before.playerId && (!before.id || curr.every((l) => !l.id))) {
           idx = curr.findIndex((listing, i) => !used.has(i) && listing.playerId === before.playerId);
         }
-        if (idx >= 0) {
-          used.add(idx);
-          const after = curr[idx];
-          if (before.quantity > after.quantity && before.playerId) {
-            const deltaQty = before.quantity - after.quantity;
-            const value = Math.round(deltaQty * before.price);
-            if (value >= minSale) {
-              events.push({
-                kind: 'sale',
-                playerId: before.playerId,
-                playerName: after.playerName || before.playerName,
-                itemId, itemName, deltaQty, value,
-                summary: 'Sold ' + deltaQty.toLocaleString('en-US') + 'x ' + itemName + ' (~' + formatShort(value) + ')',
-              });
-            }
+        if (idx < 0) return;
+        used.add(idx);
+        const after = curr[idx];
+        if (before.quantity > after.quantity && before.playerId) {
+          const deltaQty = before.quantity - after.quantity;
+          const value = Math.round(deltaQty * before.price);
+          if (value >= minSale) {
+            events.push({
+              kind: 'sale',
+              playerId: before.playerId,
+              playerName: after.playerName || before.playerName,
+              itemId, itemName, deltaQty, value,
+              summary: 'Sold ' + deltaQty.toLocaleString('en-US') + '× ' + itemName + ' (-' + formatMoney(value) + ')',
+            });
           }
-        } else if (before.playerId && before.totalValue >= minSale) {
-          events.push({
-            kind: 'sellout',
-            playerId: before.playerId,
-            playerName: before.playerName,
-            itemId, itemName,
-            deltaQty: before.quantity,
-            value: before.totalValue,
-            summary: 'Likely sold out ' + itemName + ' (~' + formatShort(before.totalValue) + ')',
-          });
         }
       });
       return { events, baseline: false };
@@ -1295,45 +1282,6 @@
       return out;
     }
 
-    function hotListings(snap, options) {
-      const opts = options || {};
-      const minSale = Number(opts.minSale) || 0;
-      const now = Number(opts.now) || 0;
-      const recentSec = Number(opts.recentSec) || RADAR.hotRecentSec;
-      const cap = Math.max(1, Number(opts.cap) || RADAR.hotListingCap);
-      const itemId = (snap && snap.itemId) || 0;
-      const itemName = itemLabel(itemId, snap && snap.itemName);
-      const ranked = [];
-      ((snap && snap.listings) || []).forEach((listing) => {
-        if (!listing || !listing.playerId || listing.totalValue < minSale) return;
-        const updated = Number(listing.contentUpdated) || 0;
-        const age = updated > 0 && now > 0 ? Math.max(0, now - updated) : Infinity;
-        const recent = age <= recentSec;
-        const large = listing.totalValue >= minSale * 3;
-        if (!recent && !large) return;
-        ranked.push({ listing, recent, large, age });
-      });
-      ranked.sort((a, b) => (Number(b.recent) - Number(a.recent)) || (b.listing.totalValue - a.listing.totalValue));
-      return ranked.slice(0, cap).map((row) => {
-        const listing = row.listing;
-        const qty = Number(listing.quantity) || 0;
-        const money = formatShort(listing.totalValue);
-        const summary = row.recent
-          ? 'Updated ' + formatAgo(row.age) + ' · ' + qty.toLocaleString('en-US') + 'x ' + itemName + ' (' + money + ')'
-          : 'Listed ' + qty.toLocaleString('en-US') + 'x ' + itemName + ' (' + money + ')';
-        return {
-          kind: 'hot',
-          playerId: listing.playerId,
-          playerName: listing.playerName,
-          itemId, itemName,
-          deltaQty: qty,
-          value: listing.totalValue,
-          summary,
-          source: 'Weav3r',
-        };
-      });
-    }
-
     function seedExchangeIds(ids, cooldown, now, cap) {
       const limit = Math.max(1, Number(cap) || RADAR.exchangeSeed);
       const cool = cooldown && typeof cooldown === 'object' ? cooldown : {};
@@ -1432,7 +1380,7 @@
       summarize, groupByDay, makeLogEntry, firstPrice, firstCount, itemNameFromHash,
       parseItemIds, itemLabel, parseWeav3r, diffBazaar, parseActiveTraders, diffTraders, mugScore, radarAlertWorthy,
       looksLikeChallenge, radarBackoffSec, compactListing, expandListing, compactListings, serializeRadarState,
-      hydrateRadarState, hotListings, seedExchangeIds, parseItemCatalog, fallbackItemCatalog, rememberItemNames,
+      hydrateRadarState, seedExchangeIds, parseItemCatalog, fallbackItemCatalog, rememberItemNames,
       searchItemCatalog, catalogFresh,
       isClothingStore, clothingRating, formatMugRange, mugProtection, formatProtBadge,
       parseFfStats, ffTier, ffCacheFresh, incomingMuggers, parseRrGames, rrGameKey, finishedRrGames,
@@ -2229,16 +2177,9 @@
       radar.ready[itemId] = true;
       const detectedAt = tornNow();
       diff.events.forEach((event) => rememberRadar(Object.assign({ source: 'Weav3r' }, event), detectedAt));
-      const hot = (!diff.events.length)
-        ? Core.hotListings(snap, { minSale: s.minSale, now: detectedAt })
-        : [];
-      hot.forEach((event) => rememberRadar(event, detectedAt));
       const label = Core.itemLabel(itemId, snap.itemName);
       if (diff.events.length) {
         radar.note = 'Radar checked ' + label + ', ' + diff.events.length + ' sale' + (diff.events.length === 1 ? '' : 's') + '.';
-      } else if (hot.length) {
-        radar.note = (baseline ? 'Radar baseline saved for ' : 'Radar checked ') + label
-          + ', ' + hot.length + ' hot listing' + (hot.length === 1 ? '' : 's') + '.';
       } else {
         radar.note = baseline
           ? 'Radar baseline saved for ' + label + '.'
