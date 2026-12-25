@@ -494,15 +494,150 @@ export function readConfig(env) {
   };
 }
 
+export const FEED_MAX_ITEMS = 25;
+export const FEED_MAX_AGE_SEC = 1800;
+export const CLIENT_REJECT_TTL_SEC = 86400;
+export const CLIENT_MUG_COOLDOWN_SEC = 43200;
+
+function asTimeMap(raw) {
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+}
+
+function compactFeedAlert(alert, now) {
+  const a = alert && typeof alert === 'object' ? alert : {};
+  const playerId = parseTargetId(a.playerId != null ? a.playerId : a.id) || '';
+  const createdAt = Math.max(0, Math.floor(Number(a.createdAt) || Number(now) || 0));
+  const id = cleanText(a.id, 40) || (playerId ? playerId + ':' + createdAt : String(createdAt));
+  const status = cleanText(a.status || a.state, 20);
+  const activity = cleanText(a.activity, 20);
+  const level = a.level != null && a.level !== '' && Number.isFinite(Number(a.level)) ? Number(a.level) : null;
+  const statusDesc = cleanText(a.statusDesc, 40) || statusLine({
+    status,
+    activity,
+    level,
+  });
+  const range = a.mugRange && typeof a.mugRange === 'object' ? a.mugRange : null;
+  const mugMin = Number(a.mugMin != null ? a.mugMin : (range && (range.min != null ? range.min : range.low)));
+  const mugMax = Number(a.mugMax != null ? a.mugMax : (range && (range.max != null ? range.max : range.high)));
+  const ff = parseFfNumber(a.fairFight != null ? a.fairFight : a.fair_fight);
+  return {
+    id,
+    playerId,
+    name: cleanText(a.name, 40) || (playerId ? 'Player ' + playerId : ''),
+    level,
+    score: Math.max(0, Math.min(100, Math.round(Number(a.score) || 0))),
+    trigger: cleanText(a.trigger || a.summary || a.kind || 'Radar hit', 120),
+    saleValue: Number(a.saleValue != null ? a.saleValue : a.value) || 0,
+    status,
+    statusDesc,
+    fairFight: ff,
+    bsHuman: cleanText(a.bsHuman || a.bs_estimate_human || '', 24),
+    mugMin: Number.isFinite(mugMin) ? mugMin : 0,
+    mugMax: Number.isFinite(mugMax) ? mugMax : 0,
+    clothing: !!(a.clothing),
+    createdAt,
+  };
+}
+
+/**
+ * Keep a compact live alert feed for GET /feed.
+ * Same playerId is replaced with the fresher entry, old rows are pruned, and the list is capped.
+ */
+export function recordAlertFeed(feed, alert, now, maxItems = FEED_MAX_ITEMS, maxAgeSec = FEED_MAX_AGE_SEC) {
+  const t = Math.max(0, Math.floor(Number(now) || 0));
+  const cap = Math.max(1, Math.floor(Number(maxItems) || FEED_MAX_ITEMS));
+  const maxAge = Math.max(0, Number(maxAgeSec) || FEED_MAX_AGE_SEC);
+  const next = compactFeedAlert(alert, t);
+  const kept = [];
+  (Array.isArray(feed) ? feed : []).forEach((row) => {
+    const item = compactFeedAlert(row, t);
+    if (!item.playerId && !item.id) return;
+    if (maxAge > 0 && t - item.createdAt > maxAge) return;
+    if (next.playerId && item.playerId === next.playerId) return;
+    kept.push(item);
+  });
+  if (next.playerId || next.id) {
+    if (!(maxAge > 0 && t - next.createdAt > maxAge)) kept.unshift(next);
+  }
+  return kept.slice(0, cap);
+}
+
+/**
+ * Merge Torn PDA ignore / mug reports so Discord stops alerting on those players.
+ * Writes both the spec names (`rejects`, `cooldowns`) and the tick maps (`rejected`, `cooldown`).
+ */
+export function applyClientSync(state, payload, now) {
+  const next = state && typeof state === 'object' ? state : emptyState();
+  const body = payload && typeof payload === 'object' ? payload : {};
+  const t = Math.max(0, Math.floor(Number(now) || 0));
+  next.rejected = asTimeMap(next.rejected);
+  next.rejects = asTimeMap(next.rejects);
+  next.cooldown = asTimeMap(next.cooldown);
+  next.cooldowns = asTimeMap(next.cooldowns);
+
+  const ignoreId = parseTargetId(body.ignoreId);
+  if (ignoreId) {
+    next.rejected[ignoreId] = t;
+    next.rejects[ignoreId] = t;
+  }
+
+  const muggedId = parseTargetId(body.muggedId);
+  if (muggedId) {
+    const muggedAt = Math.max(0, Math.floor(Number(body.muggedAt) || t));
+    next.cooldowns[muggedId] = muggedAt;
+    next.cooldown[muggedId] = muggedAt;
+  }
+
+  return next;
+}
+
+function requestToken(request) {
+  if (!request) return '';
+  const headers = request.headers;
+  let header = '';
+  if (headers && typeof headers.get === 'function') header = headers.get('Authorization') || '';
+  else if (headers && typeof headers === 'object') {
+    header = headers.Authorization || headers.authorization || '';
+  }
+  const bearer = /^Bearer\s+(.+)$/i.exec(String(header).trim());
+  if (bearer) return bearer[1].trim();
+  try {
+    const url = new URL(request.url || '', 'https://mug-radar.local');
+    return String(url.searchParams.get('token') || '').trim();
+  } catch (e) {
+    return '';
+  }
+}
+
+/**
+ * Feed/sync auth against FEED_TOKEN or ADMIN_TOKEN.
+ * GET /feed (`requireToken` false) is open when no secret is configured.
+ * POST /sync (`requireToken` true) returns 403 with no secret and 401 when the token is wrong.
+ */
+export function checkFeedAuth(request, env, requireToken) {
+  const secret = String((env && (env.FEED_TOKEN || env.ADMIN_TOKEN)) || '');
+  if (!secret) {
+    if (requireToken) return { ok: false, status: 403, error: 'POST /sync is disabled until FEED_TOKEN or ADMIN_TOKEN is set.' };
+    return { ok: true, status: 200 };
+  }
+  const token = requestToken(request);
+  if (token && token === secret) return { ok: true, status: 200 };
+  return { ok: false, status: 401, error: 'Unauthorized' };
+}
+
 export function emptyState() {
   return {
     cursor: 0,
     snapshots: {},
     ready: {},
     rejected: {},
+    rejects: {},
     cooldown: {},
+    cooldowns: {},
     lastExchangeAt: 0,
     traders: [],
+    alertFeed: [],
+    lastTickAt: 0,
   };
 }
 
@@ -511,10 +646,22 @@ export function hydrateState(raw) {
   if (!raw || typeof raw !== 'object') return base;
   base.cursor = Math.max(0, Math.floor(Number(raw.cursor) || 0));
   base.lastExchangeAt = Math.max(0, Number(raw.lastExchangeAt) || 0);
+  base.lastTickAt = Math.max(0, Number(raw.lastTickAt) || 0);
   base.traders = Array.isArray(raw.traders) ? raw.traders.map(parseTargetId).filter(Boolean) : [];
-  base.rejected = raw.rejected && typeof raw.rejected === 'object' ? raw.rejected : {};
-  base.cooldown = raw.cooldown && typeof raw.cooldown === 'object' ? raw.cooldown : {};
+  base.rejected = asTimeMap(raw.rejected);
+  base.rejects = asTimeMap(raw.rejects);
+  Object.keys(base.rejects).forEach((id) => {
+    if (base.rejected[id] == null) base.rejected[id] = base.rejects[id];
+  });
+  Object.keys(base.rejected).forEach((id) => {
+    if (base.rejects[id] == null) base.rejects[id] = base.rejected[id];
+  });
+  base.cooldown = asTimeMap(raw.cooldown);
+  base.cooldowns = asTimeMap(raw.cooldowns);
   base.ready = raw.ready && typeof raw.ready === 'object' ? raw.ready : {};
+  base.alertFeed = Array.isArray(raw.alertFeed)
+    ? raw.alertFeed.map((row) => compactFeedAlert(row, base.lastTickAt)).filter((row) => row.playerId)
+    : [];
   const snaps = raw.snapshots && typeof raw.snapshots === 'object' ? raw.snapshots : {};
   Object.keys(snaps).forEach((itemId) => {
     base.snapshots[itemId] = listingsToMap(

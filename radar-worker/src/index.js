@@ -5,7 +5,10 @@
  */
 
 import {
+  applyClientSync,
   buildDiscordPayload,
+  checkFeedAuth,
+  CLIENT_MUG_COOLDOWN_SEC,
   computeMugScore,
   diffWeav3rListings,
   emptyState,
@@ -20,6 +23,7 @@ import {
   pickItemsForTick,
   pruneMap,
   readConfig,
+  recordAlertFeed,
   shouldSkipTarget,
 } from './core.js';
 
@@ -31,11 +35,21 @@ const WEAV3R_UA = 'Mozilla/5.0';
 
 let memoryState = emptyState();
 
+const CORS_HEADERS = {
+  'Access-Control-Allow-Origin': 'https://www.torn.com',
+  'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+};
+
 function json(data, status) {
   return new Response(JSON.stringify(data), {
     status: status || 200,
-    headers: { 'content-type': 'application/json; charset=utf-8' },
+    headers: Object.assign({ 'content-type': 'application/json; charset=utf-8' }, CORS_HEADERS),
   });
+}
+
+function corsPreflight() {
+  return new Response(null, { status: 204, headers: CORS_HEADERS });
 }
 
 function nowSec() {
@@ -214,7 +228,13 @@ async function runTick(env) {
   const now = nowSec();
   const state = await loadState(env);
   state.rejected = pruneMap(state.rejected, now, cfg.rejectTtlSec);
+  state.rejects = pruneMap(state.rejects, now, cfg.rejectTtlSec);
+  Object.keys(state.rejects).forEach((id) => {
+    if (state.rejected[id] == null) state.rejected[id] = state.rejects[id];
+  });
   state.cooldown = pruneMap(state.cooldown, now, cfg.alertCooldownSec);
+  state.cooldowns = pruneMap(state.cooldowns, now, CLIENT_MUG_COOLDOWN_SEC);
+  state.alertFeed = Array.isArray(state.alertFeed) ? state.alertFeed : [];
 
   const rotation = pickItemsForTick(cfg.watchItems, state.cursor, cfg.itemsPerTick);
   state.cursor = rotation.cursor;
@@ -265,7 +285,9 @@ async function runTick(env) {
 
   const pending = [...candidates.values()]
     .filter((row) => !isRejected(state.rejected, row.id, now, cfg.rejectTtlSec))
+    .filter((row) => !isRejected(state.rejects, row.id, now, cfg.rejectTtlSec))
     .filter((row) => !onCooldown(state.cooldown, row.id, now, cfg.alertCooldownSec))
+    .filter((row) => !onCooldown(state.cooldowns, row.id, now, CLIENT_MUG_COOLDOWN_SEC))
     .sort((a, b) => (b.value - a.value) || a.id.localeCompare(b.id))
     .slice(0, MAX_CANDIDATES_PER_TICK);
 
@@ -360,9 +382,29 @@ async function runTick(env) {
     });
 
     const sent = await postDiscord(env.DISCORD_WEBHOOK_URL, payload);
-    if (sent) state.cooldown[item.row.id] = now;
+    if (sent) {
+      state.cooldown[item.row.id] = now;
+      state.alertFeed = recordAlertFeed(state.alertFeed, {
+        id: item.row.id + ':' + now,
+        playerId: item.row.id,
+        name: target.name,
+        level: target.level,
+        score: scored.score,
+        trigger: item.row.trigger,
+        saleValue: cash,
+        status: target.state,
+        activity: target.activity,
+        fairFight: target.fairFight,
+        bsHuman: ff.bsHuman,
+        mugMin: range.min,
+        mugMax: range.max,
+        clothing: item.clothing,
+        createdAt: now,
+      }, now);
+    }
   }
 
+  state.lastTickAt = now;
   await saveState(env, state);
 }
 
@@ -370,6 +412,42 @@ function bearerToken(request) {
   const header = request.headers.get('Authorization') || '';
   const m = /^Bearer\s+(.+)$/i.exec(header.trim());
   return m ? m[1] : '';
+}
+
+async function handleFeed(request, env, url) {
+  const auth = checkFeedAuth(request, env, false);
+  if (!auth.ok) return json({ ok: false, error: auth.error || 'Unauthorized' }, auth.status);
+  const state = await loadState(env);
+  const sinceRaw = url.searchParams.get('since');
+  const since = sinceRaw == null || sinceRaw === '' ? null : Number(sinceRaw);
+  const feed = Array.isArray(state.alertFeed) ? state.alertFeed : [];
+  const alerts = Number.isFinite(since)
+    ? feed.filter((row) => Number(row.createdAt) > since)
+    : feed;
+  return json({
+    ok: true,
+    updatedAt: state.lastTickAt || 0,
+    alerts,
+  });
+}
+
+async function handleSync(request, env) {
+  const auth = checkFeedAuth(request, env, true);
+  if (!auth.ok) return json({ ok: false, error: auth.error || 'Unauthorized' }, auth.status);
+  let payload = null;
+  try {
+    payload = await request.json();
+  } catch (e) {
+    return json({ ok: false, error: 'Expected JSON body.' }, 400);
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return json({ ok: false, error: 'Expected JSON body.' }, 400);
+  }
+  const now = nowSec();
+  const state = await loadState(env);
+  applyClientSync(state, payload, now);
+  await saveState(env, state);
+  return json({ ok: true });
 }
 
 async function handleTest(request, env) {
@@ -408,8 +486,10 @@ export default {
   },
 
   async fetch(request, env) {
+    if (request.method === 'OPTIONS') return corsPreflight();
     const url = new URL(request.url);
     if (request.method === 'GET' && url.pathname === '/health') {
+      const state = await loadState(env);
       return json({
         ok: true,
         configured: {
@@ -418,7 +498,15 @@ export default {
           kv: !!env.RADAR_KV,
           ffScouter: !!env.FFSCOUTER_KEY,
         },
+        feedItems: Array.isArray(state.alertFeed) ? state.alertFeed.length : 0,
+        feedToken: !!(env.FEED_TOKEN || env.ADMIN_TOKEN),
       });
+    }
+    if (request.method === 'GET' && url.pathname === '/feed') {
+      return handleFeed(request, env, url);
+    }
+    if (request.method === 'POST' && url.pathname === '/sync') {
+      return handleSync(request, env);
     }
     if (request.method === 'POST' && url.pathname === '/test') {
       return handleTest(request, env);

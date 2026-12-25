@@ -12,6 +12,10 @@ import {
   onCooldown,
   buildDiscordPayload,
   listingsToMap,
+  recordAlertFeed,
+  applyClientSync,
+  checkFeedAuth,
+  emptyState,
   COLOR_HIGH,
   COLOR_MID,
 } from '../src/core.js';
@@ -322,5 +326,141 @@ describe('buildDiscordPayload', () => {
     const embed = payload.embeds[0];
     assert.equal(embed.color, COLOR_MID);
     assert.equal(embed.fields.some((f) => f.name === 'Fair Fight / BS'), false);
+  });
+});
+
+describe('recordAlertFeed', () => {
+  const now = 1_700_000_000;
+  const sample = {
+    id: '111:1700000000',
+    playerId: '111',
+    name: 'Seller',
+    level: 40,
+    score: 82,
+    trigger: 'Sold 10x Xanax',
+    saleValue: 8500000,
+    status: 'Okay',
+    statusDesc: 'Idle · Level 40',
+    fairFight: 2.1,
+    bsHuman: '1.2b',
+    mugMin: 637500,
+    mugMax: 1275000,
+    clothing: false,
+    createdAt: now,
+  };
+
+  it('prepends a compact alert and keeps the required fields', () => {
+    const feed = recordAlertFeed([], sample, now);
+    assert.equal(feed.length, 1);
+    assert.deepEqual(Object.keys(feed[0]).sort(), [
+      'bsHuman', 'clothing', 'createdAt', 'fairFight', 'id', 'level', 'mugMax', 'mugMin',
+      'name', 'playerId', 'saleValue', 'score', 'status', 'statusDesc', 'trigger',
+    ].sort());
+    assert.equal(feed[0].playerId, '111');
+    assert.equal(feed[0].score, 82);
+    assert.equal(feed[0].mugMin, 637500);
+  });
+
+  it('replaces an older entry for the same playerId with the fresher alert', () => {
+    const first = recordAlertFeed([], sample, now);
+    const next = recordAlertFeed(first, {
+      ...sample,
+      id: '111:1700000060',
+      score: 90,
+      createdAt: now + 60,
+    }, now + 60);
+    assert.equal(next.length, 1);
+    assert.equal(next[0].id, '111:1700000060');
+    assert.equal(next[0].score, 90);
+  });
+
+  it('prunes entries older than maxAgeSec and caps at maxItems', () => {
+    let feed = [];
+    for (let i = 0; i < 6; i++) {
+      feed = recordAlertFeed(feed, {
+        ...sample,
+        id: String(200 + i) + ':' + (now + i),
+        playerId: String(200 + i),
+        createdAt: now + i,
+      }, now + i, 4, 1800);
+    }
+    assert.equal(feed.length, 4);
+    assert.equal(feed[0].playerId, '205');
+    const pruned = recordAlertFeed(feed, {
+      ...sample,
+      id: '300:' + (now + 2000),
+      playerId: '300',
+      createdAt: now + 2000,
+    }, now + 2000, 4, 100);
+    assert.equal(pruned.length, 1);
+    assert.equal(pruned[0].playerId, '300');
+  });
+});
+
+describe('applyClientSync', () => {
+  const now = 1_700_000_000;
+
+  it('records a 24h reject for ignoreId', () => {
+    const state = applyClientSync(emptyState(), { ignoreId: '111' }, now);
+    assert.equal(state.rejects['111'], now);
+    assert.equal(state.rejected['111'], now);
+  });
+
+  it('records a 12h cooldown for muggedId using muggedAt when given', () => {
+    const state = applyClientSync(emptyState(), { muggedId: '222', muggedAt: now - 30 }, now);
+    assert.equal(state.cooldowns['222'], now - 30);
+    assert.equal(state.cooldown['222'], now - 30);
+  });
+
+  it('ignores invalid ids and leaves other state alone', () => {
+    const start = emptyState();
+    start.cursor = 3;
+    const state = applyClientSync(start, { ignoreId: 'nope', muggedId: '' }, now);
+    assert.equal(state.cursor, 3);
+    assert.deepEqual(state.rejects, {});
+    assert.deepEqual(state.cooldowns, {});
+  });
+});
+
+describe('checkFeedAuth', () => {
+  function req(opts) {
+    const o = opts || {};
+    return {
+      url: o.url || 'https://mug-radar.example/feed',
+      headers: {
+        get(name) {
+          if (String(name).toLowerCase() === 'authorization') return o.auth || '';
+          return '';
+        },
+      },
+    };
+  }
+
+  it('allows GET /feed when no token secret is configured', () => {
+    const auth = checkFeedAuth(req(), {}, false);
+    assert.equal(auth.ok, true);
+  });
+
+  it('returns 403 for POST /sync when no token secret is configured', () => {
+    const auth = checkFeedAuth(req(), {}, true);
+    assert.equal(auth.ok, false);
+    assert.equal(auth.status, 403);
+  });
+
+  it('accepts a Bearer token or ?token= against FEED_TOKEN or ADMIN_TOKEN', () => {
+    const env = { FEED_TOKEN: 'feed-secret' };
+    assert.equal(checkFeedAuth(req({ auth: 'Bearer feed-secret' }), env, true).ok, true);
+    assert.equal(checkFeedAuth(req({ url: 'https://mug-radar.example/feed?token=feed-secret' }), env, false).ok, true);
+    assert.equal(checkFeedAuth(req({ auth: 'Bearer admin-secret' }), { ADMIN_TOKEN: 'admin-secret' }, true).ok, true);
+  });
+
+  it('returns 401 when a token is configured and the request token is missing or wrong', () => {
+    const env = { FEED_TOKEN: 'feed-secret' };
+    const missing = checkFeedAuth(req(), env, false);
+    const wrong = checkFeedAuth(req({ auth: 'Bearer nope' }), env, true);
+    assert.equal(missing.ok, false);
+    assert.equal(missing.status, 401);
+    assert.equal(wrong.ok, false);
+    assert.equal(wrong.status, 401);
   });
 });
