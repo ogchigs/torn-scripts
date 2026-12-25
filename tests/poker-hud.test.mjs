@@ -10,13 +10,17 @@ const Core = require('../poker-hud.user.js');
 const source = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'poker-hud.user.js'), 'utf8');
 
 test('userscript stays local, read-only, and free of innerHTML writes', () => {
-  assert.match(source, /@name\s+Shark - Torn Poker HUD/);
-  assert.match(source, /@version\s+2\.0\.0/);
-  assert.match(source, /VERSION = '2\.0\.0'/);
+  assert.match(source, /@name\s+Shark\s*$/m);
+  assert.doesNotMatch(source, /@name\s+Shark - Torn Poker HUD/);
+  assert.match(source, /@version\s+2\.1\.0/);
+  assert.match(source, /VERSION = '2\.1\.0'/);
+  assert.match(source, /@updateURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/poker-hud\.user\.js/);
+  assert.match(source, /@downloadURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/poker-hud\.user\.js/);
   assert.doesNotMatch(source, /\bfetch\s*\(/);
   assert.doesNotMatch(source, /XMLHttpRequest/);
   assert.doesNotMatch(source, /GM_xmlhttpRequest/);
   assert.doesNotMatch(source, /\.click\s*\(/);
+  assert.doesNotMatch(source, /dispatchEvent/);
   assert.doesNotMatch(source, /\.innerHTML\s*=/);
   assert.doesNotMatch(source, /\beval\s*\(/);
   assert.doesNotMatch(source, /WebSocket/);
@@ -244,6 +248,10 @@ test('Torn DOM parser helpers: currency, card classes, labels, VPIP/PFR tags', (
   assert.equal(Core.parseCurrency('$2.5m'), 2500000);
   assert.equal(Core.parseCurrency('$1.2b'), 1200000000);
   assert.equal(Core.parseCurrency('$50k'), 50000);
+  assert.equal(Core.parseCurrency('$64.5K'), 64500);
+  assert.equal(Core.parseCurrency('$145,996'), 145996);
+  assert.equal(Core.parseCurrency('$1K'), 1000);
+  assert.equal(Core.parseCurrency('CALL $64.5K'), 64500);
 
   assert.equal(Core.parseCardClass('spades-A___x1'), 'As');
   assert.equal(Core.parseCardClass('hearts-10___y2'), 'Th');
@@ -260,6 +268,13 @@ test('Torn DOM parser helpers: currency, card classes, labels, VPIP/PFR tags', (
   const facing = Core.parseActionsFromTexts(['Fold', 'Call $1,250', 'Raise']);
   assert.equal(facing.canCall, true);
   assert.equal(facing.callAmount, 1250);
+  const callK = Core.parseActionsFromTexts(['Fold', 'CALL $64.5K', 'Raise']);
+  assert.equal(callK.callAmount, 64500);
+  const callFull = Core.parseActionsFromTexts(['FOLD', 'CALL $145,996']);
+  assert.equal(callFull.callAmount, 145996);
+  const betK = Core.parseActionsFromTexts(['Check', 'BET $1K']);
+  assert.equal(betK.hasBetBtn, true);
+  assert.equal(betK.canCheck, true);
 
   const nit = Core.emptyPlayer('Nit');
   nit.hands = 20;
@@ -661,4 +676,117 @@ test('computeTableSoftness marks fish tables JUICY and nit tables SHARK TANK', (
   assert.equal(sharkSoft.label, 'SHARK TANK');
   assert.equal(sharkSoft.fishCount, 0);
   assert.equal(sharkSoft.trackedCount, 4);
+});
+
+test('live PDA: ALL-IN | FOLD facing shove is never a free check', () => {
+  const parsed = Core.parseActionsFromTexts(['ALL-IN', 'FOLD']);
+  assert.equal(parsed.hasCheckBtn, false);
+  assert.equal(parsed.hasCallBtn, false);
+  assert.equal(parsed.hasAllInBtn, true);
+  assert.equal(parsed.hasFoldBtn, true);
+  assert.equal(parsed.callAmount, 0);
+
+  const resolved = Core.resolveActionState(parsed, { heroStack: 145996 });
+  assert.equal(resolved.canCheck, false);
+  assert.equal(resolved.facingAllIn, true);
+  assert.equal(resolved.callAmount, 145996);
+
+  const inferred = Core.resolveActionState(parsed, { heroStack: 0, heroBet: 0, maxOppBet: 145996 });
+  assert.equal(inferred.canCheck, false);
+  assert.equal(inferred.callAmount, 145996);
+
+  Core.clearEquityCache();
+  const equity = Core.computeEquity({
+    hero: ['6h', '7s'],
+    board: ['9h', '4c', '9c'],
+    opponents: 1,
+    iterations: 1800,
+    skipCache: true,
+    facingRaise: true,
+    street: 'flop',
+  });
+  const outs = Core.computeOuts(['6h', '7s'], ['9h', '4c', '9c']);
+  const advice = Core.adviseAction({
+    equity: equity.equity,
+    pot: 352631,
+    callAmount: resolved.callAmount,
+    canCheck: resolved.canCheck,
+    facingAllIn: resolved.facingAllIn,
+    street: 'flop',
+    handCategory: 1,
+    handDesc: 'One Pair, Nines',
+    cleanOuts: outs.cleanOuts,
+    stack: 145996,
+    mode: 'balanced',
+  });
+  assert.equal(advice.canCheck, false);
+  assert.notEqual(advice.action, 'CHECK');
+  assert.equal(advice.action, 'FOLD');
+  assert.ok(advice.odds > 0.25, 'facing a shove is not 0% pot odds');
+});
+
+test('live PDA: genuine Hero outs ignore board pairs and kicker upgrades', () => {
+  const a4 = Core.computeOuts(['4s', 'As'], ['9c', 'Kh', '4h']);
+  assert.equal(a4.rawOuts, 5);
+  assert.deepEqual(a4.cards.slice().sort(), ['4c', '4d', 'Ac', 'Ad', 'Ah'].sort());
+
+  const sixtySeven = Core.computeOuts(['6h', '7s'], ['9h', '4c', '9c']);
+  assert.equal(sixtySeven.rawOuts, 6);
+  assert.deepEqual(sixtySeven.cards.slice().sort(), ['6c', '6d', '6s', '7c', '7d', '7h'].sort());
+  assert.ok(sixtySeven.cleanOuts < sixtySeven.rawOuts, 'paired board discounts dirty pair outs');
+
+  const wheel = Core.computeOuts(['Js', '6d'], ['3c', '2s', '7h', '4d']);
+  assert.equal(wheel.rawOuts, 4);
+  assert.ok(wheel.cards.every((id) => id[0] === '5'));
+});
+
+test('Waiting BB and Sitting out seats are excluded from active opponents', () => {
+  const waiting = { name: 'ProjectOak', textContent: 'ProjectOak Waiting BB', className: '', style: {} };
+  const sitting = { name: 'Yagami_Raito', textContent: 'Yagami_Raito Sitting out', className: '', style: {} };
+  const joining = { name: 'Joiner', textContent: 'Joiner Joining', className: '', style: {} };
+  const away = { name: 'Afk', textContent: 'Afk Away', className: '', style: {} };
+  const live = { name: 'Villain', textContent: 'Villain $12,000', className: '', style: {} };
+
+  assert.equal(Core.seatInactive(waiting), true);
+  assert.equal(Core.seatInactiveLabel(waiting), 'Waiting BB');
+  assert.equal(Core.seatFolded(waiting), true);
+  assert.equal(Core.seatInactive(sitting), true);
+  assert.equal(Core.seatInactiveLabel(sitting), 'Sitting out');
+  assert.equal(Core.seatFolded(sitting), true);
+  assert.equal(Core.seatInactive(joining), true);
+  assert.equal(Core.seatInactive(away), true);
+  assert.equal(Core.seatInactive(live), false);
+  assert.equal(Core.seatFolded(live), false);
+
+  const seats = [
+    { name: 'Hero', isHero: true, folded: false, inactive: false },
+    { name: 'ProjectOak', isHero: false, folded: Core.seatFolded(waiting), inactive: Core.seatInactive(waiting) },
+    { name: 'Yagami_Raito', isHero: false, folded: Core.seatFolded(sitting), inactive: Core.seatInactive(sitting) },
+    { name: 'Villain', isHero: false, folded: false, inactive: false },
+  ];
+  const active = seats.filter((s) => !s.isHero && !s.folded && !s.inactive);
+  assert.equal(active.length, 1);
+  assert.equal(active[0].name, 'Villain');
+});
+
+test('action highlight mapping targets the matching Torn button', () => {
+  const free = Core.parseActionsFromTexts(['Fold', 'Check', 'Bet']);
+  assert.equal(Core.highlightTargetForAdvice({ action: 'FOLD' }, free), 'fold');
+  assert.equal(Core.highlightTargetForAdvice({ action: 'CHECK' }, free), 'check');
+  assert.equal(Core.highlightTargetForAdvice({ action: 'RAISE', amount: 2000 }, free), 'bet');
+  assert.equal(Core.highlightClassForTarget('fold'), 'shark-btn-highlight-fold');
+  assert.equal(Core.highlightClassForTarget('check'), 'shark-btn-highlight-check');
+  assert.equal(Core.highlightClassForTarget('call'), 'shark-btn-highlight-call');
+  assert.equal(Core.highlightClassForTarget('raise'), 'shark-btn-highlight-raise');
+
+  const facing = Core.parseActionsFromTexts(['Fold', 'Call $1,250', 'Raise']);
+  assert.equal(Core.highlightTargetForAdvice({ action: 'CALL' }, facing), 'call');
+  assert.equal(Core.highlightTargetForAdvice({ action: 'RAISE', amount: 4000 }, facing), 'raise');
+
+  const shove = Core.resolveActionState(Core.parseActionsFromTexts(['ALL-IN', 'FOLD']), { heroStack: 145996 });
+  assert.equal(Core.highlightTargetForAdvice({ action: 'CALL' }, shove), 'allIn');
+  assert.equal(Core.highlightTargetForAdvice({ action: 'FOLD' }, shove), 'fold');
+  assert.equal(Core.highlightTargetForAdvice({ action: 'RAISE', amount: 145996, stack: 145996 }, Object.assign({ heroStack: 145996 }, shove)), 'allIn');
+  assert.match(source, /shark-btn-highlight/);
+  assert.match(source, /Highlight action button/);
 });
