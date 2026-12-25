@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Shark - Torn Poker HUD
 // @namespace    https://github.com/ogchigs/torn-scripts
-// @version      1.0.0
-// @description  100% local, read-only Torn PDA & desktop Texas Hold'em HUD: live win equity, pot odds, outs, decision advice, and persistent opponent profiler.
+// @version      2.0.0
+// @description  100% local, read-only Torn PDA & desktop Texas Hold'em HUD: profile-weighted equity, exploitative advice, board danger, showdown memory, and table softness.
 // @author       OGChigs
 // @match        *://www.torn.com/page.php?sid=holdem*
 // @match        *://torn.com/page.php?sid=holdem*
@@ -21,7 +21,9 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.0.0';
+  const VERSION = '2.0.0';
+  const TABLE_DEFAULTS = { vpip: 0.30, pfr: 0.16, threeBet: 0.07, afq: 0.34 };
+  const SHOWDOWN_CAP = 8;
   const PREFIX = 'shark-poker:';
   const MAX_PLAYERS = 300;
   const RANK_CHARS = 'xx23456789TJQKA';
@@ -482,6 +484,190 @@
     return { equity: share / iterations, samples: iterations, method: 'montecarlo' };
   }
 
+  function profileBlendWeight(hands) {
+    const n = Math.max(0, Number(hands) || 0);
+    if (n >= 15) return 1;
+    return n / 15;
+  }
+
+  function blendedVillainRates(player) {
+    const rates = player ? opponentRates(player) : { hands: 0, vpip: 0, pfr: 0, threeBet: 0, afq: 0 };
+    const w = profileBlendWeight(rates.hands);
+    const afqKnown = (player && ((player.bets || 0) + (player.raises || 0) + (player.calls || 0) > 0));
+    return {
+      hands: rates.hands,
+      weight: w,
+      vpip: w * rates.vpip + (1 - w) * TABLE_DEFAULTS.vpip,
+      pfr: w * rates.pfr + (1 - w) * TABLE_DEFAULTS.pfr,
+      threeBet: w * rates.threeBet + (1 - w) * TABLE_DEFAULTS.threeBet,
+      afq: afqKnown ? (w * rates.afq + (1 - w) * TABLE_DEFAULTS.afq) : TABLE_DEFAULTS.afq,
+    };
+  }
+
+  function estimateVillainTightness(player, street, facingRaise, facing3Bet) {
+    const rates = blendedVillainRates(player);
+    const st = street || 'preflop';
+    let width;
+    if (st === 'preflop') {
+      if (facing3Bet) width = Math.max(0.035, Math.min(0.18, rates.threeBet * 1.55 + rates.pfr * 0.18));
+      else if (facingRaise) width = Math.max(0.08, Math.min(0.32, rates.pfr * 1.20 + rates.threeBet * 0.20));
+      else width = Math.max(0.14, Math.min(0.72, rates.vpip * 1.08));
+    } else {
+      const base = Math.max(0.16, Math.min(0.64, rates.vpip * 0.92 + 0.08));
+      if (facingRaise) {
+        const continueFrac = 0.40 + rates.afq * 0.30 + rates.vpip * 0.16;
+        width = Math.max(0.10, Math.min(0.52, base * continueFrac));
+      } else {
+        width = base;
+      }
+    }
+    return {
+      tightness: Math.max(0, Math.min(1, 1 - width)),
+      width,
+      vpip: rates.vpip,
+      pfr: rates.pfr,
+      threeBet: rates.threeBet,
+      afq: rates.afq,
+      weight: rates.weight,
+      hands: rates.hands,
+    };
+  }
+
+  function holeComboKey(cardA, cardB) {
+    const a = cardA && cardA.rank ? cardA : parseCardId(cardA);
+    const b = cardB && cardB.rank ? cardB : parseCardId(cardB);
+    if (!a || !b) return '';
+    const hi = Math.max(a.rank, b.rank);
+    const lo = Math.min(a.rank, b.rank);
+    if (hi === lo) return RANK_CHARS[hi] + RANK_CHARS[lo];
+    return RANK_CHARS[hi] + RANK_CHARS[lo] + (a.suit === b.suit ? 's' : 'o');
+  }
+
+  const PREFLOP_CUMUL = (function () {
+    const rows = [];
+    for (let hi = 14; hi >= 2; hi--) {
+      for (let lo = hi; lo >= 2; lo--) {
+        if (hi === lo) {
+          rows.push({
+            key: RANK_CHARS[hi] + RANK_CHARS[lo],
+            score: chenScore([makeCard(hi, 's'), makeCard(lo, 'h')]),
+            combos: 6,
+          });
+        } else {
+          rows.push({
+            key: RANK_CHARS[hi] + RANK_CHARS[lo] + 's',
+            score: chenScore([makeCard(hi, 's'), makeCard(lo, 's')]),
+            combos: 4,
+          });
+          rows.push({
+            key: RANK_CHARS[hi] + RANK_CHARS[lo] + 'o',
+            score: chenScore([makeCard(hi, 's'), makeCard(lo, 'h')]),
+            combos: 12,
+          });
+        }
+      }
+    }
+    rows.sort((a, b) => b.score - a.score || a.key.localeCompare(b.key));
+    const map = {};
+    let seen = 0;
+    rows.forEach((row) => {
+      seen += row.combos;
+      map[row.key] = seen / 1326;
+    });
+    return map;
+  }());
+
+  function preflopPercentile(cardA, cardB) {
+    const key = holeComboKey(cardA, cardB);
+    return PREFLOP_CUMUL[key] == null ? 1 : PREFLOP_CUMUL[key];
+  }
+
+  function uniqueRanks(cards) {
+    const seen = {};
+    const out = [];
+    (cards || []).forEach((c) => {
+      if (!c || seen[c.rank]) return;
+      seen[c.rank] = true;
+      out.push(c.rank);
+    });
+    return out;
+  }
+
+  function hasFlushDrawWithHole(cardA, cardB, board) {
+    const all = [cardA, cardB].concat(board || []);
+    const counts = suitCounts(all);
+    return ['s', 'h', 'd', 'c'].some((s) => counts[s] === 4 && (cardA.suit === s || cardB.suit === s));
+  }
+
+  function hasStraightDrawWithHole(cardA, cardB, board) {
+    const all = [cardA, cardB].concat(board || []);
+    const ranks = uniqueRanks(all);
+    let mask = 0;
+    ranks.forEach((r) => { mask |= 1 << r; });
+    if (ranks.indexOf(14) >= 0) mask |= 1 << 1;
+    let outs = 0;
+    for (let r = 2; r <= 14; r++) {
+      if ((mask >> r) & 1) continue;
+      let next = mask | (1 << r);
+      if (r === 14) next |= 1 << 1;
+      if (straightHighFromMask(next)) outs += 1;
+    }
+    return outs >= 1;
+  }
+
+  function liteMadeCategory(cardA, cardB, board) {
+    const cards = [cardA, cardB].concat(board || []);
+    if (cards.length < 5) return 0;
+    return evaluateCards(cards).category;
+  }
+
+  function villainRangeAccept(cardA, cardB, board, profile, street, facingRaise, rng) {
+    const rand = typeof rng === 'function' ? rng : Math.random;
+    const a = cardA && cardA.rank ? cardA : parseCardId(cardA);
+    const b = cardB && cardB.rank ? cardB : parseCardId(cardB);
+    if (!a || !b) return true;
+    const boardCards = normalizeCards(board);
+    const st = street || (boardCards.length >= 5 ? 'river' : boardCards.length === 4 ? 'turn' : boardCards.length === 3 ? 'flop' : 'preflop');
+    const facing3Bet = !!(profile && profile.facing3Bet);
+    const tight = estimateVillainTightness(profile, st, facingRaise, facing3Bet);
+
+    if (st === 'preflop' || boardCards.length < 3) {
+      const pct = preflopPercentile(a, b);
+      if (pct <= tight.width) return true;
+      if (pct <= tight.width + 0.07) return rand() < 0.38;
+      return rand() < (facingRaise || facing3Bet ? 0.03 : 0.08);
+    }
+
+    const category = liteMadeCategory(a, b, boardCards);
+    const flushDraw = hasFlushDrawWithHole(a, b, boardCards);
+    const straightDraw = hasStraightDrawWithHole(a, b, boardCards);
+    const maxBoard = Math.max.apply(null, boardCards.map((c) => c.rank));
+    const overcards = (a.rank > maxBoard ? 1 : 0) + (b.rank > maxBoard ? 1 : 0);
+    const madeFlushOrBetter = category >= 5;
+    const boardFlush = boardFlushiness(boardCards);
+
+    if (facingRaise) {
+      if (madeFlushOrBetter || category >= 3) return true;
+      if (category === 2) return rand() < 0.94;
+      if (category === 1) {
+        const pairProb = 0.50 + (1 - tight.tightness) * 0.28 + tight.vpip * 0.12;
+        return rand() < Math.min(0.97, pairProb);
+      }
+      if (flushDraw || straightDraw) {
+        if (boardFlush.fourFlush && !flushDraw && category < 5) return rand() < 0.08;
+        const drawProb = 0.26 + tight.afq * 0.46 + tight.vpip * 0.14;
+        return rand() < Math.min(0.92, drawProb);
+      }
+      if (overcards >= 2) return rand() < (0.10 + tight.afq * 0.34 + tight.vpip * 0.10);
+      if (overcards === 1) return rand() < (0.05 + tight.afq * 0.22 + tight.vpip * 0.06);
+      return rand() < (0.025 + tight.vpip * 0.10 + tight.afq * 0.08);
+    }
+
+    if (category >= 1 || flushDraw || straightDraw) return true;
+    if (overcards >= 1) return rand() < (0.42 + tight.vpip * 0.40);
+    return rand() < Math.max(0.22, Math.min(0.70, tight.width + 0.08));
+  }
+
   function rangeAccept(cardA, cardB, facingRaise, rng) {
     if (!facingRaise) return true;
     const score = chenScore([cardA, cardB]);
@@ -490,13 +676,33 @@
     return rng() < 0.18;
   }
 
-  function monteCarloEquity(hero, board, opponents, iterations, timeBudgetMs, facingRaise, rng) {
+  function sampleVillainCombo(deck, cursor, board, profile, street, facingRaise, useProfiles, rng) {
+    let a;
+    let b;
+    let guard = 0;
+    const maxGuard = useProfiles ? 18 : 12;
+    do {
+      if (cursor + 1 >= deck.length) return { failed: true, cursor };
+      a = deck[cursor++];
+      b = deck[cursor++];
+      guard += 1;
+      const ok = useProfiles
+        ? villainRangeAccept(a, b, board, profile, street, facingRaise, rng)
+        : rangeAccept(a, b, facingRaise && board.length === 0, rng);
+      if (ok) return { failed: false, cursor, hand: [a, b] };
+    } while (guard < maxGuard);
+    return { failed: false, cursor, hand: [a, b] };
+  }
+
+  function monteCarloEquity(hero, board, opponents, iterations, timeBudgetMs, facingRaise, rng, villainProfiles, street, facing3Bet) {
     const opps = Math.max(1, opponents | 0);
     const needBoard = Math.max(0, 5 - board.length);
     const start = Date.now();
     let share = 0;
     let samples = 0;
     const maxIter = Math.max(1, iterations | 0);
+    const useProfiles = Array.isArray(villainProfiles);
+    const st = street || (board.length >= 5 ? 'river' : board.length === 4 ? 'turn' : board.length === 3 ? 'flop' : 'preflop');
     for (let n = 0; n < maxIter; n++) {
       if (timeBudgetMs && n > 40 && (Date.now() - start) >= timeBudgetMs) break;
       const deck = remainingDeck(hero.concat(board));
@@ -505,17 +711,12 @@
       const villainHands = [];
       let failed = false;
       for (let v = 0; v < opps; v++) {
-        let guard = 0;
-        let a;
-        let b;
-        do {
-          if (cursor + 1 >= deck.length) { failed = true; break; }
-          a = deck[cursor++];
-          b = deck[cursor++];
-          guard += 1;
-        } while (!rangeAccept(a, b, facingRaise && board.length === 0, rng) && guard < 12);
-        if (failed) break;
-        villainHands.push([a, b]);
+        const rawProfile = useProfiles ? (villainProfiles[v] || villainProfiles[0] || null) : null;
+        const profile = rawProfile ? Object.assign({}, rawProfile, { facing3Bet: !!facing3Bet }) : (useProfiles ? { facing3Bet: !!facing3Bet } : null);
+        const sampled = sampleVillainCombo(deck, cursor, board, profile, st, facingRaise, useProfiles, rng);
+        if (sampled.failed) { failed = true; break; }
+        cursor = sampled.cursor;
+        villainHands.push(sampled.hand);
       }
       if (failed) continue;
       const extra = dealBoard(deck, needBoard, cursor);
@@ -530,12 +731,30 @@
 
   const equityCache = new Map();
 
+  function rangeSignature(profiles) {
+    if (!Array.isArray(profiles) || !profiles.length) return '';
+    return profiles.map((p) => {
+      if (!p) return 'd';
+      const r = opponentRates(p);
+      return [
+        Math.min(20, r.hands | 0),
+        Math.round(r.vpip * 20),
+        Math.round(r.pfr * 20),
+        Math.round(r.threeBet * 20),
+        Math.round(r.afq * 20),
+      ].join('.');
+    }).join(',');
+  }
+
   function equityCacheKey(opts) {
     return [
       cardIds(opts.hero).join(''),
       cardIds(opts.board).join(''),
       String(opts.opponents || 1),
       opts.facingRaise ? 'r' : 'l',
+      opts.facing3Bet ? '3' : 'o',
+      opts.street || '',
+      rangeSignature(opts.villainProfiles),
       (opts.villainHands || []).map((h) => cardIds(h).join('')).join('|'),
       String(opts.iterations || 0),
     ].join('/');
@@ -546,8 +765,10 @@
     const board = normalizeCards(opts.board);
     const opponents = Math.max(1, opts.opponents || 1);
     if (hero.length < 2) return { equity: 0, samples: 0, method: 'none', cached: false };
+    const street = opts.street || (board.length >= 5 ? 'river' : board.length === 4 ? 'turn' : board.length === 3 ? 'flop' : 'preflop');
     const key = equityCacheKey({
-      hero, board, opponents, facingRaise: !!opts.facingRaise,
+      hero, board, opponents, facingRaise: !!opts.facingRaise, facing3Bet: !!opts.facing3Bet,
+      street, villainProfiles: opts.villainProfiles,
       villainHands: opts.villainHands, iterations: opts.iterations,
     });
     if (!opts.skipCache && equityCache.has(key)) {
@@ -558,14 +779,18 @@
     if (opts.villainHands && opts.villainHands.length) {
       result = knownVillainEquity(hero, board, opts.villainHands);
     }
-    if (!result && opponents === 1 && board.length >= 4 && !opts.facingRaise) {
+    const ranged = Array.isArray(opts.villainProfiles) && opts.villainProfiles.length > 0;
+    if (!result && opponents === 1 && board.length >= 4 && !opts.facingRaise && !ranged) {
       result = exactHeadsUp(hero, board);
     }
     if (!result) {
       const iterations = opts.iterations || (board.length === 0 ? 2000 : 1800);
       const budget = opts.timeBudgetMs == null ? 0 : opts.timeBudgetMs;
       const rng = opts.rng || Math.random;
-      result = monteCarloEquity(hero, board, opponents, iterations, budget, !!opts.facingRaise, rng);
+      result = monteCarloEquity(
+        hero, board, opponents, iterations, budget, !!opts.facingRaise, rng,
+        opts.villainProfiles, street, !!opts.facing3Bet
+      );
     }
     if (!opts.skipCache) {
       equityCache.set(key, result);
@@ -703,6 +928,105 @@
     };
   }
 
+  function boardHasFourStraight(board) {
+    const cards = normalizeCards(board);
+    if (cards.length < 4) return false;
+    const ranks = uniqueRanks(cards);
+    const pool = ranks.indexOf(14) >= 0 ? ranks.concat([1]) : ranks.slice();
+    const uniq = Array.from(new Set(pool)).sort((a, b) => a - b);
+    for (let i = 0; i < uniq.length; i++) {
+      let count = 1;
+      for (let j = i + 1; j < uniq.length; j++) {
+        if (uniq[j] - uniq[i] <= 4) count += 1;
+      }
+      if (count >= 4) return true;
+    }
+    return false;
+  }
+
+  function heroHasFlush(hero, board, suit) {
+    const all = normalizeCards(hero).concat(normalizeCards(board));
+    return all.filter((c) => c.suit === suit).length >= 5 && normalizeCards(hero).some((c) => c.suit === suit);
+  }
+
+  function heroFlushBlocker(hero, suit) {
+    return normalizeCards(hero).some((c) => c.suit === suit && c.rank >= 13);
+  }
+
+  function isCounterfeitedTwoPair(heroCards, boardCards) {
+    const hero = normalizeCards(heroCards);
+    const board = normalizeCards(boardCards);
+    if (hero.length < 2 || board.length < 4) return false;
+    const made = evaluateCards(hero.concat(board));
+    if (made.category !== 2) return false;
+    const boardCount = {};
+    board.forEach((c) => { boardCount[c.rank] = (boardCount[c.rank] || 0) + 1; });
+    const boardPairs = Object.keys(boardCount).filter((r) => boardCount[r] >= 2).map(Number);
+    if (!boardPairs.length) return false;
+    const heroRanks = [hero[0].rank, hero[1].rank];
+    const madePairs = [made.kickers[0], made.kickers[1]];
+    const heroContributed = madePairs.filter((r) => heroRanks.indexOf(r) >= 0 || boardCount[r] === 1);
+    const lower = Math.min.apply(null, heroContributed.length ? heroContributed : madePairs);
+    return boardPairs.some((r) => r > lower);
+  }
+
+  function analyzeBoardDanger(heroCards, boardCards) {
+    const hero = normalizeCards(heroCards);
+    const board = normalizeCards(boardCards);
+    const flags = [];
+    let score = 0;
+    if (board.length < 3) return { score: 0, flags, warning: '' };
+
+    const flushy = boardFlushiness(board);
+    const paired = isPairedBoard(board);
+    const trips = (function () {
+      const counts = {};
+      board.forEach((c) => { counts[c.rank] = (counts[c.rank] || 0) + 1; });
+      return Object.keys(counts).some((r) => counts[r] >= 3);
+    }());
+    const made = hero.length === 2 ? evaluateCards(hero.concat(board)) : { category: 0 };
+
+    if (flushy.fourFlush) {
+      const holdsFlush = heroHasFlush(hero, board, flushy.suit);
+      const blocker = heroFlushBlocker(hero, flushy.suit);
+      flags.push('4-flush');
+      if (!holdsFlush) score += blocker ? 2 : 3;
+      else if (!hero.some((c) => c.suit === flushy.suit && c.rank === 14)) score += 1;
+    } else if (flushy.monotone) {
+      flags.push('monotone');
+      if (!hero.some((c) => c.suit === flushy.suit)) score += 2;
+      else score += 1;
+    }
+
+    if (boardHasFourStraight(board) && made.category < 4) {
+      flags.push('4-straight');
+      score += 2;
+    }
+
+    if (trips) {
+      flags.push('trips-board');
+      score += made.category >= 6 ? 0 : 2;
+    } else if (paired) {
+      flags.push('paired');
+      score += made.category >= 6 ? 0 : 1;
+    }
+
+    if (isCounterfeitedTwoPair(hero, board)) {
+      flags.push('counterfeit');
+      score += 2;
+    }
+
+    score = Math.max(0, Math.min(3, score));
+    let warning = '';
+    if (flags.indexOf('4-flush') >= 0) warning = '⚠ 4-flush board';
+    else if (flags.indexOf('4-straight') >= 0) warning = '⚠ 4-straight board';
+    else if (flags.indexOf('counterfeit') >= 0) warning = '⚠ Counterfeited two pair';
+    else if (flags.indexOf('trips-board') >= 0) warning = '⚠ Trips board';
+    else if (flags.indexOf('monotone') >= 0) warning = '⚠ Monotone flop';
+    else if (flags.indexOf('paired') >= 0) warning = '⚠ Paired board';
+    return { score, flags, warning };
+  }
+
   function potOdds(callAmount, pot) {
     const call = Math.max(0, Number(callAmount) || 0);
     const p = Math.max(0, Number(pot) || 0);
@@ -724,6 +1048,92 @@
     return s / p;
   }
 
+  function primaryVillainTag(input) {
+    if (input.primaryVillain) {
+      if (typeof input.primaryVillain === 'string') return input.primaryVillain;
+      if (input.primaryVillain.tag) return input.primaryVillain.tag;
+    }
+    const tags = input.villainTags || [];
+    const order = ['CALLING STATION', 'FISH', 'NIT', 'MANIAC', 'LAG', 'TAG'];
+    for (let i = 0; i < order.length; i++) {
+      if (tags.indexOf(order[i]) >= 0) return order[i];
+    }
+    return tags[0] || '';
+  }
+
+  function isStationTag(tag) {
+    return tag === 'CALLING STATION' || tag === 'FISH';
+  }
+
+  function isAggroTag(tag) {
+    return tag === 'MANIAC' || tag === 'LAG';
+  }
+
+  function pocketPairFromInput(input) {
+    if (input.pocketPair) return true;
+    const cards = normalizeCards(input.heroCards || input.hero || []);
+    if (cards.length === 2 && cards[0].rank === cards[1].rank) return true;
+    return /Pocket/i.test(input.handDesc || '');
+  }
+
+  function impliedOddsBonus(input, street) {
+    const sprVal = Number(input.spr);
+    if (!(sprVal >= 6)) return 0;
+    let bonus = 0;
+    if (street === 'preflop' && pocketPairFromInput(input)) {
+      bonus += 0.10 + Math.min(0.06, (sprVal - 6) * 0.012);
+    }
+    if ((street === 'flop' || street === 'turn') && (Number(input.cleanOuts) || 0) >= 8) {
+      bonus += 0.06 + Math.min(0.04, (sprVal - 6) * 0.008);
+    }
+    return bonus;
+  }
+
+  function clampBetAmount(amount, minRaise, stack) {
+    let n = Math.max(0, Math.round(Number(amount) || 0));
+    const min = Math.max(0, Math.round(Number(minRaise) || 0));
+    const cap = Math.max(0, Math.round(Number(stack) || 0));
+    if (min > 0) n = Math.max(n, min);
+    if (cap > 0) n = Math.min(n, cap);
+    if (min > 0 && cap > 0 && cap < min) n = cap;
+    return n;
+  }
+
+  function buildRaiseSizing(input, fraction, bbMult) {
+    const pot = Math.max(0, Number(input.pot) || 0);
+    const stack = Math.max(0, Number(input.stack) || 0);
+    const bigBlind = Math.max(0, Number(input.bigBlind) || 0);
+    const callAmount = Math.max(0, Number(input.callAmount) || 0);
+    const street = input.street || 'flop';
+    let minRaise = input.minRaise != null ? Number(input.minRaise) : (callAmount > 0 ? callAmount * 2 : 0);
+    if (input.minRaise == null && bigBlind > 0) {
+      const bbFits = street === 'preflop' || pot <= 0 || bigBlind <= Math.max(pot, callAmount, 1);
+      if (bbFits) minRaise = Math.max(minRaise, street === 'preflop' ? bigBlind * 2 : bigBlind);
+    }
+    let amount;
+    let label;
+    if (street === 'preflop') {
+      const mult = bbMult || 3;
+      amount = bigBlind > 0 ? bigBlind * mult : Math.max(callAmount * 3, pot * 0.9, minRaise);
+      const sized = clampBetAmount(amount, minRaise, stack);
+      const x = bigBlind > 0 ? (Math.round((sized / bigBlind) * 10) / 10) : mult;
+      label = 'RAISE ' + formatMoney(sized) + ' (' + x + 'x)';
+      return { amount: sized, sizing: label, fraction: pot > 0 ? sized / pot : 0 };
+    }
+    amount = pot * (fraction || 0.65);
+    if (callAmount > 0) amount = Math.max(amount, callAmount * 2);
+    const sized = clampBetAmount(amount, minRaise, stack);
+    const pct = pot > 0 ? Math.round((sized / pot) * 100) : Math.round((fraction || 0.65) * 100);
+    label = 'RAISE ' + formatMoney(sized) + ' (' + pct + '% pot)';
+    return { amount: sized, sizing: label, fraction: pot > 0 ? sized / pot : fraction };
+  }
+
+  function exploitNote(tag, text) {
+    if (!tag) return text;
+    const short = tag === 'CALLING STATION' ? 'STATION' : tag;
+    return 'vs ' + short + ' · ' + text;
+  }
+
   function adviseAction(input) {
     const equity = Math.max(0, Math.min(1, Number(input.equity) || 0));
     const pot = Math.max(0, Number(input.pot) || 0);
@@ -735,21 +1145,79 @@
     const tier = input.tier || '';
     const odds = potOdds(callAmount, pot);
     const ev = callEV(equity, pot, callAmount);
-    const raiseEdge = mode === 'tight' ? 0.68 : mode === 'aggressive' ? 0.58 : 0.63;
-    const callPad = mode === 'tight' ? 0.04 : mode === 'aggressive' ? -0.02 : 0.01;
+    let raiseEdge = mode === 'tight' ? 0.68 : mode === 'aggressive' ? 0.58 : 0.63;
+    let callPad = mode === 'tight' ? 0.04 : mode === 'aggressive' ? -0.02 : 0.01;
     const desc = input.handDesc || '';
+    const tag = primaryVillainTag(input);
+    const danger = input.boardDanger || { score: 0, flags: [], warning: '' };
+    const dangerScore = Number(danger.score) || 0;
+    const cleanOuts = Number(input.cleanOuts) || 0;
+    const sprVal = Number(input.spr);
+    const bonus = impliedOddsBonus(input, street);
+    const adjEquity = Math.max(0, Math.min(1, equity + bonus));
+    const late = input.position === 'BTN' || input.position === 'CO' || input.position === 'SB';
+    const unopened = !!input.unopened || (street === 'preflop' && (canCheck || callAmount <= (Number(input.bigBlind) || 0)));
+    const bigBet = pot > 0 && callAmount / pot >= 0.55;
+    const smallMedBet = pot > 0 && callAmount / pot <= 0.50;
+    const topOrSecond = made === 1 && /Top Pair|Middle Pair|Pocket Pair/i.test(desc);
+    let valueFrac = 0.65;
+    let bbMult = 3;
+    let exploit = '';
+
+    if (isStationTag(tag)) {
+      raiseEdge -= 0.05;
+      valueFrac = 0.85;
+      exploit = 'thin value';
+    } else if (tag === 'NIT') {
+      callPad += 0.03;
+    } else if (isAggroTag(tag)) {
+      callPad -= 0.05;
+      raiseEdge += 0.03;
+    }
+
+    function raisePayload(reason, frac, mult) {
+      const sized = buildRaiseSizing(Object.assign({}, input, { street }), frac, mult);
+      return {
+        action: 'RAISE',
+        sizing: sized.sizing,
+        amount: sized.amount,
+        equity, odds, ev, canCheck,
+        reason,
+      };
+    }
+
+    function dialBackDanger(action) {
+      if (dangerScore < 2 || street === 'preflop' || made >= 5) return action;
+      if (made <= 2 && action === 'RAISE') return canCheck ? 'CHECK' : 'CALL';
+      return action;
+    }
 
     if (canCheck) {
-      const strongMade = made >= 3 || (made >= 2 && equity >= raiseEdge) || equity >= raiseEdge + 0.08;
-      const preRaise = street === 'preflop' && (tier === 'Premium' || tier === 'Strong' || (tier === 'Playable' && (input.position === 'BTN' || input.position === 'CO')));
-      if (strongMade || preRaise) {
-        const sizing = street === 'preflop' ? '2.5x-3x' : '50-75% pot';
-        return {
-          action: 'RAISE',
-          sizing,
-          equity, odds, ev, canCheck: true,
-          reason: 'Eq ' + Math.round(equity * 100) + '% · Free check available, value ' + (desc || 'strong hand'),
-        };
+      let strongMade = made >= 3 || (made >= 2 && equity >= raiseEdge) || equity >= raiseEdge + 0.08;
+      if (isStationTag(tag) && made >= 1 && equity >= 0.54) strongMade = true;
+      let preRaise = street === 'preflop' && (tier === 'Premium' || tier === 'Strong' || (tier === 'Playable' && (input.position === 'BTN' || input.position === 'CO')));
+      const nitSteal = tag === 'NIT' && street === 'preflop' && unopened && late && tier !== 'Trash';
+      const nitSemi = tag === 'NIT' && street !== 'preflop' && cleanOuts >= 8 && equity >= 0.32;
+      if (isStationTag(tag) && made < 1 && equity < 0.50) {
+        strongMade = false;
+        preRaise = street === 'preflop' && (tier === 'Premium' || tier === 'Strong');
+      }
+      if (strongMade || preRaise || nitSteal || nitSemi) {
+        let action = dialBackDanger('RAISE');
+        if (action !== 'RAISE') {
+          return {
+            action,
+            sizing: '',
+            equity, odds, ev, canCheck: true,
+            reason: 'Eq ' + Math.round(equity * 100) + '% · ' + (danger.warning || 'Board danger') + ' · slow down with ' + (desc || 'vulnerable hand'),
+          };
+        }
+        if (nitSteal) exploit = 'steal spot';
+        else if (nitSemi) exploit = 'fold-equity semi-bluff';
+        else if (isStationTag(tag)) exploit = 'thin value ' + Math.round(valueFrac * 100) + '% pot';
+        const reason = 'Eq ' + Math.round(equity * 100) + '% · Free check available, value ' + (desc || 'strong hand')
+          + (exploit ? ' · ' + exploitNote(tag, exploit) : '');
+        return raisePayload(reason, street === 'preflop' ? 0 : valueFrac, bbMult);
       }
       return {
         action: 'CHECK',
@@ -759,31 +1227,83 @@
       };
     }
 
-    if (equity + 1e-9 >= odds + callPad) {
+    if (tag === 'NIT' && street === 'preflop' && unopened && late && tier !== 'Trash' && tier !== '') {
+      const sized = buildRaiseSizing(Object.assign({}, input, { street, canCheck: false }), 0, 2.5);
+      return {
+        action: 'RAISE',
+        sizing: sized.sizing,
+        amount: sized.amount,
+        equity, odds, ev, canCheck: false,
+        reason: 'Eq ' + Math.round(equity * 100) + '% · ' + exploitNote('NIT', 'steal spot'),
+      };
+    }
+
+    let continueEq = adjEquity;
+    if (isAggroTag(tag) && topOrSecond && smallMedBet) continueEq = Math.max(continueEq, odds + 0.01);
+    if (tag === 'NIT' && street !== 'preflop' && bigBet && made <= 1) continueEq -= 0.08;
+
+    if (continueEq + 1e-9 >= odds + callPad) {
       const nuts = made >= 6 || equity >= 0.82;
-      const value = equity >= raiseEdge && (made >= 2 || street === 'preflop');
+      let value = equity >= raiseEdge && (made >= 2 || street === 'preflop');
+      if (isStationTag(tag) && made >= 1 && equity >= 0.56) value = true;
+      if (isAggroTag(tag) && made >= 1 && made < 3 && equity < 0.78) value = false;
+      if (tag === 'NIT' && street !== 'preflop' && cleanOuts >= 8 && equity >= 0.34) value = true;
+      if (isStationTag(tag) && made < 1 && cleanOuts < 8) value = false;
       if (nuts || value) {
-        const sizing = street === 'preflop' ? '2.5x-3x' : '50-75% pot';
-        return {
-          action: 'RAISE',
-          sizing,
-          equity, odds, ev, canCheck: false,
-          reason: 'Eq ' + Math.round(equity * 100) + '% > Pot Odds ' + Math.round(odds * 100) + '% · ' + (desc || 'Value raise'),
-        };
+        let action = dialBackDanger('RAISE');
+        if (action !== 'RAISE') {
+          return {
+            action: 'CALL',
+            sizing: '',
+            equity, odds, ev, canCheck: false,
+            reason: 'Eq ' + Math.round(equity * 100) + '% > Pot Odds ' + Math.round(odds * 100) + '% · ' + (danger.warning || 'Board danger') + ' · cautious call',
+          };
+        }
+        if (isStationTag(tag)) exploit = 'thin value ' + Math.round(valueFrac * 100) + '% pot';
+        else if (tag === 'NIT' && cleanOuts >= 8) exploit = 'fold-equity semi-bluff';
+        const reason = 'Eq ' + Math.round(equity * 100) + '% > Pot Odds ' + Math.round(odds * 100) + '% · ' + (desc || 'Value raise')
+          + (exploit ? ' · ' + exploitNote(tag, exploit) : '');
+        return raisePayload(reason, valueFrac, bbMult);
       }
+      const implied = bonus > 0 ? ' · implied odds' : '';
+      const trap = isAggroTag(tag) && topOrSecond ? ' · ' + exploitNote(tag, 'call down / trap') : '';
+      const eqLabel = bonus > 0
+        ? ('Eq ' + Math.round(equity * 100) + '% + implied odds')
+        : ('Eq ' + Math.round(equity * 100) + '% > Pot Odds ' + Math.round(odds * 100) + '%');
       return {
         action: 'CALL',
         sizing: '',
         equity, odds, ev, canCheck: false,
-        reason: 'Eq ' + Math.round(equity * 100) + '% > Pot Odds ' + Math.round(odds * 100) + '% · +EV call' + (desc ? ' · ' + desc : ''),
+        reason: eqLabel + ' · +EV call' + (desc ? ' · ' + desc : '') + implied + trap,
       };
     }
 
+    if (isAggroTag(tag) && topOrSecond && smallMedBet) {
+      return {
+        action: 'CALL',
+        sizing: '',
+        equity, odds, ev, canCheck: false,
+        reason: 'Eq ' + Math.round(equity * 100) + '% · Pot Odds ' + Math.round(odds * 100) + '% · ' + exploitNote(tag, 'avoid folding decent pair'),
+      };
+    }
+
+    if (bonus > 0 && adjEquity + 1e-9 >= odds + callPad) {
+      return {
+        action: 'CALL',
+        sizing: '',
+        equity, odds, ev, canCheck: false,
+        reason: 'Eq ' + Math.round(equity * 100) + '% · Pot Odds ' + Math.round(odds * 100) + '% · implied odds call' + (desc ? ' · ' + desc : ''),
+      };
+    }
+
+    const nitFold = tag === 'NIT' && street !== 'preflop' && bigBet;
     return {
       action: 'FOLD',
       sizing: '',
       equity, odds, ev, canCheck: false,
-      reason: 'Eq ' + Math.round(equity * 100) + '% < Pot Odds ' + Math.round(odds * 100) + '% · -EV call' + (desc ? ' · ' + desc : ''),
+      reason: nitFold
+        ? ('Eq ' + Math.round(equity * 100) + '% · Pot Odds ' + Math.round(odds * 100) + '% · ' + exploitNote('NIT', 'tight vs big aggression') + (desc ? ' · ' + desc : ''))
+        : ('Eq ' + Math.round(equity * 100) + '% < Pot Odds ' + Math.round(odds * 100) + '% · -EV call' + (desc ? ' · ' + desc : '')),
     };
   }
 
@@ -840,7 +1360,92 @@
       facedBet: 0,
       note: '',
       lastSeen: 0,
+      showdowns: [],
     };
+  }
+
+  function compactHoleLabel(cards) {
+    const hero = normalizeCards(cards);
+    if (hero.length < 2) return '';
+    const hi = Math.max(hero[0].rank, hero[1].rank);
+    const lo = Math.min(hero[0].rank, hero[1].rank);
+    if (hi === lo) return RANK_CHARS[hi] + RANK_CHARS[lo];
+    return RANK_CHARS[hi] + RANK_CHARS[lo] + (hero[0].suit === hero[1].suit ? 's' : 'o');
+  }
+
+  function showdownDedupeKey(entry) {
+    const cards = cardIds(entry.cards || []).join('');
+    const board = normalizeCards(entry.board || []).map((c) => c.id).join('');
+    return cards + '/' + board;
+  }
+
+  function recordShowdown(player, entry) {
+    if (!player) return false;
+    if (!player.showdowns) player.showdowns = [];
+    const cards = cardIds(entry.cards || []);
+    const board = normalizeCards(entry.board || []).map((c) => c.id);
+    if (cards.length < 2) return false;
+    const packed = {
+      ts: entry.ts || Date.now(),
+      cards,
+      board,
+      handDesc: entry.handDesc || describeHand(cards, board),
+      pot: entry.pot || 0,
+    };
+    const key = showdownDedupeKey(packed);
+    if (player.showdowns.some((s) => showdownDedupeKey(s) === key)) return false;
+    player.showdowns.push(packed);
+    while (player.showdowns.length > SHOWDOWN_CAP) player.showdowns.shift();
+    return true;
+  }
+
+  function formatShowdownLine(entry) {
+    if (!entry) return '';
+    const hole = compactHoleLabel(entry.cards);
+    const desc = entry.handDesc || '';
+    return (hole || '??') + (desc ? ' · ' + desc : '');
+  }
+
+  function computeTableSoftness(activeSeats, profileStore) {
+    const players = profileStore && profileStore.players ? profileStore.players : (profileStore || {});
+    const seats = (activeSeats || []).filter((s) => s && !s.isHero && !s.folded);
+    let trackedCount = 0;
+    let fishCount = 0;
+    let vpipSum = 0;
+    let vpipN = 0;
+    let score = 50;
+    seats.forEach((seat) => {
+      const key = String(seat.name || seat.id || '').trim();
+      const player = players[key] || players[seat.name] || players[seat.id] || null;
+      const rates = player ? opponentRates(player) : null;
+      const tag = player ? classifyOpponent(player) : '';
+      if (player && rates.hands >= 10) {
+        trackedCount += 1;
+        vpipSum += rates.vpip;
+        vpipN += 1;
+        if (tag === 'FISH' || tag === 'CALLING STATION') {
+          fishCount += 1;
+          score += 14;
+        } else if (tag === 'MANIAC') score += 8;
+        else if (tag === 'LAG') score += 3;
+        else if (tag === 'TAG') score -= 8;
+        else if (tag === 'NIT') score -= 12;
+      } else if (rates && rates.hands > 0) {
+        vpipSum += rates.vpip;
+        vpipN += 1;
+      }
+    });
+    const avgVpip = vpipN ? vpipSum / vpipN : TABLE_DEFAULTS.vpip;
+    score += (avgVpip - 0.28) * 70;
+    if (trackedCount && fishCount / trackedCount >= 0.5) score += 8;
+    score = Math.max(0, Math.min(100, Math.round(score)));
+    let label = 'NEUTRAL';
+    if (score >= 75) label = 'JUICY';
+    else if (score >= 60) label = 'SOFT';
+    else if (score >= 40) label = 'NEUTRAL';
+    else if (score >= 25) label = 'TOUGH';
+    else label = 'SHARK TANK';
+    return { score, label, avgVpip, fishCount, trackedCount };
   }
 
   function lruTouch(store, key) {
@@ -1135,6 +1740,7 @@
     computeEquity,
     clearEquityCache,
     computeOuts,
+    analyzeBoardDanger,
     potOdds,
     callEV,
     spr,
@@ -1149,6 +1755,13 @@
     collectCards,
     streetFromBoard,
     remainingDeck,
+    estimateVillainTightness,
+    villainRangeAccept,
+    recordShowdown,
+    computeTableSoftness,
+    compactHoleLabel,
+    formatShowdownLine,
+    SHOWDOWN_CAP,
     MAX_PLAYERS,
   };
 
@@ -1225,6 +1838,8 @@
   let lastEquity = null;
   let lastOuts = null;
   let lastEval = null;
+  let lastDanger = { score: 0, flags: [], warning: '' };
+  let lastSoftness = { score: 50, label: 'NEUTRAL', avgVpip: 0.3, fishCount: 0, trackedCount: 0 };
   let tickTimer = 0;
   let observer = null;
 
@@ -1249,6 +1864,56 @@
     const bets = snap.seats.map((s) => s.bet || 0);
     const maxBet = bets.length ? Math.max.apply(null, bets) : 0;
     return { maxBet };
+  }
+
+  function inferBigBlind(snap) {
+    const bbSeat = (snap.seats || []).find((s) => s.position === 'BB');
+    if (bbSeat && bbSeat.bet > 0 && snap.street === 'preflop') return bbSeat.bet;
+    const posted = (snap.seats || []).map((s) => s.bet || 0).filter((n) => n > 0).sort((a, b) => a - b);
+    if (snap.street === 'preflop' && posted.length >= 2) return posted[posted.length - 1] > posted[0] ? posted[1] || posted[0] : posted[0];
+    if (bbSeat && bbSeat.bet > 0) return bbSeat.bet;
+    return 0;
+  }
+
+  function activeVillainProfiles(snap) {
+    return (snap.seats || [])
+      .filter((s) => !s.isHero && !s.folded && (s.name || s.id))
+      .map((s) => profileStore.players[playerKey(s)] || emptyPlayer(s.name || s.id));
+  }
+
+  function pickPrimaryVillain(snap) {
+    const villains = (snap.seats || []).filter((s) => !s.isHero && !s.folded && (s.name || s.id));
+    if (!villains.length) return null;
+    let best = villains[0];
+    villains.forEach((s) => {
+      if ((s.bet || 0) > (best.bet || 0)) best = s;
+    });
+    const player = profileStore.players[playerKey(best)] || emptyPlayer(best.name || best.id);
+    return {
+      name: best.name || best.id,
+      tag: classifyOpponent(player),
+      player,
+      seat: best,
+    };
+  }
+
+  function maybeRecordShowdowns(snap) {
+    if (!snap || snap.board.length < 5) return;
+    let wrote = false;
+    (snap.seats || []).forEach((seat) => {
+      if (seat.isHero || !seat.cards || seat.cards.length < 2) return;
+      const player = getPlayer(seat);
+      if (!player) return;
+      const added = recordShowdown(player, {
+        ts: Date.now(),
+        cards: seat.cards.slice(0, 2),
+        board: snap.board.slice(0, 5),
+        handDesc: describeHand(seat.cards.slice(0, 2), snap.board),
+        pot: snap.pot || 0,
+      });
+      if (added) wrote = true;
+    });
+    if (wrote) saveProfiles();
   }
 
   function updateProfiles(prev, snap) {
@@ -1369,7 +2034,11 @@
       return;
     }
     const heroSeat = snap.seats.find((s) => s.isHero) || {};
-    const facingRaise = snap.street === 'preflop' && snap.actions.callAmount > 0 && snap.pot > snap.actions.callAmount * 2;
+    const facingRaise = snap.actions.callAmount > 0 && (
+      (snap.street === 'preflop' && snap.pot > snap.actions.callAmount * 2) || snap.street !== 'preflop'
+    );
+    const facing3Bet = snap.street === 'preflop' && snap.actions.callAmount > 0 && snap.pot > snap.actions.callAmount * 3.2;
+    const profiles = activeVillainProfiles(snap);
     lastEquity = computeEquity({
       hero: snap.hero,
       board: snap.board,
@@ -1377,12 +2046,25 @@
       iterations: settings.iterations,
       timeBudgetMs: 40,
       facingRaise,
+      facing3Bet,
+      street: snap.street,
+      villainProfiles: profiles,
     });
     lastOuts = computeOuts(snap.hero, snap.board);
+    lastDanger = analyzeBoardDanger(snap.hero, snap.board);
+    lastSoftness = computeTableSoftness(snap.seats, profileStore);
     const made = snap.board.length >= 3 ? evaluateHand(snap.hero.concat(snap.board)) : { category: 0, name: preflopTier(snap.hero) };
     const desc = describeHand(snap.hero, snap.board);
     lastEval = { name: made.name, desc, category: made.category };
     const tier = positionAdjust(preflopTier(snap.hero), heroSeat.position);
+    const sprVal = spr(heroSeat.stack, snap.pot);
+    const bigBlind = inferBigBlind(snap);
+    const primary = pickPrimaryVillain(snap);
+    const villainTags = (snap.seats || [])
+      .filter((s) => !s.isHero && !s.folded)
+      .map((s) => classifyOpponent(profileStore.players[playerKey(s)] || emptyPlayer(s.name)))
+      .filter(Boolean);
+    const maxBet = inferStreetBets(snap).maxBet;
     lastAdvice = adviseAction({
       equity: lastEquity.equity,
       pot: snap.pot,
@@ -1395,10 +2077,21 @@
       mode: settings.mode,
       tier,
       position: heroSeat.position,
+      villainTags,
+      primaryVillain: primary,
+      spr: sprVal,
+      cleanOuts: lastOuts.cleanOuts,
+      boardDanger: lastDanger,
+      bigBlind,
+      stack: heroSeat.stack,
+      heroCards: snap.hero,
+      unopened: snap.street === 'preflop' && maxBet <= (bigBlind || maxBet),
     });
-    lastAdvice.spr = spr(heroSeat.stack, snap.pot);
+    lastAdvice.spr = sprVal;
     lastAdvice.tier = tier;
     lastAdvice.position = heroSeat.position || '--';
+    lastAdvice.danger = lastDanger;
+    lastAdvice.softness = lastSoftness;
   }
 
   function h(tag, props) {
@@ -1451,6 +2144,15 @@
     '.tag { display: inline-block; padding: 1px 6px; border-radius: 99px; font-size: 10px; font-weight: 700; }',
     '.NIT { background: #334155; } .TAG { background: #1d4ed8; } .LAG { background: #b45309; } .FISH { background: #0f766e; } .MANIAC { background: #b42318; } .STATION { background: #6d28d9; }',
     '.warn { color: #fbbf24; margin-top: 6px; }',
+    '.danger { display: inline-block; margin: 6px 0; padding: 2px 8px; border-radius: 99px; font-weight: 700; font-size: 11px; background: #3f2e10; color: #fbbf24; }',
+    '.danger.hot { background: #4a1512; color: #fca5a5; }',
+    '.soft { display: inline-block; padding: 1px 7px; border-radius: 99px; font-size: 10px; font-weight: 800; letter-spacing: .04em; }',
+    '.soft.JUICY, .soft.SOFT { background: #14532d; color: #bbf7d0; }',
+    '.soft.NEUTRAL { background: #3f3a32; color: #f4efe4; }',
+    '.soft.TOUGH { background: #3f2e10; color: #fbbf24; }',
+    '.soft.SHARKTANK { background: #4a1512; color: #fca5a5; }',
+    '.show { color: #d6c7a1; font-size: 11px; margin: 2px 0 6px; }',
+    '.tablehead { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }',
     'select, input[type="text"] { width: 100%; min-height: 36px; background: #221c14; color: #f4efe4; border: 1px solid #3d3424; border-radius: 8px; padding: 0 8px; }',
     '.note { width: 100%; margin-top: 4px; }',
     '.debug { white-space: pre-wrap; font: 10px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace; color: #d6c7a1; }',
@@ -1471,8 +2173,10 @@
   const eqEl = h('span', { class: 'meta' }, 'Eq: --');
   const oddsEl = h('span', { class: 'meta' }, 'Pot Odds: --');
   const outsEl = h('span', { class: 'meta' }, 'Outs: --');
+  const softEl = h('span', { class: 'soft NEUTRAL' }, '');
+  softEl.hidden = true;
   const expBtn = h('button', { class: 'exp', type: 'button' }, 'Expand');
-  pill.append(actEl, eqEl, oddsEl, outsEl, expBtn);
+  pill.append(actEl, eqEl, oddsEl, outsEl, softEl, expBtn);
   const drawer = h('div', { class: 'drawer' });
   drawer.hidden = true;
   wrap.append(pill, drawer);
@@ -1538,6 +2242,11 @@
     const outs = lastOuts || { cleanOuts: 0, rawOuts: 0, hitChance: 0, draws: [] };
     box.append(h('div', { class: 'row' }, h('span', { class: 'muted' }, 'Clean outs'), h('b', {}, String(outs.cleanOuts) + ' / raw ' + outs.rawOuts + ' · ' + (outs.hitChance || 0) + '%')));
     box.append(h('div', { class: 'muted' }, (outs.draws && outs.draws.length) ? outs.draws.join(', ') : 'No major draw'));
+    if (lastDanger && lastDanger.warning) {
+      const chip = h('div', { class: 'danger' + (lastDanger.score >= 3 ? ' hot' : '') });
+      chip.textContent = lastDanger.warning;
+      box.append(chip);
+    }
     box.append(h('div', { class: 'row' }, h('span', { class: 'muted' }, 'SPR'), h('b', {}, lastAdvice && Number.isFinite(lastAdvice.spr) ? lastAdvice.spr.toFixed(1) : '--')));
     box.append(h('div', { class: 'row' }, h('span', { class: 'muted' }, 'Position'), h('b', {}, (lastAdvice && lastAdvice.position) || '--')));
     box.append(h('div', { class: 'row' }, h('span', { class: 'muted' }, 'Tier'), h('b', {}, (lastAdvice && lastAdvice.tier) || '--')));
@@ -1549,6 +2258,14 @@
   function renderTableTab() {
     const snap = lastSnap || { seats: [] };
     const box = h('div');
+    const softness = lastSoftness || computeTableSoftness(snap.seats, profileStore);
+    const headRow = h('div', { class: 'tablehead' });
+    headRow.append(h('b', {}, 'Table'));
+    const badge = h('span', { class: 'soft ' + String(softness.label || 'NEUTRAL').replace(' ', '') });
+    badge.textContent = (softness.label || 'NEUTRAL') + ' ' + String(softness.score);
+    headRow.append(badge);
+    box.append(headRow);
+    box.append(h('div', { class: 'muted' }, 'Avg VPIP ' + pct(softness.avgVpip) + ' · Fish ' + softness.fishCount + ' · Tracked ' + softness.trackedCount));
     const table = h('table');
     const head = h('tr');
     ['Player', 'H', 'VPIP', 'PFR', 'AFq', 'Tag'].forEach((t) => head.append(h('th', {}, t)));
@@ -1586,6 +2303,14 @@
       noteTd.append(input);
       noteRow.append(noteTd);
       table.append(noteRow);
+      const shows = (p.showdowns || []).slice().reverse();
+      if (shows.length) {
+        const showRow = h('tr');
+        const showTd = h('td', { colspan: '6', class: 'show' });
+        showTd.textContent = shows.map((entry) => formatShowdownLine(entry)).join('  ·  ');
+        showRow.append(showTd);
+        table.append(showRow);
+      }
     });
     box.append(table);
     return box;
@@ -1670,6 +2395,13 @@
     setText(oddsEl, 'Pot Odds: ' + (lastAdvice && lastAdvice.odds ? pct(lastAdvice.odds) : (lastAdvice && lastAdvice.canCheck ? '0%' : '--')));
     setText(outsEl, 'Outs: ' + (lastOuts && lastSnap && lastSnap.board.length >= 3 && lastSnap.board.length < 5 ? String(lastOuts.cleanOuts) : '--'));
     setText(expBtn, settings.expanded ? 'Close' : 'Expand');
+    if (settings.expanded && lastSoftness && lastSoftness.label) {
+      softEl.hidden = false;
+      softEl.className = 'soft ' + String(lastSoftness.label).replace(' ', '');
+      setText(softEl, lastSoftness.label);
+    } else {
+      softEl.hidden = true;
+    }
     drawer.hidden = !settings.expanded;
     if (settings.expanded) renderDrawer();
   }
@@ -1679,8 +2411,10 @@
     const changed = force || !lastSnap || snap.hero.join() !== lastSnap.hero.join() || snap.board.join() !== lastSnap.board.join() || snap.pot !== lastSnap.pot || snap.activeVillains !== lastSnap.activeVillains || (snap.actions.callAmount !== lastSnap.actions.callAmount) || snap.actions.canCheck !== lastSnap.actions.canCheck;
     updateProfiles(lastSnap, snap);
     updateSession(snap);
+    maybeRecordShowdowns(snap);
     lastSnap = snap;
     if (changed) analyze(snap);
+    else lastSoftness = computeTableSoftness(snap.seats, profileStore);
     renderPill();
     renderBadges(snap);
   }
