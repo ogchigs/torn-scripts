@@ -7,9 +7,6 @@ export const CLOTHING_TYPE = 5;
 export const CLOTHING_PENALTY = 40;
 export const FF_SAFE = 2.5;
 export const FF_MID = 3.5;
-export const HOT_VALUE_MULT = 5;
-export const FIRST_RUN_HOT_CAP = 3;
-export const HOT_LISTING_CAP = 5;
 export const COLOR_HIGH = 0x2ecc71;
 export const COLOR_MID = 0xf39c12;
 
@@ -123,17 +120,16 @@ function findPrev(prevById, prevByPlayer, listing) {
 
 /**
  * Diff a Weav3r snapshot against the previous listing map.
- * Quantity drops count when droppedQty * price >= minSaleValue.
- * Brand-new listings count when total_value >= minSaleValue * 5.
- * First run (empty prevMap) is capped so Discord is not flooded.
+ * Alerts fire only on confirmed sales: the player was already in prevMap
+ * and quantity dropped enough that droppedQty * price >= minSaleValue.
+ * First scans, brand-new listings, restocks, and unchanged quantities
+ * update the snapshot and emit zero alerts.
  */
-export function diffWeav3rListings(prevMap, listings, minSaleValue, options) {
-  const opts = options || {};
+export function diffWeav3rListings(prevMap, listings, minSaleValue) {
   const minSale = Number(minSaleValue) || 0;
   const curr = (Array.isArray(listings) ? listings : []).map(normalizeListing).filter(Boolean);
   const prev = prevEntries(prevMap);
-  const baseline = opts.baseline != null ? !!opts.baseline : prev.length === 0;
-  const hotCap = Math.max(0, Number(opts.hotCap != null ? opts.hotCap : (baseline ? FIRST_RUN_HOT_CAP : HOT_LISTING_CAP)));
+  const baseline = prev.length === 0;
   const nextMap = listingsToMap(curr);
 
   const prevById = new Map();
@@ -144,48 +140,26 @@ export function diffWeav3rListings(prevMap, listings, minSaleValue, options) {
   });
 
   const events = [];
-  const hot = [];
-  const seenPlayers = new Set();
+  if (baseline) return { events, nextMap, baseline };
 
   curr.forEach((listing) => {
     const before = findPrev(prevById, prevByPlayer, listing);
-    if (!baseline && before && listing.playerId && before.quantity > listing.quantity) {
-      const droppedQty = before.quantity - listing.quantity;
-      const unit = before.price || listing.price;
-      const value = Math.round(droppedQty * unit);
-      if (value >= minSale) {
-        events.push({
-          kind: 'sale',
-          playerId: listing.playerId,
-          playerName: listing.playerName || before.playerName,
-          droppedQty,
-          price: unit,
-          value,
-          listingId: listing.id || before.id,
-        });
-        seenPlayers.add(listing.playerId);
-      }
-    }
-
-    const isNew = !before;
-    if (isNew && listing.playerId && listing.totalValue >= minSale * HOT_VALUE_MULT) {
-      hot.push({
-        kind: 'hot',
+    if (!before || !listing.playerId) return;
+    if (!(before.quantity > listing.quantity)) return;
+    const droppedQty = before.quantity - listing.quantity;
+    const unit = before.price || listing.price;
+    const value = Math.round(droppedQty * unit);
+    if (value >= minSale) {
+      events.push({
+        kind: 'sale',
         playerId: listing.playerId,
-        playerName: listing.playerName,
-        droppedQty: listing.quantity,
-        price: listing.price,
-        value: listing.totalValue,
-        listingId: listing.id,
+        playerName: listing.playerName || before.playerName,
+        droppedQty,
+        price: unit,
+        value,
+        listingId: listing.id || before.id,
       });
     }
-  });
-
-  hot.sort((a, b) => b.value - a.value);
-  hot.slice(0, hotCap).forEach((row) => {
-    if (seenPlayers.has(row.playerId)) return;
-    events.push(row);
-    seenPlayers.add(row.playerId);
   });
 
   return { events, nextMap, baseline };

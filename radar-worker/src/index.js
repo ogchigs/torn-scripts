@@ -292,10 +292,8 @@ function rememberCandidate(map, row) {
 
 function saleTrigger(event, itemName) {
   if (event.kind === 'sale') {
-    return 'Sold ' + event.droppedQty + 'x ' + (itemName || 'item') + ' (~$' + Math.round(event.value).toLocaleString('en-US') + ')';
-  }
-  if (event.kind === 'hot') {
-    return 'Hot listing ' + (itemName || 'item') + ' (~$' + Math.round(event.value).toLocaleString('en-US') + ')';
+    return 'Sold ' + event.droppedQty + '× ' + (itemName || 'item')
+      + ' (-$' + Math.round(event.value).toLocaleString('en-US') + ')';
   }
   return event.trigger || 'Radar hit';
 }
@@ -328,8 +326,7 @@ async function runTick(env) {
     const snap = await fetchWeav3r(itemId);
     if (!snap) continue;
     const prev = state.snapshots[itemId] || {};
-    const baseline = !state.ready[itemId];
-    const diff = diffWeav3rListings(prev, snap.listings, cfg.minSaleValue, { baseline });
+    const diff = diffWeav3rListings(prev, snap.listings, cfg.minSaleValue);
     state.snapshots[itemId] = diff.nextMap;
     state.ready[itemId] = true;
     const itemName = snap.item_name || ('item ' + itemId);

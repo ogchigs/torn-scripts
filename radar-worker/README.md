@@ -113,6 +113,7 @@ node --test test/core.test.js
 
 ## Behaviour notes
 
+- Weav3r alerts fire only on confirmed bazaar sales: a seller already in the previous snapshot whose quantity dropped by at least `MIN_SALE_VALUE`. First scans, new listings, and restocks update the snapshot and do not alert.
 - Alerts fire only when status is `Okay` and Mug Score is at least `MIN_SCORE` (default 55).
 - Own faction `14821`, Clothing Store employees (`HIDE_CLOTHING=true`), `MAX_FF`, and `MAX_LEVEL` are skipped and cached for `REJECT_TTL_SEC` (24h).
 - The same target is not alerted again until `ALERT_COOLDOWN_SEC` (30 min) has passed.

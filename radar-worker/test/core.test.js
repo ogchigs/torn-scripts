@@ -57,6 +57,47 @@ describe('pickItemsForTick', () => {
 describe('diffWeav3rListings', () => {
   const minSale = 1000000;
 
+  it('records a first-scan $50M listing as baseline and emits 0 alerts', () => {
+    const curr = [
+      { id: 1, player_id: 111, player_name: 'Whale', quantity: 50, price: 1000000, total_value: 50000000 },
+    ];
+    const diff = diffWeav3rListings({}, curr, minSale);
+    assert.equal(diff.baseline, true);
+    assert.equal(diff.events.length, 0);
+    assert.equal(Object.keys(diff.nextMap).length, 1);
+    assert.equal(diff.nextMap['1'].quantity, 50);
+    assert.equal(diff.nextMap['1'].playerId, '111');
+    assert.equal(diff.nextMap['1'].totalValue, 50000000);
+  });
+
+  it('emits 0 alerts for a brand-new $50M listing on a later scan', () => {
+    const prev = listingsToMap([
+      { id: 1, player_id: 111, player_name: 'Old', quantity: 2, price: 900000, total_value: 1800000 },
+    ]);
+    const curr = [
+      { id: 1, player_id: 111, player_name: 'Old', quantity: 2, price: 900000, total_value: 1800000 },
+      { id: 2, player_id: 222, player_name: 'New', quantity: 50, price: 1000000, total_value: 50000000 },
+    ];
+    const diff = diffWeav3rListings(prev, curr, minSale);
+    assert.equal(diff.baseline, false);
+    assert.equal(diff.events.length, 0);
+    assert.equal(Object.keys(diff.nextMap).length, 2);
+    assert.equal(diff.nextMap['2'].quantity, 50);
+    assert.equal(diff.nextMap['2'].totalValue, 50000000);
+  });
+
+  it('emits 0 alerts when a seller restocks or lists more', () => {
+    const prev = listingsToMap([
+      { id: 1, player_id: 111, player_name: 'Seller', quantity: 8, price: 850000, total_value: 6800000 },
+    ]);
+    const curr = [
+      { id: 1, player_id: 111, player_name: 'Seller', quantity: 20, price: 850000, total_value: 17000000 },
+    ];
+    const diff = diffWeav3rListings(prev, curr, minSale);
+    assert.equal(diff.events.length, 0);
+    assert.equal(diff.nextMap['1'].quantity, 20);
+  });
+
   it('detects a quantity drop whose value meets MIN_SALE_VALUE', () => {
     const prev = listingsToMap([
       { id: 1, player_id: 111, player_name: 'Seller', quantity: 10, price: 850000, total_value: 8500000 },
@@ -64,7 +105,7 @@ describe('diffWeav3rListings', () => {
     const curr = [
       { id: 1, player_id: 111, player_name: 'Seller', quantity: 8, price: 850000, total_value: 6800000 },
     ];
-    const diff = diffWeav3rListings(prev, curr, minSale, { baseline: false });
+    const diff = diffWeav3rListings(prev, curr, minSale);
     assert.equal(diff.baseline, false);
     assert.equal(diff.events.length, 1);
     assert.equal(diff.events[0].kind, 'sale');
@@ -80,43 +121,9 @@ describe('diffWeav3rListings', () => {
     const curr = [
       { id: 1, player_id: 111, player_name: 'Seller', quantity: 2, price: 100000, total_value: 200000 },
     ];
-    const diff = diffWeav3rListings(prev, curr, minSale, { baseline: false });
+    const diff = diffWeav3rListings(prev, curr, minSale);
     assert.equal(diff.events.length, 0);
-  });
-
-  it('flags brand-new hot listings at 5x MIN_SALE_VALUE', () => {
-    const prev = listingsToMap([
-      { id: 1, player_id: 111, player_name: 'Old', quantity: 2, price: 900000, total_value: 1800000 },
-    ]);
-    const curr = [
-      { id: 1, player_id: 111, player_name: 'Old', quantity: 2, price: 900000, total_value: 1800000 },
-      { id: 2, player_id: 222, player_name: 'Hot', quantity: 10, price: 900000, total_value: 9000000 },
-      { id: 3, player_id: 333, player_name: 'Small', quantity: 1, price: 900000, total_value: 900000 },
-    ];
-    const diff = diffWeav3rListings(prev, curr, minSale, { baseline: false });
-    const hot = diff.events.filter((e) => e.kind === 'hot');
-    assert.equal(hot.length, 1);
-    assert.equal(hot[0].playerId, '222');
-    assert.equal(hot[0].value, 9000000);
-  });
-
-  it('caps first-run hot listings so a cold start does not spam', () => {
-    const curr = [];
-    for (let i = 1; i <= 8; i++) {
-      curr.push({
-        id: i,
-        player_id: 1000 + i,
-        player_name: 'P' + i,
-        quantity: 20,
-        price: 900000,
-        total_value: 18000000 + i,
-      });
-    }
-    const diff = diffWeav3rListings({}, curr, minSale);
-    assert.equal(diff.baseline, true);
-    assert.ok(diff.events.length <= 3);
-    assert.ok(diff.events.every((e) => e.kind === 'hot'));
-    assert.equal(Object.keys(diff.nextMap).length, 8);
+    assert.equal(diff.nextMap['1'].quantity, 2);
   });
 });
 
@@ -323,7 +330,7 @@ describe('buildDiscordPayload', () => {
       name: 'Mid',
       score: 60,
       saleValue: 2000000,
-      trigger: 'Hot listing Xanax',
+      trigger: 'Sold 2× Xanax (-$2,000,000)',
       status: 'Okay',
       activity: 'Online',
       level: 12,
