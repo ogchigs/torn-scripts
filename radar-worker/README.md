@@ -1,14 +1,16 @@
-# Mug Radar Worker
+# Barracuda Radar Worker
 
 Lightweight 24/7 Cloudflare Worker that watches Weav3r bazaar snapshots and Torn Exchange traders, scores mug targets, and posts Discord alerts. Zero runtime npm dependencies.
 
-The cron fires every minute. Each tick rotates `ITEMS_PER_TICK` items from `WATCH_ITEMS` so Weav3r stays under its 10 requests/minute/IP limit. Torn profile and job lookups are capped per tick to stay under the 100 calls/minute API limit.
+The cron fires every minute. Each tick rotates `ITEMS_PER_TICK` items from `WATCH_ITEMS` so Weav3r stays under its 10 requests/minute/IP limit. Torn profile and job lookups are capped per tick to stay under the 100 calls/minute API limit. Xanax subscription payments are checked at most every 2 minutes.
+
+The Worker name stays `mug-radar-worker` so the live URL, KV namespace, and secrets remain unchanged.
 
 ## Prerequisites
 
 - A Cloudflare account
 - [Wrangler](https://developers.cloudflare.com/workers/wrangler/) (`npm install -g wrangler`) or Cloudflare Workers Builds connected to this repo
-- A Torn API key with **Public** access (profile + job)
+- A Torn API key with **Public** access for profile + job, and **Full** access if you want automatic Xanax payment checks
 - A Discord channel webhook
 
 ## 1. Create a Discord webhook
@@ -35,7 +37,7 @@ id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
 preview_id = "REPLACE_WITH_YOUR_KV_PREVIEW_ID"
 ```
 
-The worker still runs if KV is unbound, but reject cache, alert cooldown, item cursor, and bazaar snapshots will not survive isolate restarts.
+The worker still runs if KV is unbound, but reject cache, alert cooldown, item cursor, bazaar snapshots, billing, and sessions will not survive isolate restarts.
 
 ## 3. Set Worker secrets
 
@@ -56,13 +58,15 @@ npx wrangler secret put FEED_TOKEN
 
 | Secret | Required | Purpose |
 | --- | --- | --- |
-| `TORN_API_KEY` | yes | Torn profile/job lookups and Torn Exchange |
+| `TORN_API_KEY` | yes | Torn profile/job lookups, Torn Exchange, and Xanax payment logs |
 | `DISCORD_WEBHOOK_URL` | yes | Alert destination |
 | `FFSCOUTER_KEY` | no | Batch Fair Fight / battle-stat estimates |
-| `ADMIN_TOKEN` | no | Protects `POST /test`. If unset, `/test` returns 403. Also accepted by `/feed` and `/sync` |
-| `FEED_TOKEN` | no | Protects `GET /feed` and `POST /sync`. Mug Desk sends it as `Authorization: Bearer …`. If unset, `/feed` is open and `/sync` returns 403 |
+| `ADMIN_TOKEN` | no | Protects `POST /test` and `/admin/*`. If unset, those routes return 403. Also accepted by `/feed` and `/sync` |
+| `FEED_TOKEN` | no | Protects `GET /feed` and `POST /sync` when subscription checks are off. Barracuda sends a session token after `/auth/verify` |
 
-Safe defaults live in `[vars]` in `wrangler.toml` (`WATCH_ITEMS`, `MIN_SALE_VALUE`, `SKIP_FACTION_ID`, and the rest). Change those in the dashboard or in `wrangler.toml`; they are not secrets.
+Safe defaults live in `[vars]` in `wrangler.toml` (`WATCH_ITEMS`, `MIN_SALE_VALUE`, `SKIP_FACTION_ID`, billing prices, and the rest). Change those in the dashboard or in `wrangler.toml`; they are not secrets.
+
+`POST /auth/verify` accepts a subscriber Torn API key only long enough to read `/v2/user/basic`. The key is discarded immediately and is never stored or logged.
 
 ## 4. Deploy
 
@@ -75,19 +79,25 @@ Cloudflare Workers Builds: set the root directory to `radar-worker`, leave the b
 
 After deploy:
 
-- `GET /health` reports whether the Torn key, Discord webhook, KV binding, and FFScouter key are present, plus `feedItems` and `feedToken`.
-- `GET /feed` returns the live alert list Mug Desk polls for in-game pings. Optional `?since=<unixSec>` keeps only newer rows. If `FEED_TOKEN` or `ADMIN_TOKEN` is set, send `Authorization: Bearer <token>` or `?token=<token>`.
-- `POST /sync` accepts `{ ignoreId?, muggedId?, muggedAt? }` from Mug Desk so Discord skips a player Ken ignored (24h) or just mugged (12h). Requires `FEED_TOKEN` or `ADMIN_TOKEN`.
-- `POST /test` with `Authorization: Bearer <ADMIN_TOKEN>` sends a sample embed.
+- `GET /health` reports `service: "barracuda"` plus whether the Torn key, Discord webhook, KV binding, and FFScouter key are present, plus `feedItems` and `feedToken`.
+- `POST /auth/verify` with `{ "tornKey": "..." }` returns a session token and license status.
+- `GET /license` reads `Authorization: Bearer <token>` or `?token=` and returns the current license.
+- `GET /feed` returns the live alert list Barracuda polls for in-game pings. Optional `?since=<unixSec>` keeps only newer rows. When `REQUIRE_SUBSCRIPTION=true`, send a valid session token, `FEED_TOKEN`, or `ADMIN_TOKEN`. Unpaid callers get HTTP 402.
+- `POST /sync` accepts `{ ignoreId?, muggedId?, muggedAt? }` so Discord skips a player who was ignored (24h) or just mugged (12h). Same auth as `/feed`.
+- `POST /test` with `Authorization: Bearer <ADMIN_TOKEN>` sends a sample Barracuda embed.
+- `GET /admin/subscribers`, `POST /admin/grant`, and `POST /admin/revoke` require `ADMIN_TOKEN`.
 
-CORS allows `https://www.torn.com` so the userscript can read `/feed` and post `/sync`.
+CORS allows `https://www.torn.com` so the userscript can verify, read `/feed`, and post `/sync`.
 
 ```bash
 curl https://mug-radar-worker.<your-subdomain>.workers.dev/health
+curl -X POST https://mug-radar-worker.<your-subdomain>.workers.dev/auth/verify \
+  -H "Content-Type: application/json" \
+  -d '{"tornKey":"YOUR_KEY"}'
 curl https://mug-radar-worker.<your-subdomain>.workers.dev/feed \
-  -H "Authorization: Bearer $FEED_TOKEN"
+  -H "Authorization: Bearer $SESSION_TOKEN"
 curl -X POST https://mug-radar-worker.<your-subdomain>.workers.dev/sync \
-  -H "Authorization: Bearer $FEED_TOKEN" \
+  -H "Authorization: Bearer $SESSION_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"ignoreId":"12345"}'
 curl -X POST https://mug-radar-worker.<your-subdomain>.workers.dev/test \
@@ -107,5 +117,7 @@ node --test test/core.test.js
 - Own faction `14821`, Clothing Store employees (`HIDE_CLOTHING=true`), `MAX_FF`, and `MAX_LEVEL` are skipped and cached for `REJECT_TTL_SEC` (24h).
 - The same target is not alerted again until `ALERT_COOLDOWN_SEC` (30 min) has passed.
 - Qualifying Discord alerts are also stored in `alertFeed` (up to 25 rows, 30 minutes) for `GET /feed`.
-- Mug Desk can `POST /sync` an ignore or mug so the Worker stops alerting on that player.
+- Barracuda can `POST /sync` an ignore or mug so the Worker stops alerting on that player.
 - Mug 2.0 range uses `MUG_MERITS` and `PLUNDER_PCT`. Clothing Store cuts the estimate to 25%.
+- Barracuda Radar costs `PRICE_XANAX` Xanax every `PERIOD_DAYS` days, paid to `OWNER_NAME` [`OWNER_ID`]. Owner `2133812` is always licensed.
+- If the owner Torn key cannot read item-receive logs, payment sync is skipped and Radar keeps running.

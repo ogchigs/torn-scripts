@@ -1,11 +1,13 @@
 /**
- * 24/7 Mug Radar Cloudflare Worker.
+ * 24/7 Barracuda Radar Cloudflare Worker.
  * Cron: rotate Weav3r bazaar snapshots, seed Torn Exchange traders, score
  * candidates with Torn profile/job (and optional FFScouter), post Discord embeds.
+ * Xanax subscription payments are read from the owner's item-receive logs.
  */
 
 import {
   applyClientSync,
+  applyXanaxPayments,
   buildDiscordPayload,
   checkFeedAuth,
   CLIENT_MUG_COOLDOWN_SEC,
@@ -13,27 +15,38 @@ import {
   diffWeav3rListings,
   emptyState,
   extractExchangeTraders,
+  extractXanaxReceipts,
   factionIdFromProfile,
+  grantSubscription,
+  hydrateBillingState,
   hydrateState,
   isClothingStore,
   isRejected,
+  licenseStatus,
   mugRange,
   onCooldown,
   parseTargetId,
   pickItemsForTick,
   pruneMap,
+  pruneSessions,
   readConfig,
+  readRequestToken,
   recordAlertFeed,
+  revokeSubscription,
   shouldSkipTarget,
+  subscriptionRequiredPayload,
 } from './core.js';
 
 const STATE_KEY = 'radar-state';
+const BILLING_KEY = 'barracuda_billing';
 const EXCHANGE_INTERVAL_SEC = 300;
+const PAYMENT_INTERVAL_SEC = 120;
 const MAX_CANDIDATES_PER_TICK = 8;
 const TORN_CALL_CAP = 20;
 const WEAV3R_UA = 'Mozilla/5.0';
 
 let memoryState = emptyState();
+let memoryBilling = hydrateBillingState(null);
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': 'https://www.torn.com',
@@ -89,6 +102,27 @@ async function saveState(env, state) {
   }
 }
 
+async function loadBilling(env) {
+  if (!env.RADAR_KV) return hydrateBillingState(memoryBilling);
+  try {
+    const raw = await env.RADAR_KV.get(BILLING_KEY, 'json');
+    return hydrateBillingState(raw);
+  } catch (e) {
+    console.warn('Failed to read Barracuda billing state.');
+    return hydrateBillingState(null);
+  }
+}
+
+async function saveBilling(env, billing) {
+  memoryBilling = billing;
+  if (!env.RADAR_KV) return;
+  try {
+    await env.RADAR_KV.put(BILLING_KEY, JSON.stringify(billing));
+  } catch (e) {
+    console.warn('Failed to write Barracuda billing state.');
+  }
+}
+
 async function fetchWeav3r(itemId) {
   const url = 'https://weav3r.dev/api/marketplace/' + encodeURIComponent(itemId);
   const res = await fetch(url, {
@@ -116,7 +150,7 @@ async function fetchExchange(apiKey) {
 async function tornGet(path, apiKey) {
   const url = 'https://api.torn.com/v2' + path
     + (path.includes('?') ? '&' : '?')
-    + 'comment=MugRadar&timestamp=' + nowSec();
+    + 'comment=Barracuda&timestamp=' + nowSec();
   const res = await fetch(url, {
     headers: { Accept: 'application/json', Authorization: 'ApiKey ' + apiKey },
   });
@@ -131,6 +165,54 @@ async function tornGet(path, apiKey) {
     return null;
   }
   return parsed.data;
+}
+
+function tornErrorCode(data) {
+  if (!data || typeof data !== 'object' || data.error == null) return null;
+  if (typeof data.error === 'object' && data.error.code != null) return data.error.code;
+  return data.error;
+}
+
+async function fetchItemReceiveLogs(apiKey) {
+  const url = 'https://api.torn.com/v2/user/log?cat=88&limit=50';
+  try {
+    const res = await fetch(url, {
+      headers: {
+        Accept: 'application/json',
+        Authorization: 'ApiKey ' + apiKey,
+        'User-Agent': 'Mozilla/5.0',
+      },
+    });
+    const parsed = await readJson(res);
+    const code = tornErrorCode(parsed.data);
+    if (code != null) {
+      console.warn('Barracuda payment sync skipped: Torn log access error ' + code);
+      return null;
+    }
+    if (!parsed.ok || !parsed.data) {
+      console.warn('Barracuda payment sync skipped: Torn log HTTP ' + parsed.status);
+      return null;
+    }
+    return parsed.data;
+  } catch (e) {
+    console.warn('Barracuda payment sync skipped: could not reach Torn logs.');
+    return null;
+  }
+}
+
+async function syncXanaxPayments(env, billing, force) {
+  const now = nowSec();
+  const state = hydrateBillingState(billing);
+  if (!force && state.lastPaymentCheckAt && now - state.lastPaymentCheckAt < PAYMENT_INTERVAL_SEC) {
+    return state;
+  }
+  state.lastPaymentCheckAt = now;
+  if (!env.TORN_API_KEY) return state;
+  const payload = await fetchItemReceiveLogs(env.TORN_API_KEY);
+  if (!payload) return state;
+  const cfg = readConfig(env);
+  const receipts = extractXanaxReceipts(payload, cfg.xanaxItemId);
+  return applyXanaxPayments(state, receipts, now, cfg.priceXanax, cfg.periodDays).state;
 }
 
 async function fetchFfStats(ids, key) {
@@ -220,7 +302,7 @@ function saleTrigger(event, itemName) {
 
 async function runTick(env) {
   if (!env.TORN_API_KEY || !env.DISCORD_WEBHOOK_URL) {
-    console.warn('Mug Radar skipped: TORN_API_KEY and DISCORD_WEBHOOK_URL must both be set.');
+    console.warn('Barracuda skipped: TORN_API_KEY and DISCORD_WEBHOOK_URL must both be set.');
     return;
   }
 
@@ -406,6 +488,13 @@ async function runTick(env) {
 
   state.lastTickAt = now;
   await saveState(env, state);
+
+  try {
+    const billing = await syncXanaxPayments(env, await loadBilling(env), false);
+    await saveBilling(env, billing);
+  } catch (e) {
+    console.warn('Barracuda payment sync failed without stopping Radar.');
+  }
 }
 
 function bearerToken(request) {
@@ -414,9 +503,59 @@ function bearerToken(request) {
   return m ? m[1] : '';
 }
 
+function newSessionToken() {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  let hex = '';
+  bytes.forEach((b) => { hex += b.toString(16).padStart(2, '0'); });
+  return crypto.randomUUID() + hex;
+}
+
+function billingConfig(env) {
+  const cfg = readConfig(env);
+  return {
+    ownerId: cfg.ownerId,
+    ownerName: cfg.ownerName,
+    priceXanax: cfg.priceXanax,
+    periodDays: cfg.periodDays,
+  };
+}
+
+function tokenMatchesSecret(token, env) {
+  if (!token) return false;
+  if (env.FEED_TOKEN && token === env.FEED_TOKEN) return true;
+  if (env.ADMIN_TOKEN && token === env.ADMIN_TOKEN) return true;
+  return false;
+}
+
+async function authorizeRadarAccess(request, env, requireToken) {
+  const cfg = readConfig(env);
+  const token = readRequestToken(request);
+  if (tokenMatchesSecret(token, env)) return { ok: true, status: 200 };
+
+  if (cfg.requireSubscription) {
+    if (token) {
+      const billing = await loadBilling(env);
+      const session = billing.sessions && billing.sessions[token];
+      if (session && session.playerId) {
+        const license = licenseStatus(billing, session.playerId, nowSec(), billingConfig(env));
+        if (license.active) return { ok: true, status: 200, license };
+      }
+    }
+    return { ok: false, status: 402, error: 'subscription_required', payload: subscriptionRequiredPayload(cfg) };
+  }
+
+  return checkFeedAuth(request, env, requireToken);
+}
+
+function denyAccess(auth) {
+  if (auth.payload) return json(auth.payload, auth.status);
+  return json({ ok: false, error: auth.error || 'Unauthorized' }, auth.status);
+}
+
 async function handleFeed(request, env, url) {
-  const auth = checkFeedAuth(request, env, false);
-  if (!auth.ok) return json({ ok: false, error: auth.error || 'Unauthorized' }, auth.status);
+  const auth = await authorizeRadarAccess(request, env, false);
+  if (!auth.ok) return denyAccess(auth);
   const state = await loadState(env);
   const sinceRaw = url.searchParams.get('since');
   const since = sinceRaw == null || sinceRaw === '' ? null : Number(sinceRaw);
@@ -432,8 +571,8 @@ async function handleFeed(request, env, url) {
 }
 
 async function handleSync(request, env) {
-  const auth = checkFeedAuth(request, env, true);
-  if (!auth.ok) return json({ ok: false, error: auth.error || 'Unauthorized' }, auth.status);
+  const auth = await authorizeRadarAccess(request, env, true);
+  if (!auth.ok) return denyAccess(auth);
   let payload = null;
   try {
     payload = await request.json();
@@ -465,7 +604,7 @@ async function handleTest(request, env) {
     name: 'RadarTest',
     score: 80,
     saleValue: 5000000,
-    trigger: 'Manual /test ping',
+    trigger: 'Barracuda manual /test ping',
     status: 'Okay',
     activity: 'Online',
     level: 50,
@@ -476,10 +615,151 @@ async function handleTest(request, env) {
   return json({ ok: true });
 }
 
+function basicProfile(data) {
+  const p = data && (data.profile || data);
+  if (!p || typeof p !== 'object') return null;
+  const playerId = parseTargetId(p.id != null ? p.id : p.player_id);
+  if (!playerId) return null;
+  return { playerId, name: p.name || ('Player ' + playerId) };
+}
+
+async function verifyTornKey(tornKey) {
+  const url = 'https://api.torn.com/v2/user/basic?comment=Barracuda&timestamp=' + nowSec();
+  const res = await fetch(url, {
+    headers: {
+      Accept: 'application/json',
+      Authorization: 'ApiKey ' + tornKey,
+      'User-Agent': 'Mozilla/5.0',
+    },
+  });
+  const parsed = await readJson(res);
+  if (tornErrorCode(parsed.data) != null || !parsed.ok) return null;
+  return basicProfile(parsed.data);
+}
+
+async function handleAuthVerify(request, env) {
+  let payload = null;
+  try {
+    payload = await request.json();
+  } catch (e) {
+    return json({ ok: false, error: 'Expected JSON body.' }, 400);
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return json({ ok: false, error: 'Expected JSON body.' }, 400);
+  }
+  let tornKey = typeof payload.tornKey === 'string' ? payload.tornKey.trim() : '';
+  payload.tornKey = '';
+  if (!tornKey) return json({ ok: false, error: 'tornKey is required.' }, 400);
+
+  let profile = null;
+  try {
+    profile = await verifyTornKey(tornKey);
+  } catch (e) {
+    profile = null;
+  }
+  tornKey = '';
+  if (!profile) return json({ ok: false, error: 'Could not verify that Torn API key.' }, 401);
+
+  const now = nowSec();
+  const cfg = billingConfig(env);
+  let billing = await loadBilling(env);
+  let license = licenseStatus(billing, profile.playerId, now, cfg);
+  if (!license.active) {
+    billing = await syncXanaxPayments(env, billing, true);
+    license = licenseStatus(billing, profile.playerId, now, cfg);
+  }
+
+  const token = newSessionToken();
+  billing.sessions = pruneSessions(billing.sessions, now);
+  billing.sessions[token] = { playerId: profile.playerId, name: profile.name, issuedAt: now };
+  await saveBilling(env, billing);
+  return json({ ok: true, token, license });
+}
+
+async function handleLicense(request, env) {
+  const token = readRequestToken(request);
+  if (!token) return json({ ok: false, error: 'Unauthorized' }, 401);
+  const billing = await loadBilling(env);
+  const session = billing.sessions && billing.sessions[token];
+  if (!session || !session.playerId) return json({ ok: false, error: 'Unauthorized' }, 401);
+  const license = licenseStatus(billing, session.playerId, nowSec(), billingConfig(env));
+  return json({ ok: true, license });
+}
+
+function adminAuth(request, env) {
+  if (!env.ADMIN_TOKEN) {
+    return { ok: false, status: 403, error: 'Admin endpoints are disabled until ADMIN_TOKEN is set.' };
+  }
+  if (bearerToken(request) !== env.ADMIN_TOKEN) {
+    return { ok: false, status: 401, error: 'Unauthorized' };
+  }
+  return { ok: true, status: 200 };
+}
+
+async function handleAdminSubscribers(request, env) {
+  const auth = adminAuth(request, env);
+  if (!auth.ok) return json({ ok: false, error: auth.error }, auth.status);
+  const now = nowSec();
+  const cfg = billingConfig(env);
+  const billing = await loadBilling(env);
+  const subscribers = Object.keys(billing.subscribers).map((playerId) => {
+    const row = billing.subscribers[playerId] || {};
+    const license = licenseStatus(billing, playerId, now, cfg);
+    return {
+      playerId,
+      expiresAt: license.expiresAt,
+      daysLeft: license.daysLeft,
+      active: license.active,
+      totalXanax: Number(row.totalXanax) || 0,
+      lastPaidAt: Number(row.lastPaidAt) || 0,
+      note: row.note || '',
+    };
+  }).sort((a, b) => String(a.playerId).localeCompare(String(b.playerId)));
+  return json({ ok: true, subscribers });
+}
+
+async function readAdminBody(request) {
+  try {
+    const payload = await request.json();
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+    return payload;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function handleAdminGrant(request, env) {
+  const auth = adminAuth(request, env);
+  if (!auth.ok) return json({ ok: false, error: auth.error }, auth.status);
+  const payload = await readAdminBody(request);
+  if (!payload) return json({ ok: false, error: 'Expected JSON body.' }, 400);
+  const playerId = parseTargetId(payload.playerId);
+  const days = Number(payload.days);
+  if (!playerId || !Number.isFinite(days) || days <= 0) {
+    return json({ ok: false, error: 'playerId and days are required.' }, 400);
+  }
+  const now = nowSec();
+  const billing = grantSubscription(await loadBilling(env), playerId, days, now, payload.note);
+  await saveBilling(env, billing);
+  return json({ ok: true, license: licenseStatus(billing, playerId, now, billingConfig(env)) });
+}
+
+async function handleAdminRevoke(request, env) {
+  const auth = adminAuth(request, env);
+  if (!auth.ok) return json({ ok: false, error: auth.error }, auth.status);
+  const payload = await readAdminBody(request);
+  if (!payload) return json({ ok: false, error: 'Expected JSON body.' }, 400);
+  const playerId = parseTargetId(payload.playerId);
+  if (!playerId) return json({ ok: false, error: 'playerId is required.' }, 400);
+  const billing = revokeSubscription(await loadBilling(env), playerId);
+  await saveBilling(env, billing);
+  return json({ ok: true, playerId });
+}
+
 export default {
   async scheduled(event, env, ctx) {
     const job = runTick(env).catch((err) => {
-      console.warn('Mug Radar tick failed: ' + (err && err.message ? err.message : 'unknown error'));
+      console.warn('Barracuda tick failed: ' + (err && err.message ? err.message : 'unknown error'));
     });
     if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(job);
     await job;
@@ -492,6 +772,7 @@ export default {
       const state = await loadState(env);
       return json({
         ok: true,
+        service: 'barracuda',
         configured: {
           tornKey: !!env.TORN_API_KEY,
           discord: !!env.DISCORD_WEBHOOK_URL,
@@ -510,6 +791,21 @@ export default {
     }
     if (request.method === 'POST' && url.pathname === '/test') {
       return handleTest(request, env);
+    }
+    if (request.method === 'POST' && url.pathname === '/auth/verify') {
+      return handleAuthVerify(request, env);
+    }
+    if (request.method === 'GET' && url.pathname === '/license') {
+      return handleLicense(request, env);
+    }
+    if (request.method === 'GET' && url.pathname === '/admin/subscribers') {
+      return handleAdminSubscribers(request, env);
+    }
+    if (request.method === 'POST' && url.pathname === '/admin/grant') {
+      return handleAdminGrant(request, env);
+    }
+    if (request.method === 'POST' && url.pathname === '/admin/revoke') {
+      return handleAdminRevoke(request, env);
     }
     return json({ ok: false, error: 'Not found' }, 404);
   },

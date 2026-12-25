@@ -1,6 +1,6 @@
 /**
- * Pure Mug Radar logic. No network, no Worker bindings, no secrets.
- * Scoring and Mug 2.0 math follow Mug Desk.
+ * Pure Barracuda Radar logic. No network, no Worker bindings, no secrets.
+ * Scoring and Mug 2.0 math follow Barracuda.
  */
 
 export const CLOTHING_TYPE = 5;
@@ -269,7 +269,7 @@ export function factionIdFromProfile(data) {
 }
 
 /**
- * 0–100 Mug Score matching Mug Desk:
+ * 0–100 Mug Score matching Barracuda:
  * Okay Offline/Idle/Online base, sale-size bonus, freshness, FF bonus/penalty,
  * Clothing Store −40.
  */
@@ -468,10 +468,12 @@ export function buildDiscordPayload(alert) {
   });
 
   return {
+    username: 'Barracuda',
     embeds: [{
       title: '🎯 ' + name + ' [' + id + '] — Score ' + score + '/100',
       color: score >= 75 ? COLOR_HIGH : COLOR_MID,
       fields,
+      footer: { text: 'Barracuda' },
     }],
   };
 }
@@ -491,6 +493,12 @@ export function readConfig(env) {
     plunderPct: clamp(e.PLUNDER_PCT, 0, 100, 0),
     alertCooldownSec: Math.max(0, Number(e.ALERT_COOLDOWN_SEC) || 1800),
     rejectTtlSec: Math.max(0, Number(e.REJECT_TTL_SEC) || 86400),
+    ownerId: String(e.OWNER_ID || '2133812'),
+    ownerName: String(e.OWNER_NAME || 'OGChigs'),
+    priceXanax: Math.max(1, Number(e.PRICE_XANAX) || 1),
+    periodDays: Math.max(1, Number(e.PERIOD_DAYS) || 15),
+    xanaxItemId: Math.max(1, Number(e.XANAX_ITEM_ID) || 206),
+    requireSubscription: parseBool(e.REQUIRE_SUBSCRIPTION, false),
   };
 }
 
@@ -669,4 +677,258 @@ export function hydrateState(raw) {
     );
   });
   return base;
+}
+
+export const BILLING_LOG_CAP = 500;
+export const SESSION_TTL_SEC = 30 * 86400;
+export const SESSION_CAP = 300;
+export const DAY_SEC = 86400;
+
+export function emptyBillingState() {
+  return {
+    subscribers: {},
+    processedLogs: [],
+    sessions: {},
+    lastPaymentCheckAt: 0,
+  };
+}
+
+export function hydrateBillingState(raw) {
+  const base = emptyBillingState();
+  if (!raw || typeof raw !== 'object') return base;
+  const subs = raw.subscribers && typeof raw.subscribers === 'object' && !Array.isArray(raw.subscribers)
+    ? raw.subscribers
+    : {};
+  Object.keys(subs).forEach((id) => {
+    const playerId = parseTargetId(id);
+    const row = subs[id];
+    if (!playerId || !row || typeof row !== 'object') return;
+    base.subscribers[playerId] = {
+      expiresAt: Math.max(0, Math.floor(Number(row.expiresAt) || 0)),
+      totalXanax: Math.max(0, Number(row.totalXanax) || 0),
+      lastPaidAt: Math.max(0, Math.floor(Number(row.lastPaidAt) || 0)),
+      note: cleanText(row.note, 80),
+    };
+  });
+  base.processedLogs = Array.isArray(raw.processedLogs)
+    ? raw.processedLogs.map((id) => String(id)).filter(Boolean).slice(-BILLING_LOG_CAP)
+    : [];
+  base.sessions = raw.sessions && typeof raw.sessions === 'object' && !Array.isArray(raw.sessions)
+    ? raw.sessions
+    : {};
+  base.lastPaymentCheckAt = Math.max(0, Math.floor(Number(raw.lastPaymentCheckAt) || 0));
+  return base;
+}
+
+function logEntries(logPayload) {
+  const src = logPayload && typeof logPayload === 'object' ? logPayload : {};
+  const log = src.log != null ? src.log : src;
+  if (Array.isArray(log)) {
+    return log.map((entry, i) => {
+      const row = entry && typeof entry === 'object' ? entry : {};
+      const logId = row.id != null ? row.id : (row.logId != null ? row.logId : i);
+      return { logId: String(logId), entry: row };
+    });
+  }
+  if (log && typeof log === 'object') {
+    return Object.keys(log).map((logId) => ({ logId: String(logId), entry: log[logId] }));
+  }
+  return [];
+}
+
+function xanaxQtyFromData(data, xanaxItemId) {
+  if (!data || typeof data !== 'object') return 0;
+  const want = Number(xanaxItemId) || 206;
+  let qty = 0;
+  const items = data.items;
+  if (Array.isArray(items)) {
+    items.forEach((item) => {
+      if (!item || typeof item !== 'object') return;
+      const id = Number(item.id != null ? item.id : (item.item != null ? item.item : item.item_id));
+      if (id !== want) return;
+      qty += Number(item.qty != null ? item.qty : (item.quantity != null ? item.quantity : 1)) || 0;
+    });
+  } else if (items && typeof items === 'object') {
+    Object.keys(items).forEach((key) => {
+      if (Number(key) !== want) return;
+      const raw = items[key];
+      if (Array.isArray(raw)) qty += Number(raw[0]) || 0;
+      else if (raw && typeof raw === 'object') qty += Number(raw.qty != null ? raw.qty : (raw.quantity != null ? raw.quantity : 0)) || 0;
+      else qty += Number(raw) || 0;
+    });
+  }
+  if (!qty && Number(data.item) === want) {
+    qty = Number(data.qty || data.quantity || 1) || 1;
+  }
+  return qty;
+}
+
+function senderIdFromData(data) {
+  if (!data || typeof data !== 'object') return null;
+  const raw = data.sender != null ? data.sender : data.from;
+  if (raw && typeof raw === 'object') return parseTargetId(raw.id != null ? raw.id : raw.user_id);
+  return parseTargetId(raw);
+}
+
+/**
+ * Parse Torn item-receive logs into Xanax receipts.
+ * Accepts Torn v2 `{ log: [...] }` and Torn v1 `{ log: { [logId]: { ... } } }`.
+ */
+export function extractXanaxReceipts(logPayload, xanaxItemId = 206) {
+  const itemId = Number(xanaxItemId) || 206;
+  const out = [];
+  logEntries(logPayload).forEach(({ logId, entry }) => {
+    if (!entry || typeof entry !== 'object') return;
+    const data = entry.data && typeof entry.data === 'object' ? entry.data : entry;
+    const senderId = senderIdFromData(data);
+    const qty = xanaxQtyFromData(data, itemId);
+    if (!senderId || qty <= 0) return;
+    out.push({
+      logId,
+      senderId,
+      qty,
+      timestamp: Math.max(0, Math.floor(Number(entry.timestamp) || Number(data.timestamp) || 0)),
+    });
+  });
+  return out;
+}
+
+function subscriberRow(raw) {
+  const row = raw && typeof raw === 'object' ? raw : {};
+  return {
+    expiresAt: Math.max(0, Math.floor(Number(row.expiresAt) || 0)),
+    totalXanax: Math.max(0, Number(row.totalXanax) || 0),
+    lastPaidAt: Math.max(0, Math.floor(Number(row.lastPaidAt) || 0)),
+    note: cleanText(row.note, 80),
+  };
+}
+
+/**
+ * Credit Xanax receipts onto billing state. Dedupes by logId and keeps the latest 500 IDs.
+ */
+export function applyXanaxPayments(billingState, receipts, now, priceXanax = 1, periodDays = 15) {
+  const state = hydrateBillingState(billingState);
+  const t = Math.max(0, Math.floor(Number(now) || 0));
+  const price = Math.max(1, Number(priceXanax) || 1);
+  const days = Math.max(1, Number(periodDays) || 15);
+  const seen = new Set(state.processedLogs);
+  const credited = [];
+
+  (Array.isArray(receipts) ? receipts : []).forEach((receipt) => {
+    if (!receipt || typeof receipt !== 'object') return;
+    const logId = String(receipt.logId == null ? '' : receipt.logId);
+    if (!logId || seen.has(logId)) return;
+    seen.add(logId);
+    state.processedLogs.push(logId);
+    const qty = Number(receipt.qty) || 0;
+    const senderId = parseTargetId(receipt.senderId);
+    if (!senderId || qty < price) return;
+    const periods = qty / price;
+    const addedSec = Math.floor(periods * days * DAY_SEC);
+    if (addedSec <= 0) return;
+    const prev = subscriberRow(state.subscribers[senderId]);
+    const expiresAt = Math.max(t, prev.expiresAt) + addedSec;
+    state.subscribers[senderId] = {
+      expiresAt,
+      totalXanax: prev.totalXanax + qty,
+      lastPaidAt: t,
+      note: prev.note,
+    };
+    credited.push({ logId, senderId, qty, addedSec, expiresAt });
+  });
+
+  if (state.processedLogs.length > BILLING_LOG_CAP) {
+    state.processedLogs = state.processedLogs.slice(-BILLING_LOG_CAP);
+  }
+  return { state, credited };
+}
+
+export function grantSubscription(billingState, playerId, days, now, note) {
+  const state = hydrateBillingState(billingState);
+  const id = parseTargetId(playerId);
+  if (!id) return state;
+  const t = Math.max(0, Math.floor(Number(now) || 0));
+  const add = Math.max(0, Number(days) || 0) * DAY_SEC;
+  const prev = subscriberRow(state.subscribers[id]);
+  state.subscribers[id] = {
+    expiresAt: Math.max(t, prev.expiresAt) + add,
+    totalXanax: prev.totalXanax,
+    lastPaidAt: prev.lastPaidAt,
+    note: note != null && note !== '' ? cleanText(note, 80) : prev.note,
+  };
+  return state;
+}
+
+export function revokeSubscription(billingState, playerId) {
+  const state = hydrateBillingState(billingState);
+  const id = parseTargetId(playerId);
+  if (id) delete state.subscribers[id];
+  return state;
+}
+
+export function licenseStatus(billingState, playerId, now, config) {
+  const cfg = config || {};
+  const id = parseTargetId(playerId) || String(playerId || '');
+  const t = Math.max(0, Math.floor(Number(now) || 0));
+  if (String(id) === String(cfg.ownerId || '')) {
+    return { active: true, owner: true, playerId: id, expiresAt: null, daysLeft: null };
+  }
+  const state = hydrateBillingState(billingState);
+  const row = state.subscribers[id];
+  const expiresAt = row ? Math.max(0, Math.floor(Number(row.expiresAt) || 0)) : 0;
+  return {
+    active: expiresAt > t,
+    owner: false,
+    playerId: id,
+    expiresAt: expiresAt || null,
+    daysLeft: Math.max(0, Math.ceil((expiresAt - t) / DAY_SEC)),
+    payToId: cfg.ownerId,
+    payToName: cfg.ownerName,
+    priceXanax: cfg.priceXanax,
+    periodDays: cfg.periodDays,
+  };
+}
+
+export function pruneSessions(sessions, now, ttlSec = SESSION_TTL_SEC, cap = SESSION_CAP) {
+  const t = Math.max(0, Math.floor(Number(now) || 0));
+  const ttl = Math.max(0, Number(ttlSec) || SESSION_TTL_SEC);
+  const limit = Math.max(1, Math.floor(Number(cap) || SESSION_CAP));
+  const kept = [];
+  const src = sessions && typeof sessions === 'object' && !Array.isArray(sessions) ? sessions : {};
+  Object.keys(src).forEach((token) => {
+    const row = src[token];
+    if (!token || !row || typeof row !== 'object') return;
+    const playerId = parseTargetId(row.playerId);
+    const issuedAt = Math.max(0, Math.floor(Number(row.issuedAt) || 0));
+    if (!playerId) return;
+    if (ttl > 0 && issuedAt > 0 && t - issuedAt >= ttl) return;
+    kept.push({
+      token,
+      playerId,
+      name: cleanText(row.name, 40),
+      issuedAt,
+    });
+  });
+  kept.sort((a, b) => b.issuedAt - a.issuedAt);
+  const out = {};
+  kept.slice(0, limit).forEach((row) => {
+    out[row.token] = { playerId: row.playerId, name: row.name, issuedAt: row.issuedAt };
+  });
+  return out;
+}
+
+export function subscriptionRequiredPayload(config) {
+  const cfg = config || {};
+  return {
+    ok: false,
+    error: 'subscription_required',
+    payToId: Number(cfg.ownerId) || 2133812,
+    payToName: cfg.ownerName || 'OGChigs',
+    priceXanax: Number(cfg.priceXanax) || 1,
+    periodDays: Number(cfg.periodDays) || 15,
+  };
+}
+
+export function readRequestToken(request) {
+  return requestToken(request);
 }
