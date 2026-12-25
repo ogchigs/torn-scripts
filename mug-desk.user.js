@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Barracuda
 // @namespace    mug-desk
-// @version      1.5.3
+// @version      1.5.4
 // @description  Personal mugging helper for Torn: a small target watchlist with hospital countdowns, an Item Market highlighter, a mug yield calculator, a profit log, Russian Roulette and Hold'em exit alerts, and the 24/7 Barracuda Radar feed. Uses only your own API key. Never attacks or clicks for you.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/ogchigs/torn-scripts/main/mug-desk.user.js
@@ -51,7 +51,7 @@
   // CORE: pure logic, no browser access (tested in Node)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.5.3';
+    const VERSION = '1.5.4';
     const LIMITS = {
       callsPerMinute: 40,
       windowMs: 60000,
@@ -775,7 +775,68 @@
     }
 
     function emptyExitTracker() {
-      return { seated: {}, lastAlert: {}, exits: [] };
+      return { seated: {}, lastAlert: {}, exits: [], roomKey: '', active: [] };
+    }
+
+    function normalizePokerRoomPart(value) {
+      return String(value == null ? '' : value).replace(/\s+/g, ' ').trim().toLowerCase();
+    }
+
+    function pokerRoomKey(parts) {
+      const src = parts && typeof parts === 'object' ? parts : { href: parts };
+      const href = normalizePokerRoomPart(src.href);
+      const hash = normalizePokerRoomPart(src.hash);
+      const label = [src.title, src.header, src.stakes]
+        .map(normalizePokerRoomPart)
+        .filter(Boolean)
+        .join(' ');
+      return [href, hash, label].filter(Boolean).join('|');
+    }
+
+    function occupiedSeatIds(seats) {
+      const ids = [];
+      const seen = new Set();
+      (Array.isArray(seats) ? seats : []).forEach((seat) => {
+        if (!seatOccupied(seat)) return;
+        const id = seat.userId ? 'u:' + String(seat.userId) : seatTrackKey(seat);
+        if (!id || seen.has(id)) return;
+        seen.add(id);
+        ids.push(id);
+      });
+      return ids;
+    }
+
+    function seatIdsOverlap(left, right) {
+      if (!left.length || !right.length) return false;
+      const seen = new Set(left);
+      for (let i = 0; i < right.length; i++) {
+        if (seen.has(right[i])) return true;
+      }
+      return false;
+    }
+
+    function trackedSeatIds(tracker, prevSeats) {
+      const fromTracker = Object.keys((tracker && tracker.seated) || {}).map((key) => {
+        const rec = tracker.seated[key];
+        if (rec && rec.userId) return 'u:' + String(rec.userId);
+        return key;
+      }).filter(Boolean);
+      if (fromTracker.length) return fromTracker;
+      if (tracker && Array.isArray(tracker.active) && tracker.active.length) return tracker.active.slice();
+      return occupiedSeatIds(prevSeats);
+    }
+
+    function resetExitTrackerSeats(tracker) {
+      tracker.seated = {};
+      tracker.active = [];
+    }
+
+    function primeExitTracker(tracker, seats, now) {
+      resetExitTrackerSeats(tracker);
+      (seats || []).filter(Boolean).forEach((seat) => {
+        if (seatOccupied(seat)) rememberSeat(tracker, seat, now);
+      });
+      tracker.active = occupiedSeatIds(seats);
     }
 
     function logShowsExit(name, logLines) {
@@ -825,6 +886,7 @@
       if (!tracker.seated) tracker.seated = {};
       if (!tracker.lastAlert) tracker.lastAlert = {};
       if (!tracker.exits) tracker.exits = [];
+      if (!Array.isArray(tracker.active)) tracker.active = [];
       const now = options.now != null ? options.now : Date.now();
       const minExitCash = options.minExitCash != null ? Number(options.minExitCash) : POKER_EXIT_DEFAULT;
       const cooldownMs = options.cooldownMs != null ? Number(options.cooldownMs) : EXIT_COOLDOWN_MS;
@@ -834,8 +896,28 @@
 
       if (minExitCash <= 0) return fired;
 
-      if (!curr.length) {
-        tracker.seated = {};
+      const roomKey = options.roomKey != null ? String(options.roomKey) : '';
+      if (roomKey) {
+        if (tracker.roomKey && tracker.roomKey !== roomKey) {
+          primeExitTracker(tracker, curr.filter(seatOccupied), now);
+          tracker.roomKey = roomKey;
+          return fired;
+        }
+        tracker.roomKey = roomKey;
+      }
+
+      const currOccupied = curr.filter(seatOccupied);
+      const currIds = occupiedSeatIds(currOccupied);
+
+      // Empty lobby or table unmount: never treat a vanished table as a mass cash-out.
+      if (!currIds.length) {
+        resetExitTrackerSeats(tracker);
+        return fired;
+      }
+
+      const prevIds = trackedSeatIds(tracker, prevSeats);
+      if (prevIds.length >= 1 && currIds.length >= 1 && !seatIdsOverlap(prevIds, currIds)) {
+        primeExitTracker(tracker, currOccupied, now);
         return fired;
       }
 
@@ -846,8 +928,7 @@
         if (!tracker.seated[key]) rememberSeat(tracker, seat, now);
       });
 
-      curr.forEach((seat) => {
-        if (!seatOccupied(seat)) return;
+      currOccupied.forEach((seat) => {
         const existingKey = findTrackedKey(tracker, seat);
         if (existingKey && existingKey !== seatTrackKey(seat) && tracker.seated[existingKey]) {
           const rec = tracker.seated[existingKey];
@@ -858,9 +939,10 @@
         }
       });
 
+      const ready = [];
       Object.keys(tracker.seated).forEach((key) => {
         const rec = tracker.seated[key];
-        if (currHasPlayer(curr, rec)) {
+        if (currHasPlayer(currOccupied, rec)) {
           rec.missingTicks = 0;
           rec.lastSeenTs = now;
           return;
@@ -868,6 +950,19 @@
         rec.missingTicks = (rec.missingTicks || 0) + 1;
         const immediate = logShowsExit(rec.name, logLines);
         if (!immediate && rec.missingTicks < EXIT_MISSING_TICKS) return;
+        ready.push({ key, rec });
+      });
+
+      const priorRemaining = prevIds.filter((id) => currIds.indexOf(id) !== -1).length;
+      const newcomers = currIds.filter((id) => prevIds.indexOf(id) === -1);
+      if (ready.length && prevIds.length >= 2 && priorRemaining === 0 && newcomers.length >= 1) {
+        primeExitTracker(tracker, currOccupied, now);
+        return fired;
+      }
+
+      ready.forEach((item) => {
+        const key = item.key;
+        const rec = item.rec;
         delete tracker.seated[key];
         if (rec.isHero) return;
         const stack = Number(rec.stack);
@@ -893,6 +988,7 @@
         tracker.exits = [exit].concat(tracker.exits).slice(0, EXIT_HISTORY_CAP);
       });
 
+      tracker.active = currIds.slice();
       return fired;
     }
 
@@ -1687,7 +1783,7 @@
       isClothingStore, clothingRating, formatMugRange, mugProtection, formatProtBadge,
       parseFfStats, ffTier, formatBsEstimate, formatStatEstimate, ffCacheFresh, incomingMuggers, parseRrGames, rrGameKey, finishedRrGames,
       autoWatchRrGames, rrPot, rrMugRange, shouldDelayRrFinish, extractSeatUserId, parseHoldemSeats,
-      detectTableExits, emptyExitTracker, RR_AUTO_WATCH_DEFAULT, POKER_EXIT_DEFAULT, STAKE_OPTIONS,
+      detectTableExits, emptyExitTracker, pokerRoomKey, occupiedSeatIds, RR_AUTO_WATCH_DEFAULT, POKER_EXIT_DEFAULT, STAKE_OPTIONS,
       EXIT_MISSING_TICKS, EXIT_COOLDOWN_MS, EXIT_HISTORY_CAP,
       PROT_SEC, FF_CACHE_SEC, CLOTHING_TYPE, CLOTHING_PENALTY, FF_SAFE, FF_MID,
       buyMugMath, factionIdOf, parseSkipFaction, outgoingMugs, parseMugMessage, mugAlreadyLogged,
@@ -2965,7 +3061,7 @@
   };
   const pokerState = {
     seats: [], observer: null, rafPending: false, tracker: Core.emptyExitTracker(),
-    root: null, fallback: 0, exits: [],
+    root: null, fallback: 0, exits: [], roomKey: '',
   };
   const mugBanners = [];
   let mugBannerRoot = null;
@@ -3340,8 +3436,77 @@
       .filter(Boolean);
   }
 
+  function readPokerRoomLabel() {
+    const selectors = [
+      '[class*="tableName"]',
+      '[class*="table-name"]',
+      '[class*="tableTitle"]',
+      '[class*="table-title"]',
+      '[class*="gameName"]',
+      '[class*="stakes"]',
+      '[class*="blinds"]',
+      '[class*="holdem"] [class*="title"]',
+      '[class*="poker"] [class*="title"]',
+      '#holdem-root h1',
+      '#holdem-root h2',
+      '#poker-root h1',
+      '#poker-root h2',
+    ];
+    const bits = [];
+    selectors.forEach((sel) => {
+      let nodes = [];
+      try { nodes = [...document.querySelectorAll(sel)]; } catch (e) { nodes = []; }
+      nodes.forEach((node) => {
+        if (node.closest && (node.closest('#mugdesk-host') || node.closest('[id^="player-"]'))) return;
+        const className = String(node.className || '');
+        if (/pot|stack|money|player/i.test(className)) return;
+        const text = Core.cleanText(node.textContent, 80);
+        if (text && bits.indexOf(text) === -1) bits.push(text);
+      });
+    });
+    return bits.join(' ');
+  }
+
+  function readPokerRoomKey() {
+    return Core.pokerRoomKey({
+      href: window.location.href,
+      hash: window.location.hash,
+      title: readPokerRoomLabel(),
+    });
+  }
+
+  function dismissStalePokerRoomState() {
+    for (let i = mugBanners.length - 1; i >= 0; i--) {
+      if (String(mugBanners[i].id || '').indexOf('poker:') === 0) mugBanners.splice(i, 1);
+    }
+    dropAlerts((alert) => alert && alert.text && String(alert.text).indexOf('POKER EXIT') === 0);
+    if (mugBanners.length) renderMugBanners();
+    else if (mugBannerRoot) {
+      mugBannerRoot.replaceChildren();
+      mugBannerRoot.hidden = true;
+    }
+    renderPokerExits();
+  }
+
+  function resetPokerRoomWatch(nextKey) {
+    pokerState.tracker = Core.emptyExitTracker();
+    pokerState.seats = [];
+    pokerState.roomKey = nextKey || '';
+    dismissStalePokerRoomState();
+  }
+
+  function onPokerRoomNav() {
+    if (!onPokerPage) return;
+    const roomKey = readPokerRoomKey();
+    if (!pokerState.roomKey || pokerState.roomKey !== roomKey) resetPokerRoomWatch(roomKey);
+    scanPoker();
+  }
+
   function scanPoker() {
     if (!onPokerPage || document.hidden) return;
+    const roomKey = readPokerRoomKey();
+    if (pokerState.roomKey && roomKey && pokerState.roomKey !== roomKey) resetPokerRoomWatch(roomKey);
+    else if (!pokerState.roomKey) pokerState.roomKey = roomKey;
     const seats = readPokerSeats();
     const minExitCash = Number(getSettings().pokerExitMin);
     const fired = Core.detectTableExits(pokerState.seats, seats, {
@@ -3349,6 +3514,7 @@
       minExitCash: minExitCash,
       logLines: readPokerLogLines(),
       now: Date.now(),
+      roomKey: roomKey,
     });
     pokerState.seats = seats;
     queueFfLookup(seats.map((s) => s.userId).concat((pokerState.exits || []).map((e) => e.userId)));
@@ -5266,7 +5432,11 @@
 
   fitScreen();
   window.addEventListener('resize', () => { placePill(); fitScreen(); });
-  window.addEventListener('hashchange', () => refreshMarket());
+  window.addEventListener('hashchange', () => {
+    refreshMarket();
+    onPokerRoomNav();
+  });
+  window.addEventListener('popstate', () => onPokerRoomNav());
   // Touch browsers count the end of a tap, not its start, as permission to play sound.
   ['pointerup', 'touchend', 'keydown'].forEach((type) => document.addEventListener(type, unlockAudio, { capture: true, passive: true }));
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !drawer.hidden) toggleDrawer(false); });
