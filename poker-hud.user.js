@@ -449,7 +449,13 @@
     return { equity: total ? share / total : 0, samples: total, method: 'exact' };
   }
 
-  function knownVillainEquity(hero, board, villainHands) {
+  function rngFromOpts(opts) {
+    if (opts && typeof opts.rng === 'function') return opts.rng;
+    if (opts && opts.seed != null && Number.isFinite(Number(opts.seed))) return mulberry32(Number(opts.seed));
+    return Math.random;
+  }
+
+  function knownVillainEquity(hero, board, villainHands, rng) {
     const villains = villainHands.map((h) => normalizeCards(h));
     const used = hero.concat(board);
     villains.forEach((v) => used.push.apply(used, v));
@@ -485,11 +491,11 @@
       return { equity: total ? share / total : 0, samples: total, method: 'exact' };
     }
     const iterations = 4000;
-    const rng = Math.random;
+    const rand = typeof rng === 'function' ? rng : Math.random;
     let share = 0;
     for (let n = 0; n < iterations; n++) {
       const live = deck.slice();
-      shuffleInPlace(live, rng);
+      shuffleInPlace(live, rand);
       const full = board.concat(live.slice(0, need));
       const hs = evaluateCards(hero.concat(full)).score;
       const vs = villains.map((v) => evaluateCards(v.concat(full)).score);
@@ -771,6 +777,7 @@
       rangeSignature(opts.villainProfiles),
       (opts.villainHands || []).map((h) => cardIds(h).join('')).join('|'),
       String(opts.iterations || 0),
+      opts.seed != null ? 's' + String(opts.seed) : '',
     ].join('/');
   }
 
@@ -790,8 +797,9 @@
       return { equity: hit.equity, samples: hit.samples, method: hit.method, cached: true };
     }
     let result;
+    const rng = rngFromOpts(opts);
     if (opts.villainHands && opts.villainHands.length) {
-      result = knownVillainEquity(hero, board, opts.villainHands);
+      result = knownVillainEquity(hero, board, opts.villainHands, rng);
     }
     const ranged = Array.isArray(opts.villainProfiles) && opts.villainProfiles.length > 0;
     if (!result && opponents === 1 && board.length >= 4 && !opts.facingRaise && !ranged) {
@@ -800,7 +808,6 @@
     if (!result) {
       const iterations = opts.iterations || (board.length === 0 ? 2000 : 1800);
       const budget = opts.timeBudgetMs == null ? 0 : opts.timeBudgetMs;
-      const rng = opts.rng || Math.random;
       result = monteCarloEquity(
         hero, board, opponents, iterations, budget, !!opts.facingRaise, rng,
         opts.villainProfiles, street, !!opts.facing3Bet

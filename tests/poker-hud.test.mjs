@@ -100,6 +100,7 @@ test('equity engine: AA, AKs vs QQ, nut flush draw, river exact results', () => 
     opponents: 1,
     iterations: 4000,
     skipCache: true,
+    seed: 11,
   });
   assert.ok(aa.equity > 0.80 && aa.equity < 0.90, 'AA vs random ~85%, got ' + aa.equity);
 
@@ -110,6 +111,7 @@ test('equity engine: AA, AKs vs QQ, nut flush draw, river exact results', () => 
     villainHands: [['Qh', 'Qd']],
     iterations: 5000,
     skipCache: true,
+    seed: 12,
   });
   assert.ok(aksQq.equity > 0.40 && aksQq.equity < 0.52, 'AKs vs QQ is a coin flip, got ' + aksQq.equity);
 
@@ -119,6 +121,7 @@ test('equity engine: AA, AKs vs QQ, nut flush draw, river exact results', () => 
     opponents: 1,
     iterations: 3500,
     skipCache: true,
+    seed: 13,
   });
   assert.ok(nfd.equity > 0.45 && nfd.equity < 0.78, 'nut flush draw flop equity, got ' + nfd.equity);
 
@@ -331,17 +334,6 @@ test('Torn DOM parser helpers: currency, card classes, labels, VPIP/PFR tags', (
   assert.ok(['Trash', 'Speculative'].includes(Core.preflopTier(['7c', '2d'])));
 });
 
-function seededRng(seed) {
-  let a = seed >>> 0;
-  return function () {
-    a |= 0;
-    a = a + 0x6D2B79F5 | 0;
-    let t = Math.imul(a ^ a >>> 15, 1 | a);
-    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
-    return ((t ^ t >>> 14) >>> 0) / 4294967296;
-  };
-}
-
 function trackedPlayer(name, stats) {
   const p = Core.emptyPlayer(name);
   Object.assign(p, stats);
@@ -379,7 +371,7 @@ test('profile-weighted ranges: raising NIT equity is lower than limping FISH', (
     villainProfiles: [nit],
     iterations: 2800,
     skipCache: true,
-    rng: seededRng(21),
+    seed: 21,
   });
   const vsFish = Core.computeEquity({
     hero: ['Ah', 'Kd'],
@@ -390,7 +382,7 @@ test('profile-weighted ranges: raising NIT equity is lower than limping FISH', (
     villainProfiles: [fish],
     iterations: 2800,
     skipCache: true,
-    rng: seededRng(21),
+    seed: 21,
   });
   assert.ok(vsNit.equity < vsFish.equity - 0.04, 'Hero equity vs raising NIT should trail limping FISH, got ' + vsNit.equity + ' vs ' + vsFish.equity);
 
@@ -403,7 +395,7 @@ test('profile-weighted ranges: raising NIT equity is lower than limping FISH', (
     villainProfiles: [nit],
     iterations: 2400,
     skipCache: true,
-    rng: seededRng(33),
+    seed: 33,
   });
   const vsFishPre = Core.computeEquity({
     hero: ['Ah', 'Kd'],
@@ -414,7 +406,7 @@ test('profile-weighted ranges: raising NIT equity is lower than limping FISH', (
     villainProfiles: [fish],
     iterations: 2400,
     skipCache: true,
-    rng: seededRng(33),
+    seed: 33,
   });
   assert.ok(vsNitPre.equity < vsFishPre.equity, 'preflop AKo equity vs raising NIT should be lower than vs limping FISH');
 });
@@ -699,11 +691,12 @@ test('live PDA: ALL-IN | FOLD facing shove is never a free check', () => {
   const equity = Core.computeEquity({
     hero: ['6h', '7s'],
     board: ['9h', '4c', '9c'],
-    opponents: 1,
+    opponents: 2,
     iterations: 1800,
     skipCache: true,
     facingRaise: true,
     street: 'flop',
+    seed: 67,
   });
   const outs = Core.computeOuts(['6h', '7s'], ['9h', '4c', '9c']);
   const advice = Core.adviseAction({
