@@ -1,0 +1,28 @@
+name = "mug-radar-worker"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+[triggers]
+crons = ["* * * * *"]
+
+# Create a KV namespace, then uncomment and paste the ids:
+#   npx wrangler kv namespace create RADAR_KV
+#   npx wrangler kv namespace create RADAR_KV --preview
+# [[kv_namespaces]]
+# binding = "RADAR_KV"
+# id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+# preview_id = "REPLACE_WITH_YOUR_KV_PREVIEW_ID"
+
+[vars]
+WATCH_ITEMS = "206,367,370,283,329,330,331,332"
+ITEMS_PER_TICK = "3"
+MIN_SALE_VALUE = "1000000"
+MIN_SCORE = "55"
+SKIP_FACTION_ID = "14821"
+HIDE_CLOTHING = "true"
+MAX_FF = "0"
+MAX_LEVEL = "0"
+MUG_MERITS = "10"
+PLUNDER_PCT = "0"
+ALERT_COOLDOWN_SEC = "1800"
+REJECT_TTL_SEC = "86400"
