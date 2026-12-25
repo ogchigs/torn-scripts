@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Shark - Torn Poker HUD
+// @name         Shark
 // @namespace    https://github.com/ogchigs/torn-scripts
-// @version      2.0.0
-// @description  100% local, read-only Torn PDA & desktop Texas Hold'em HUD: profile-weighted equity, exploitative advice, board danger, showdown memory, and table softness.
+// @version      2.1.0
+// @description  100% local, read-only Torn PDA & desktop Texas Hold'em HUD: profile-weighted equity, exploitative advice, board danger, showdown memory, table softness, and on-screen action highlighting.
 // @author       OGChigs
 // @match        *://www.torn.com/page.php?sid=holdem*
 // @match        *://torn.com/page.php?sid=holdem*
@@ -21,7 +21,15 @@
 (function () {
   'use strict';
 
-  const VERSION = '2.0.0';
+  const VERSION = '2.1.0';
+  const INACTIVE_SEAT_RE = /\b(fold(?:ed)?|waiting\s*bb|wait(?:ing)?\s+for\s+bb|sit(?:ting)?\s*out|away|joining|empty|open\s*seat|bust(?:ed)?|out)\b/i;
+  const HIGHLIGHT_CLASSES = [
+    'shark-btn-highlight',
+    'shark-btn-highlight-fold',
+    'shark-btn-highlight-check',
+    'shark-btn-highlight-call',
+    'shark-btn-highlight-raise',
+  ];
   const TABLE_DEFAULTS = { vpip: 0.30, pfr: 0.16, threeBet: 0.07, afq: 0.34 };
   const SHOWDOWN_CAP = 8;
   const PREFIX = 'shark-poker:';
@@ -831,13 +839,36 @@
     return { max, suit, monotone: board.length >= 3 && max >= 3, fourFlush: max >= 4 };
   }
 
+  function heroHoldsRank(hero, rank) {
+    return (hero || []).some((c) => c.rank === rank);
+  }
+
+  function boardHasRank(board, rank) {
+    return (board || []).some((c) => c.rank === rank);
+  }
+
   function improvesHero(hero, board, card) {
-    const before = evaluateCards(hero.concat(board));
-    const after = evaluateCards(hero.concat(board).concat([card]));
-    if (after.score > before.score) {
+    if (!card) return false;
+    if (completesFlush(hero, board, card) || completesStraight(hero, board, card)) return true;
+    // Pairing a board rank Hero does not hold helps villains more than Hero.
+    if (boardHasRank(board, card.rank) && !heroHoldsRank(hero, card.rank)) return false;
+
+    const beforeCards = hero.concat(board);
+    if (beforeCards.length < 5) return false;
+    const before = evaluateCards(beforeCards);
+    const after = evaluateCards(beforeCards.concat([card]));
+    if (after.score <= before.score) return false;
+
+    if (board.concat([card]).length >= 5) {
       const boardAfter = evaluateCards(board.concat([card]));
       if (after.score === boardAfter.score) return false;
-      return true;
+    }
+
+    if (after.category > before.category) return true;
+    // Same category: only a stronger pair that uses a Hero hole-card rank. Ignore kickers.
+    if (after.category === before.category && heroHoldsRank(hero, card.rank)) {
+      if (after.category === 1 && after.kickers[0] > before.kickers[0]) return true;
+      if (after.category >= 2 && after.score > before.score) return true;
     }
     return false;
   }
@@ -909,6 +940,7 @@
     const flushy = boardFlushiness(board);
     const clean = raw.filter((card) => {
       if (paired && completesFlush(hero, board, card)) return false;
+      if (paired && !completesFlush(hero, board, card) && !completesStraight(hero, board, card)) return false;
       if (paired && board.some((b) => b.rank === card.rank)) return false;
       if (flushy.fourFlush && card.suit === flushy.suit && !hero.some((h) => h.suit === card.suit && h.rank >= 12)) return false;
       if (flushy.monotone && !hero.some((h) => h.suit === flushy.suit) && completesFlush(hero, board, card) === false && card.suit === flushy.suit) return false;
@@ -1138,7 +1170,10 @@
     const equity = Math.max(0, Math.min(1, Number(input.equity) || 0));
     const pot = Math.max(0, Number(input.pot) || 0);
     const callAmount = Math.max(0, Number(input.callAmount) || 0);
-    const canCheck = !!input.canCheck || callAmount <= 0;
+    let canCheck;
+    if (input.facingAllIn) canCheck = false;
+    else if (input.canCheck === false) canCheck = false;
+    else canCheck = !!input.canCheck || callAmount <= 0;
     const street = input.street || (input.boardLength >= 5 ? 'river' : input.boardLength === 4 ? 'turn' : input.boardLength === 3 ? 'flop' : 'preflop');
     const mode = input.mode || 'balanced';
     const made = input.handCategory || 0;
@@ -1478,25 +1513,152 @@
     return map;
   }
 
+  function emptyActions() {
+    return {
+      canCheck: false,
+      canFold: false,
+      canCall: false,
+      canRaise: false,
+      canAllIn: false,
+      hasCheckBtn: false,
+      hasCallBtn: false,
+      hasAllInBtn: false,
+      hasFoldBtn: false,
+      hasBetBtn: false,
+      hasRaiseBtn: false,
+      hasBetOrRaiseBtn: false,
+      facingAllIn: false,
+      heroTurn: false,
+      callAmount: 0,
+      labels: [],
+      buttons: { check: null, call: null, bet: null, raise: null, allIn: null, fold: null },
+    };
+  }
+
+  function classifyActionLabel(text) {
+    const t = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!t) return '';
+    if (/^check$/i.test(t) || (/\bcheck\b/i.test(t) && !/fold/i.test(t))) return 'check';
+    if (/\ball[\s-]*in\b/i.test(t)) return 'allIn';
+    if (/\bfold\b/i.test(t)) return 'fold';
+    if (/\bcall\b/i.test(t)) return 'call';
+    if (/\braise\b/i.test(t)) return 'raise';
+    if (/\bbet\b/i.test(t)) return 'bet';
+    return '';
+  }
+
+  function amountFromActionLabel(text) {
+    const t = String(text || '').replace(/\s+/g, ' ').trim();
+    const m = t.match(/\$?\s*([0-9][0-9.,]*\s*[kmb]?)/i);
+    if (!m) return 0;
+    return parseCurrency(m[1]) || 0;
+  }
+
   function parseActionsFromTexts(texts) {
-    const out = { canCheck: false, canFold: false, canCall: false, canRaise: false, callAmount: 0, labels: [] };
+    const out = emptyActions();
     (texts || []).forEach((raw) => {
       const t = String(raw || '').replace(/\s+/g, ' ').trim();
       if (!t) return;
       out.labels.push(t);
-      if (/^check$/i.test(t) || /\bcheck\b/i.test(t) && !/fold/i.test(t)) out.canCheck = true;
-      if (/\bfold\b/i.test(t)) out.canFold = true;
-      const call = t.match(/\bcall\b[^0-9$]*\$?\s*([0-9.,]+\s*[kmb]?)/i);
-      if (call) {
-        out.canCall = true;
-        out.callAmount = parseCurrency(call[1]) || 0;
-      } else if (/^call$/i.test(t)) {
-        out.canCall = true;
+      const kind = classifyActionLabel(t);
+      if (kind === 'check') {
+        out.canCheck = true;
+        out.hasCheckBtn = true;
       }
-      if (/\b(raise|bet)\b/i.test(t)) out.canRaise = true;
+      if (kind === 'fold') {
+        out.canFold = true;
+        out.hasFoldBtn = true;
+      }
+      if (kind === 'call') {
+        out.canCall = true;
+        out.hasCallBtn = true;
+        const amt = amountFromActionLabel(t);
+        if (amt > 0) out.callAmount = amt;
+      }
+      if (kind === 'allIn') {
+        out.canAllIn = true;
+        out.hasAllInBtn = true;
+        const amt = amountFromActionLabel(t);
+        if (amt > 0 && out.callAmount <= 0) out.callAmount = amt;
+      }
+      if (kind === 'raise') {
+        out.canRaise = true;
+        out.hasRaiseBtn = true;
+        out.hasBetOrRaiseBtn = true;
+      }
+      if (kind === 'bet') {
+        out.canRaise = true;
+        out.hasBetBtn = true;
+        out.hasBetOrRaiseBtn = true;
+      }
     });
-    if (out.canCheck) out.callAmount = 0;
+    if (out.hasCheckBtn) {
+      out.canCheck = true;
+      out.callAmount = 0;
+    } else if (out.hasFoldBtn) {
+      out.canCheck = false;
+    }
+    out.heroTurn = !!(out.hasCheckBtn || out.hasCallBtn || out.hasAllInBtn || out.hasFoldBtn || out.hasBetOrRaiseBtn);
     return out;
+  }
+
+  function resolveActionState(actions, ctx) {
+    const out = Object.assign(emptyActions(), actions || {});
+    out.buttons = Object.assign({ check: null, call: null, bet: null, raise: null, allIn: null, fold: null }, (actions && actions.buttons) || {});
+    const heroStack = Math.max(0, Number(ctx && ctx.heroStack) || 0);
+    const heroBet = Math.max(0, Number(ctx && ctx.heroBet) || 0);
+    const maxOppBet = Math.max(0, Number(ctx && ctx.maxOppBet) || 0);
+    if (out.hasCheckBtn) {
+      out.canCheck = true;
+      out.callAmount = 0;
+      out.facingAllIn = false;
+    } else if (out.hasFoldBtn && !out.hasCheckBtn) {
+      out.canCheck = false;
+    }
+    if (!out.hasCheckBtn && out.hasFoldBtn && out.hasAllInBtn && (Number(out.callAmount) || 0) === 0) {
+      out.canCheck = false;
+      out.facingAllIn = true;
+      out.canCall = true;
+      if (heroStack > 0) out.callAmount = heroStack;
+      else out.callAmount = Math.max(0, maxOppBet - heroBet);
+    } else if (!out.hasCheckBtn && out.hasAllInBtn && !out.hasCallBtn && out.hasFoldBtn) {
+      out.facingAllIn = true;
+      out.canCheck = false;
+    }
+    out.heroTurn = !!(out.hasCheckBtn || out.hasCallBtn || out.hasAllInBtn || out.hasFoldBtn || out.hasBetOrRaiseBtn);
+    return out;
+  }
+
+  function highlightTargetForAdvice(advice, actions) {
+    if (!advice || !actions) return null;
+    const action = String(advice.action || '').toUpperCase();
+    if (!action || action === 'WAIT') return null;
+    if (action === 'FOLD') return (actions.hasFoldBtn || (actions.buttons && actions.buttons.fold)) ? 'fold' : 'fold';
+    if (action === 'CHECK') return 'check';
+    if (action === 'CALL') {
+      if (actions.facingAllIn || (!actions.hasCallBtn && actions.hasAllInBtn)) return 'allIn';
+      return 'call';
+    }
+    if (action === 'RAISE') {
+      const stack = Math.max(0, Number(actions.heroStack) || Number(advice.stack) || 0);
+      const raisingAllIn = !!actions.hasAllInBtn && (
+        !actions.hasBetOrRaiseBtn || (stack > 0 && Number(advice.amount) >= stack)
+      );
+      if (raisingAllIn) return 'allIn';
+      if (actions.hasRaiseBtn) return 'raise';
+      if (actions.hasBetBtn) return 'bet';
+      if (actions.hasAllInBtn) return 'allIn';
+      return 'raise';
+    }
+    return null;
+  }
+
+  function highlightClassForTarget(target) {
+    if (target === 'fold') return 'shark-btn-highlight-fold';
+    if (target === 'check') return 'shark-btn-highlight-check';
+    if (target === 'call' || target === 'allIn') return 'shark-btn-highlight-call';
+    if (target === 'bet' || target === 'raise') return 'shark-btn-highlight-raise';
+    return '';
   }
 
   function streetFromBoard(board) {
@@ -1610,12 +1772,42 @@
     return parseCurrency(el ? el.textContent : '') || 0;
   }
 
+  function seatStatusBlob(seat) {
+    if (!seat) return '';
+    if (typeof seat === 'string') return seat;
+    const cls = seat.className != null || (seat.getAttribute) ? classText(seat) : String(seat.className || '');
+    return [
+      seat.status || '',
+      seat.text || '',
+      seat.textContent || '',
+      cls,
+    ].join(' ');
+  }
+
+  function seatInactiveLabel(seat) {
+    const blob = seatStatusBlob(seat);
+    if (/\bwaiting\s*bb\b|\bwait(?:ing)?\s+for\s+bb\b/i.test(blob)) return 'Waiting BB';
+    if (/\bsit(?:ting)?\s*out\b/i.test(blob)) return 'Sitting out';
+    if (/\bjoining\b/i.test(blob)) return 'Joining';
+    if (/\baway\b/i.test(blob)) return 'Away';
+    if (/\bempty\b|\bopen\s*seat\b/i.test(blob)) return 'Empty';
+    if (/\bbust(?:ed)?\b/i.test(blob)) return 'Busted';
+    return '';
+  }
+
+  function seatInactive(seat) {
+    if (!seat) return false;
+    if (seat.inactive) return true;
+    return INACTIVE_SEAT_RE.test(seatStatusBlob(seat));
+  }
+
   function seatFolded(seat) {
+    if (seatInactive(seat)) return true;
     const cls = classText(seat).toLowerCase();
     if (/fold/.test(cls)) return true;
-    const status = ((seat.textContent || '') + ' ' + cls).toLowerCase();
-    if (/\bfolded\b/.test(status)) return true;
-    const opacity = seat.style && parseFloat(seat.style.opacity);
+    const status = ((seat && seat.textContent) || '') + ' ' + cls;
+    if (/\bfolded\b/i.test(status)) return true;
+    const opacity = seat && seat.style && parseFloat(seat.style.opacity);
     if (opacity && opacity < 0.55) return true;
     return false;
   }
@@ -1663,12 +1855,18 @@
   function readActionButtons(root) {
     const nodes = qsa(root, 'button, [role="button"], [class*="actionButton"], [class*="action-button"]');
     const texts = [];
+    const buttons = { check: null, call: null, bet: null, raise: null, allIn: null, fold: null };
     nodes.forEach((btn) => {
       if (!isVisible(btn)) return;
-      const t = (btn.textContent || '').trim();
-      if (t) texts.push(t);
+      const t = (btn.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!t) return;
+      texts.push(t);
+      const kind = classifyActionLabel(t);
+      if (kind && !buttons[kind]) buttons[kind] = btn;
     });
-    return parseActionsFromTexts(texts);
+    const parsed = parseActionsFromTexts(texts);
+    parsed.buttons = buttons;
+    return parsed;
   }
 
   function parseTable(root) {
@@ -1691,6 +1889,8 @@
         isDealer: !!qs(seat, '[class*="dealer___"]') || /dealer___/.test(classText(seat)),
         isTurn: !!qs(seat, '[class*="turn___"]') || /turn___/.test(classText(seat)),
         folded: seatFolded(seat),
+        inactive: seatInactive(seat),
+        inactiveLabel: seatInactiveLabel(seat),
         el: seat,
       };
     });
@@ -1702,13 +1902,21 @@
     }
     const positions = assignPositions(seats, (seats.find((s) => s.isDealer) || {}).id);
     seats.forEach((s) => { s.position = positions[s.id] || ''; });
-    const activeVillains = seats.filter((s) => !s.isHero && !s.folded && (s.name || s.cards.length || s.stack != null)).length;
+    const heroSeatData = seats.find((s) => s.isHero) || {};
+    const maxOppBet = seats.reduce((m, s) => (!s.isHero && (s.bet || 0) > m ? (s.bet || 0) : m), 0);
+    const actions = resolveActionState(readActionButtons(doc), {
+      heroStack: heroSeatData.stack,
+      heroBet: heroSeatData.bet,
+      maxOppBet,
+    });
+    actions.heroStack = heroSeatData.stack || 0;
+    const activeVillains = seats.filter((s) => !s.isHero && !s.folded && !s.inactive && (s.name || s.cards.length || s.stack != null)).length;
     return {
       hero: heroCards.slice(0, 2),
       board: community.cards.slice(0, 5),
       pot: findPot(doc),
       seats,
-      actions: readActionButtons(doc),
+      actions,
       heroSeat,
       activeVillains: Math.max(1, activeVillains),
       street: streetFromBoard(community.cards),
@@ -1751,6 +1959,13 @@
     lruTouch,
     assignPositions,
     parseActionsFromTexts,
+    resolveActionState,
+    highlightTargetForAdvice,
+    highlightClassForTarget,
+    classifyActionLabel,
+    seatInactive,
+    seatFolded,
+    seatInactiveLabel,
     parseTable,
     collectCards,
     streetFromBoard,
@@ -1815,8 +2030,10 @@
     iterations: 2500,
     debug: false,
     expanded: false,
+    highlightAction: true,
     pos: null,
   }, storeGet('settings', {}));
+  if (settings.highlightAction == null) settings.highlightAction = true;
 
   let profileStore = storeGet('profiles', { players: {}, order: [] });
   if (!profileStore.players) profileStore = { players: {}, order: [] };
@@ -1877,12 +2094,12 @@
 
   function activeVillainProfiles(snap) {
     return (snap.seats || [])
-      .filter((s) => !s.isHero && !s.folded && (s.name || s.id))
+      .filter((s) => !s.isHero && !s.folded && !s.inactive && (s.name || s.id))
       .map((s) => profileStore.players[playerKey(s)] || emptyPlayer(s.name || s.id));
   }
 
   function pickPrimaryVillain(snap) {
-    const villains = (snap.seats || []).filter((s) => !s.isHero && !s.folded && (s.name || s.id));
+    const villains = (snap.seats || []).filter((s) => !s.isHero && !s.folded && !s.inactive && (s.name || s.id));
     if (!villains.length) return null;
     let best = villains[0];
     villains.forEach((s) => {
@@ -1926,7 +2143,7 @@
       session.counted = {};
       session.seenLogs = {};
       snap.seats.forEach((seat) => {
-        if (seat.isHero) return;
+        if (seat.isHero || seat.folded || seat.inactive) return;
         const p = getPlayer(seat);
         if (p) p.hands += 1;
       });
@@ -2061,7 +2278,7 @@
     const bigBlind = inferBigBlind(snap);
     const primary = pickPrimaryVillain(snap);
     const villainTags = (snap.seats || [])
-      .filter((s) => !s.isHero && !s.folded)
+      .filter((s) => !s.isHero && !s.folded && !s.inactive)
       .map((s) => classifyOpponent(profileStore.players[playerKey(s)] || emptyPlayer(s.name)))
       .filter(Boolean);
     const maxBet = inferStreetBets(snap).maxBet;
@@ -2069,7 +2286,8 @@
       equity: lastEquity.equity,
       pot: snap.pot,
       callAmount: snap.actions.callAmount,
-      canCheck: snap.actions.canCheck || (!snap.actions.canCall && snap.actions.callAmount <= 0),
+      canCheck: !!snap.actions.canCheck && !snap.actions.facingAllIn,
+      facingAllIn: !!snap.actions.facingAllIn,
       street: snap.street,
       boardLength: snap.board.length,
       handCategory: made.category,
@@ -2156,6 +2374,8 @@
     'select, input[type="text"] { width: 100%; min-height: 36px; background: #221c14; color: #f4efe4; border: 1px solid #3d3424; border-radius: 8px; padding: 0 8px; }',
     '.note { width: 100%; margin-top: 4px; }',
     '.debug { white-space: pre-wrap; font: 10px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace; color: #d6c7a1; }',
+    '.drawerhead { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px; }',
+    '.drawerhead b { font-size: 15px; letter-spacing: .04em; }',
     '.badges { position: fixed; inset: 0; pointer-events: none; z-index: 2147482000; }',
     '.badge { position: absolute; pointer-events: none; font: 10px/1 system-ui, sans-serif; padding: 2px 5px; border-radius: 6px; background: rgba(20,17,13,.88); color: #f4efe4; border: 1px solid #c9a227; }',
   ].join('\n');
@@ -2183,6 +2403,22 @@
   const badges = h('div', { class: 'badges' });
   shadow.append(wrap, badges);
   document.documentElement.appendChild(host);
+
+  const PAGE_HIGHLIGHT_CSS = [
+    '@keyframes shark-btn-pulse { 0%, 100% { filter: brightness(1); } 50% { filter: brightness(1.12); } }',
+    '.shark-btn-highlight { outline-offset: 2px; animation: shark-btn-pulse 1.4s ease-in-out infinite; }',
+    '.shark-btn-highlight-fold { outline: 2px solid #ef4444 !important; box-shadow: 0 0 0 2px rgba(239,68,68,.35), 0 0 14px rgba(239,68,68,.85) !important; }',
+    '.shark-btn-highlight-check { outline: 2px solid #3b82f6 !important; box-shadow: 0 0 0 2px rgba(59,130,246,.35), 0 0 14px rgba(59,130,246,.85) !important; }',
+    '.shark-btn-highlight-call { outline: 2px solid #22c55e !important; box-shadow: 0 0 0 2px rgba(34,197,94,.35), 0 0 14px rgba(34,197,94,.85) !important; }',
+    '.shark-btn-highlight-raise { outline: 2px solid #f59e0b !important; box-shadow: 0 0 0 2px rgba(245,158,11,.35), 0 0 14px rgba(245,158,11,.9) !important; }',
+  ].join('\n');
+  let pageHighlightStyle = document.getElementById('shark-poker-highlight-style');
+  if (!pageHighlightStyle) {
+    pageHighlightStyle = document.createElement('style');
+    pageHighlightStyle.id = 'shark-poker-highlight-style';
+    pageHighlightStyle.textContent = PAGE_HIGHLIGHT_CSS;
+    (document.head || document.documentElement).appendChild(pageHighlightStyle);
+  }
 
   let tab = 'hand';
   let drag = null;
@@ -2276,7 +2512,7 @@
       const tag = classifyOpponent(p);
       const tr = h('tr');
       const nameTd = h('td');
-      nameTd.textContent = seat.name || seat.id || 'Unknown';
+      nameTd.textContent = (seat.name || seat.id || 'Unknown') + (seat.inactiveLabel ? ' · ' + seat.inactiveLabel : (seat.folded ? ' · Folded' : ''));
       tr.append(nameTd);
       tr.append(h('td', {}, String(rates.hands)));
       tr.append(h('td', {}, pct(rates.vpip)));
@@ -2351,6 +2587,16 @@
       renderDrawer();
     });
     box.append(reset);
+    const hlLabel = h('label');
+    const hl = h('input', { type: 'checkbox' });
+    hl.checked = settings.highlightAction !== false;
+    hl.addEventListener('change', function () {
+      settings.highlightAction = hl.checked;
+      saveSettings();
+      applyActionHighlight(lastSnap, lastAdvice);
+    });
+    hlLabel.append(hl, document.createTextNode(' Highlight action button'));
+    box.append(hlLabel);
     const dbgLabel = h('label');
     const dbg = h('input', { type: 'checkbox' });
     dbg.checked = !!settings.debug;
@@ -2373,8 +2619,30 @@
     return box;
   }
 
+  function clearActionHighlights() {
+    qsa(document, '.shark-btn-highlight').forEach((btn) => {
+      HIGHLIGHT_CLASSES.forEach((cls) => btn.classList.remove(cls));
+    });
+  }
+
+  function applyActionHighlight(snap, advice) {
+    clearActionHighlights();
+    if (!settings.highlightAction) return;
+    if (!snap || !snap.actions || !snap.actions.heroTurn) return;
+    if (!advice || !advice.action || advice.action === 'WAIT') return;
+    if (!snap.hero || snap.hero.length < 2) return;
+    const target = highlightTargetForAdvice(advice, snap.actions);
+    const colorClass = highlightClassForTarget(target);
+    const btn = target && snap.actions.buttons ? snap.actions.buttons[target] : null;
+    if (!btn || !colorClass) return;
+    btn.classList.add('shark-btn-highlight', colorClass);
+  }
+
   function renderDrawer() {
     while (drawer.firstChild) drawer.removeChild(drawer.firstChild);
+    const head = h('div', { class: 'drawerhead' });
+    head.append(h('b', {}, 'Shark'), h('span', { class: 'muted' }, 'v' + VERSION));
+    drawer.append(head);
     const tabs = h('div', { class: 'tabs' });
     [['hand', 'Live Hand'], ['table', 'Table'], ['settings', 'Settings']].forEach((pair) => {
       const btn = h('button', { type: 'button', class: tab === pair[0] ? 'on' : '' }, pair[1]);
@@ -2417,6 +2685,7 @@
     else lastSoftness = computeTableSoftness(snap.seats, profileStore);
     renderPill();
     renderBadges(snap);
+    applyActionHighlight(snap, lastAdvice);
   }
 
   expBtn.addEventListener('click', function (ev) {
