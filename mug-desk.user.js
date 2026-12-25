@@ -1,12 +1,13 @@
 // ==UserScript==
 // @name         Barracuda
 // @namespace    mug-desk
-// @version      1.5.1
-// @description  Personal mugging helper for Torn: a small target watchlist with hospital countdowns, an Item Market highlighter, a mug yield calculator, a profit log, and the 24/7 Barracuda Radar feed. Uses only your own API key. Never attacks or clicks for you.
+// @version      1.5.2
+// @description  Personal mugging helper for Torn: a small target watchlist with hospital countdowns, an Item Market highlighter, a mug yield calculator, a profit log, Russian Roulette and Hold'em exit alerts, and the 24/7 Barracuda Radar feed. Uses only your own API key. Never attacks or clicks for you.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/ogchigs/torn-scripts/main/mug-desk.user.js
 // @downloadURL  https://raw.githubusercontent.com/ogchigs/torn-scripts/main/mug-desk.user.js
 // @match        https://www.torn.com/*
+// @match        https://torn.com/*
 // @run-at       document-idle
 // @noframes
 // @grant        GM_getValue
@@ -35,9 +36,9 @@
 //   * At most 40 calls in any 60 seconds per device (Torn allows 100), shared between open tabs.
 //     Automatic checks are off until you turn them on, and pause while the tab is hidden.
 //   * The Item Market helper only marks up listings on the page you are looking at. It stops when
-//     the tab is hidden and never raises an alert about a listing. On the Russian Roulette, People,
-//     User List, Travel and Abroad pages the script only reads player links already on screen.
-//     On the attack page it only reads the result text already shown after a mug.
+//     the tab is hidden and never raises an alert about a listing. On the Russian Roulette, Hold'em,
+//     People, User List, Travel and Abroad pages the script only reads player links and stacks already
+//     on screen. On the attack page it only reads the result text already shown after a mug.
 //   * Attack and Profile are ordinary links that you tap. Nothing is clicked or submitted for you.
 //   * Targets, settings and the mug log stay on this device. After Barracuda confirms your Torn ID,
 //     Ignore and auto-logged mugs are posted to the Worker so Discord can skip the same player.
@@ -50,7 +51,7 @@
   // CORE: pure logic, no browser access (tested in Node)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.5.1';
+    const VERSION = '1.5.2';
     const LIMITS = {
       callsPerMinute: 40,
       windowMs: 60000,
@@ -590,9 +591,288 @@
       return out;
     }
 
+    const RR_AUTO_WATCH_DEFAULT = 10000000;
+    const POKER_EXIT_DEFAULT = 5000000;
+    const STAKE_OPTIONS = [0, 1000000, 5000000, 10000000, 25000000, 50000000, 100000000];
+    const EXIT_MISSING_TICKS = 2;
+    const EXIT_COOLDOWN_MS = 90000;
+    const EXIT_HISTORY_CAP = 20;
+
+    function rrPot(bet) {
+      return (Number(bet) || 0) * 2;
+    }
+
+    function rrMugRange(bet) {
+      const pot = rrPot(bet);
+      const est = mugEstimate({ cash: pot, merits: 0, plunder: 0, other: 0 });
+      return { pot, mugMin: est.low, mugMax: est.high };
+    }
+
+    function autoWatchRrGames(games, watched, minBet, now) {
+      const min = Number(minBet) || 0;
+      const current = Array.isArray(watched) ? watched.slice() : [];
+      if (min <= 0) return current;
+      const have = new Set(current.map((g) => g && g.key).filter(Boolean));
+      (Array.isArray(games) ? games : []).forEach((game) => {
+        if (!game || !game.key) return;
+        if ((Number(game.bet) || 0) < min) return;
+        if (have.has(game.key)) return;
+        have.add(game.key);
+        current.push({
+          key: game.key,
+          id: game.id,
+          name: game.name,
+          bet: game.bet,
+          seen: true,
+          alerted: false,
+          at: now,
+          auto: true,
+        });
+      });
+      return current;
+    }
+
     function finishedRrGames(watched, visibleKeys) {
       const live = visibleKeys instanceof Set ? visibleKeys : new Set(visibleKeys || []);
-      return (Array.isArray(watched) ? watched : []).filter((g) => g && g.key && g.seen && !live.has(g.key) && !g.alerted);
+      return (Array.isArray(watched) ? watched : []).filter((g) => g && g.key && g.seen && !live.has(g.key) && !g.alerted)
+        .map((g) => Object.assign({}, g, rrMugRange(g.bet)));
+    }
+
+    function shouldDelayRrFinish(prevCount, liveCount) {
+      return Number(liveCount) === 0 && Number(prevCount) >= 3;
+    }
+
+    function normalizeSeatUserId(value) {
+      const raw = String(value == null ? '' : value).trim();
+      if (!/^\d+$/.test(raw)) return null;
+      const n = Number(raw);
+      if (!Number.isFinite(n) || n < 100) return null;
+      return String(Math.round(n));
+    }
+
+    function hrefOfSeat(el) {
+      if (!el) return '';
+      if (el.getAttribute) {
+        const attr = el.getAttribute('href');
+        if (attr) return String(attr);
+      }
+      return el.href ? String(el.href) : '';
+    }
+
+    function attrOfSeat(el, name) {
+      if (!el) return '';
+      if (el.getAttribute) {
+        const v = el.getAttribute(name);
+        if (v != null && v !== '') return String(v);
+      }
+      if (el.dataset) {
+        if (name === 'data-user-id' && el.dataset.userId) return String(el.dataset.userId);
+        if (name === 'data-player-id' && el.dataset.playerId) return String(el.dataset.playerId);
+      }
+      return '';
+    }
+
+    function collectSeatNodes(root, out) {
+      if (!root) return out;
+      out.push(root);
+      const kids = root.children || root.childNodes || [];
+      for (let i = 0; i < kids.length; i++) collectSeatNodes(kids[i], out);
+      return out;
+    }
+
+    function extractSeatUserId(seatEl) {
+      if (!seatEl) return null;
+      const root = seatEl.el || seatEl;
+      const nodes = [];
+      if (typeof root.querySelectorAll === 'function') {
+        try {
+          Array.prototype.slice.call(root.querySelectorAll('a[href], [href], [data-user-id], [data-player-id]')).forEach((n) => nodes.push(n));
+        } catch (e) { /* fall through to tree walk */ }
+      }
+      collectSeatNodes(root, nodes);
+      for (let i = 0; i < nodes.length; i++) {
+        const href = hrefOfSeat(nodes[i]);
+        const fromXid = parseTargetId(href);
+        if (fromXid && Number(fromXid) >= 100) return fromXid;
+        const m = href.match(/[?&#]XID=(\d+)/i);
+        const xid = m ? normalizeSeatUserId(m[1]) : null;
+        if (xid) return xid;
+      }
+      const dataNames = ['data-user-id', 'data-player-id'];
+      for (let i = 0; i < nodes.length; i++) {
+        for (let j = 0; j < dataNames.length; j++) {
+          const fromData = normalizeSeatUserId(attrOfSeat(nodes[i], dataNames[j]));
+          if (fromData) return fromData;
+        }
+      }
+      const idMatch = String(root.id || seatEl.id || '').match(/^player-(\d+)$/);
+      if (idMatch) return normalizeSeatUserId(idMatch[1]);
+      return normalizeSeatUserId(seatEl.userId);
+    }
+
+    function parseHoldemSeats(rows) {
+      const out = [];
+      const seen = new Set();
+      (Array.isArray(rows) ? rows : []).forEach((row) => {
+        if (!row) return;
+        const userId = parseTargetId(row.userId || row.id) || normalizeSeatUserId(row.userId);
+        const name = cleanText(row.name, 40);
+        const key = userId ? 'u:' + userId : (name ? 'n:' + name.toLowerCase() : '');
+        if (!key || seen.has(key)) return;
+        seen.add(key);
+        out.push({
+          id: row.seatId || row.id || '',
+          name: name || (userId ? 'Player ' + userId : ''),
+          userId: userId || null,
+          stack: Number(row.stack) || 0,
+          isHero: !!row.isHero,
+        });
+      });
+      return out;
+    }
+
+    function seatOccupied(seat) {
+      if (!seat) return false;
+      if (seat.isHero) return true;
+      return !!(seat.name || seat.userId);
+    }
+
+    function seatTrackKey(seat) {
+      if (!seat) return '';
+      if (seat.userId) return 'u:' + String(seat.userId);
+      const name = String(seat.name || '').trim().toLowerCase();
+      if (name) return 'n:' + name;
+      return seat.id ? 's:' + seat.id : '';
+    }
+
+    function seatsMatch(a, b) {
+      if (!a || !b) return false;
+      if (a.userId && b.userId && String(a.userId) === String(b.userId)) return true;
+      const an = String(a.name || '').trim().toLowerCase();
+      const bn = String(b.name || '').trim().toLowerCase();
+      return !!(an && bn && an === bn);
+    }
+
+    function emptyExitTracker() {
+      return { seated: {}, lastAlert: {}, exits: [] };
+    }
+
+    function logShowsExit(name, logLines) {
+      const n = String(name || '').trim();
+      if (!n) return false;
+      return (logLines || []).some((line) => {
+        const text = String(line || '');
+        if (text.indexOf(n) === -1) return false;
+        return /left the table/i.test(text) || /stood up/i.test(text);
+      });
+    }
+
+    function rememberSeat(tracker, seat, now) {
+      const key = seatTrackKey(seat);
+      if (!key) return;
+      const prev = tracker.seated[key] || {};
+      const stack = seat.stack != null && Number.isFinite(Number(seat.stack)) ? Number(seat.stack) : prev.stack;
+      tracker.seated[key] = {
+        name: seat.name || prev.name || '',
+        userId: seat.userId || prev.userId || null,
+        stack: stack,
+        lastSeenTs: now,
+        missingTicks: 0,
+        isHero: !!seat.isHero,
+        id: seat.id || prev.id || '',
+      };
+    }
+
+    function findTrackedKey(tracker, seat) {
+      const direct = seatTrackKey(seat);
+      if (direct && tracker.seated[direct]) return direct;
+      const keys = Object.keys(tracker.seated);
+      for (let i = 0; i < keys.length; i++) {
+        if (seatsMatch(tracker.seated[keys[i]], seat)) return keys[i];
+      }
+      return direct;
+    }
+
+    function currHasPlayer(currSeats, rec) {
+      return (currSeats || []).some((seat) => seatOccupied(seat) && seatsMatch(seat, rec));
+    }
+
+    function detectTableExits(prevSeats, currSeats, opts) {
+      const options = opts || {};
+      const tracker = options.tracker || emptyExitTracker();
+      if (!options.tracker) options.tracker = tracker;
+      if (!tracker.seated) tracker.seated = {};
+      if (!tracker.lastAlert) tracker.lastAlert = {};
+      if (!tracker.exits) tracker.exits = [];
+      const now = options.now != null ? options.now : Date.now();
+      const minExitCash = options.minExitCash != null ? Number(options.minExitCash) : POKER_EXIT_DEFAULT;
+      const cooldownMs = options.cooldownMs != null ? Number(options.cooldownMs) : EXIT_COOLDOWN_MS;
+      const logLines = options.logLines || [];
+      const curr = (currSeats || []).filter(Boolean);
+      const fired = [];
+
+      if (minExitCash <= 0) return fired;
+
+      if (!curr.length) {
+        tracker.seated = {};
+        return fired;
+      }
+
+      (prevSeats || []).filter(Boolean).forEach((seat) => {
+        if (!seatOccupied(seat)) return;
+        const key = findTrackedKey(tracker, seat) || seatTrackKey(seat);
+        if (!key) return;
+        if (!tracker.seated[key]) rememberSeat(tracker, seat, now);
+      });
+
+      curr.forEach((seat) => {
+        if (!seatOccupied(seat)) return;
+        const existingKey = findTrackedKey(tracker, seat);
+        if (existingKey && existingKey !== seatTrackKey(seat) && tracker.seated[existingKey]) {
+          const rec = tracker.seated[existingKey];
+          delete tracker.seated[existingKey];
+          rememberSeat(tracker, Object.assign({}, rec, seat, { stack: seat.stack != null ? seat.stack : rec.stack }), now);
+        } else {
+          rememberSeat(tracker, seat, now);
+        }
+      });
+
+      Object.keys(tracker.seated).forEach((key) => {
+        const rec = tracker.seated[key];
+        if (currHasPlayer(curr, rec)) {
+          rec.missingTicks = 0;
+          rec.lastSeenTs = now;
+          return;
+        }
+        rec.missingTicks = (rec.missingTicks || 0) + 1;
+        const immediate = logShowsExit(rec.name, logLines);
+        if (!immediate && rec.missingTicks < EXIT_MISSING_TICKS) return;
+        delete tracker.seated[key];
+        if (rec.isHero) return;
+        const stack = Number(rec.stack);
+        if (!Number.isFinite(stack) || stack <= 0) return;
+        if (stack < minExitCash) return;
+        const coolKey = rec.userId ? 'u:' + rec.userId : 'n:' + String(rec.name || key).trim().toLowerCase();
+        const last = tracker.lastAlert[coolKey];
+        if (last != null && now - last < cooldownMs) return;
+        tracker.lastAlert[coolKey] = now;
+        const userId = rec.userId ? String(rec.userId) : '';
+        const exit = {
+          id: coolKey + ':' + now,
+          name: rec.name || 'Unknown',
+          userId: userId || null,
+          stack: stack,
+          mugMin: Math.round(stack * 0.05),
+          mugMax: Math.round(stack * 0.10),
+          ts: now,
+          attackUrl: userId ? attackUrl(userId) : '',
+          profileUrl: userId ? profileUrl(userId) : '',
+        };
+        fired.push(exit);
+        tracker.exits = [exit].concat(tracker.exits).slice(0, EXIT_HISTORY_CAP);
+      });
+
+      return fired;
     }
 
     // Torn's day starts at 00:00 TCT, which is UTC. Weeks here start on Monday.
@@ -1384,6 +1664,9 @@
       searchItemCatalog, catalogFresh,
       isClothingStore, clothingRating, formatMugRange, mugProtection, formatProtBadge,
       parseFfStats, ffTier, ffCacheFresh, incomingMuggers, parseRrGames, rrGameKey, finishedRrGames,
+      autoWatchRrGames, rrPot, rrMugRange, shouldDelayRrFinish, extractSeatUserId, parseHoldemSeats,
+      detectTableExits, emptyExitTracker, RR_AUTO_WATCH_DEFAULT, POKER_EXIT_DEFAULT, STAKE_OPTIONS,
+      EXIT_MISSING_TICKS, EXIT_COOLDOWN_MS, EXIT_HISTORY_CAP,
       PROT_SEC, FF_CACHE_SEC, CLOTHING_TYPE, CLOTHING_PENALTY, FF_SAFE, FF_MID,
       buyMugMath, factionIdOf, parseSkipFaction, outgoingMugs, parseMugMessage, mugAlreadyLogged,
       logAnalytics, pruneRejects, isRejected, rememberReject, normalizeBlacklist, isBlacklisted,
@@ -1486,6 +1769,9 @@
     workerFeedUrl: 'https://mug-radar-worker.grassyknoll.workers.dev/feed',
     workerToken: '',
     workerPollSec: 12,
+    rrAutoWatchMin: Core.RR_AUTO_WATCH_DEFAULT,
+    pokerExitMin: Core.POKER_EXIT_DEFAULT,
+    rrVibrate: true,
   };
   const asList = (v) => (Array.isArray(v) ? v : []);
   const asMap = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
@@ -2581,7 +2867,45 @@
   // RUSSIAN ROULETTE: read open games already on the page, never fetch Torn HTML
   // =====================================================================
   const onRrPage = /russianRoulette/i.test(window.location.href);
-  const rrState = { games: [], observer: null, timer: 0, primed: false };
+  const onPokerPage = /[?&]sid=holdem\b/i.test(window.location.search);
+  const rrState = {
+    games: [], observer: null, rafPending: false, primed: false, autoWatch: [],
+    prevCount: 0, delayFinish: false, root: null, fallback: 0,
+  };
+  const pokerState = {
+    seats: [], observer: null, rafPending: false, tracker: Core.emptyExitTracker(),
+    root: null, fallback: 0, exits: [],
+  };
+  const mugBanners = [];
+  let mugBannerRoot = null;
+  let mugBannerTick = 0;
+
+  function isOwnMugMutation(mutation) {
+    const node = mutation && mutation.target;
+    const el = node && node.nodeType === 1 ? node : node && node.parentElement;
+    if (!el || !el.closest) return false;
+    return !!(el.closest('#mugdesk-host')
+      || el.closest('.mugdesk-rr-banner')
+      || el.closest('.mugdesk-rr-banner-stack')
+      || el.closest('.mugdesk-rr-watch')
+      || el.closest('.mugdesk-rr-attack'));
+  }
+
+  function rrListRoot() {
+    const row = document.querySelector('[class*="topSection"], [class*="gameRow"], [class*="russianRoulette"]');
+    if (row) return row.closest('[class*="russianRoulette"], #russian-roulette-root, [class*="gamesList"], [class*="gameList"]')
+      || row.parentElement
+      || row;
+    return document.getElementById('russian-roulette-root') || document.body;
+  }
+
+  function pokerTableRoot() {
+    const seat = document.querySelector('[id^="player-"]');
+    if (seat) return seat.closest('[class*="table"], [class*="holdem"], #holdem-root, #poker-root')
+      || seat.parentElement
+      || seat;
+    return document.getElementById('holdem-root') || document.body;
+  }
 
   function readRrRows() {
     if (!onRrPage) return [];
@@ -2603,41 +2927,197 @@
     return Core.parseRrGames(rows);
   }
 
+  function combinedRrWatch() {
+    const manual = getRrWatch();
+    const keys = new Set(manual.map((g) => g.key));
+    return manual.concat((rrState.autoWatch || []).filter((g) => g && g.key && !keys.has(g.key)));
+  }
+
   function watchRrGame(game) {
     const watched = getRrWatch();
     if (watched.some((g) => g.key === game.key)) return;
     watched.push({ key: game.key, id: game.id, name: game.name, bet: game.bet, seen: true, alerted: false, at: tornNow() });
     store.set('rrwatch', watched);
+    rrState.autoWatch = (rrState.autoWatch || []).filter((g) => g.key !== game.key);
     const added = addTarget(game.id, 'RR ' + (game.bet ? Core.formatShort(game.bet) : 'game'), 'RR');
     say(added.ok ? 'Watching that RR game.' : added.message, !added.ok && added.message.indexOf('already') === -1);
     renderRr();
     renderTargets();
+    paintRrButtons();
+  }
+
+  function rrFinishText(game) {
+    const name = game.name || ('Player ' + game.id);
+    const bet = Number(game.bet) || 0;
+    const pot = game.pot != null ? game.pot : Core.rrPot(bet);
+    const mugMin = game.mugMin != null ? game.mugMin : Core.rrMugRange(bet).mugMin;
+    const mugMax = game.mugMax != null ? game.mugMax : Core.rrMugRange(bet).mugMax;
+    return 'RR FINISHED · ' + name + ' [' + game.id + '] · ' + Core.formatMoney(bet) + ' bet (Est. 2× pot '
+      + Core.formatMoney(pot) + ', mug ' + Core.formatMoney(mugMin) + '–' + Core.formatMoney(mugMax) + ')';
+  }
+
+  function pokerExitText(exit) {
+    const name = exit.name || ('Player ' + (exit.userId || ''));
+    const id = exit.userId || '';
+    return 'POKER EXIT · ' + name + (id ? ' [' + id + ']' : '') + ' · ' + Core.formatMoney(exit.stack)
+      + ' stack · Est. mug ' + Core.formatMoney(exit.mugMin) + '–' + Core.formatMoney(exit.mugMax);
+  }
+
+  function pingMugAlert() {
+    if (getSettings().rrVibrate === false) return;
+    try { if (navigator.vibrate) navigator.vibrate([120, 50, 120]); } catch (e) { /* vibrate unsupported */ }
+  }
+
+  function ensureMugBannerRoot() {
+    if (mugBannerRoot && mugBannerRoot.isConnected) return mugBannerRoot;
+    mugBannerRoot = h('div', {
+      class: 'mugdesk-rr-banner-stack',
+      role: 'region',
+      'aria-live': 'assertive',
+      'aria-label': 'Barracuda mug alerts',
+    });
+    document.body.append(mugBannerRoot);
+    return mugBannerRoot;
+  }
+
+  function dismissMugBanner(id) {
+    const index = mugBanners.findIndex((b) => b.id === id);
+    if (index >= 0) mugBanners.splice(index, 1);
+    renderMugBanners();
+  }
+
+  function renderMugBanners() {
+    const now = Date.now();
+    for (let i = mugBanners.length - 1; i >= 0; i--) {
+      if (now - mugBanners[i].shownAt >= 90000) mugBanners.splice(i, 1);
+    }
+    const root = mugBanners.length ? ensureMugBannerRoot() : mugBannerRoot;
+    if (!root) return;
+    root.replaceChildren(...mugBanners.slice(0, 3).map((banner) => {
+      const ago = Math.max(0, Math.round((now - banner.shownAt) / 1000));
+      const copy = h('div', { class: 'mugdesk-rr-banner-copy' },
+        h('b', null, banner.title),
+        h('span', { class: 'mugdesk-rr-banner-ago' }, ago + 's ago'));
+      const acts = h('div', { class: 'mugdesk-rr-banner-acts' });
+      if (banner.userId) {
+        acts.append(h('a', {
+          class: 'mugdesk-rr-banner-attack',
+          href: Core.attackUrl(banner.userId),
+          target: '_blank',
+          rel: 'noopener noreferrer',
+        }, 'ATTACK'));
+        acts.append(h('a', {
+          class: 'mugdesk-rr-banner-profile',
+          href: Core.profileUrl(banner.userId),
+          target: '_blank',
+          rel: 'noopener noreferrer',
+        }, 'Profile'));
+      }
+      acts.append(h('button', {
+        type: 'button',
+        class: 'mugdesk-rr-banner-dismiss',
+        'aria-label': 'Dismiss alert',
+        onclick: () => dismissMugBanner(banner.id),
+      }, '×'));
+      return h('div', { class: 'mugdesk-rr-banner' }, copy, acts);
+    }));
+    root.hidden = !mugBanners.length;
+    if (!mugBannerTick) {
+      mugBannerTick = setInterval(() => {
+        if (!mugBanners.length) {
+          clearInterval(mugBannerTick);
+          mugBannerTick = 0;
+          if (mugBannerRoot) mugBannerRoot.hidden = true;
+          return;
+        }
+        renderMugBanners();
+      }, 1000);
+    }
+  }
+
+  function showMugBanner(entry) {
+    const banner = {
+      id: entry.id,
+      userId: entry.userId || '',
+      title: entry.title,
+      shownAt: Date.now(),
+    };
+    const existing = mugBanners.findIndex((b) => b.id === banner.id);
+    if (existing >= 0) mugBanners.splice(existing, 1);
+    mugBanners.unshift(banner);
+    if (mugBanners.length > 3) mugBanners.length = 3;
+    renderMugBanners();
+    pingMugAlert();
+  }
+
+  function fireRrFinishes(finished) {
+    finished.forEach((g) => {
+      g.alerted = true;
+      const text = rrFinishText(g);
+      showMugBanner({
+        id: 'rr:' + g.key,
+        userId: g.id,
+        title: text,
+      });
+      addAlert(g.id, text, 0);
+    });
   }
 
   function scanRr() {
     if (!onRrPage || document.hidden) return;
     const games = readRrRows();
     const live = new Set(games.map((g) => g.key));
-    const watched = getRrWatch();
+    const watchedManual = getRrWatch();
     let changed = false;
-    watched.forEach((g) => {
-      if (live.has(g.key)) {
-        if (!g.seen) { g.seen = true; changed = true; }
-      }
+    watchedManual.forEach((g) => {
+      if (live.has(g.key) && !g.seen) { g.seen = true; changed = true; }
     });
+    (rrState.autoWatch || []).forEach((g) => {
+      if (live.has(g.key)) g.seen = true;
+    });
+    const minBet = Number(getSettings().rrAutoWatchMin);
+    if (!(minBet > 0)) rrState.autoWatch = [];
+    else {
+      rrState.autoWatch = Core.autoWatchRrGames(games, combinedRrWatch(), minBet, tornNow())
+        .filter((g) => g.auto && !watchedManual.some((m) => m.key === g.key));
+    }
     if (games.length) rrState.primed = true;
+    const watched = combinedRrWatch();
+    const finished = rrState.primed ? Core.finishedRrGames(watched, live) : [];
+    const delay = Core.shouldDelayRrFinish(rrState.prevCount, games.length);
+    if (finished.length && delay && !rrState.delayFinish) {
+      rrState.delayFinish = true;
+    } else {
+      if (finished.length) {
+        fireRrFinishes(finished);
+        finished.forEach((g) => {
+          const manual = watchedManual.find((w) => w.key === g.key);
+          if (manual) { manual.alerted = true; changed = true; }
+          const auto = (rrState.autoWatch || []).find((w) => w.key === g.key);
+          if (auto) auto.alerted = true;
+        });
+      }
+      rrState.delayFinish = false;
+    }
     rrState.games = games;
-    if (rrState.primed) Core.finishedRrGames(watched, live).forEach((g) => {
-      g.alerted = true;
-      changed = true;
-      const text = (g.name || ('Player ' + g.id)) + ' [' + g.id + '] RR game finished'
-        + (g.bet ? ' · ' + Core.formatShort(g.bet) : '');
-      addAlert(g.id, text, 0);
-    });
-    if (changed) store.set('rrwatch', watched.filter((g) => !g.alerted || live.has(g.key)));
+    rrState.prevCount = games.length;
+    if (changed) store.set('rrwatch', watchedManual.filter((g) => !g.alerted || live.has(g.key)));
+    rrState.autoWatch = (rrState.autoWatch || []).filter((g) => !g.alerted || live.has(g.key));
     queueFfLookup(games.map((g) => g.id));
     renderRr();
     paintRrButtons();
+    attachRrObserver();
+  }
+
+  function scheduleRrScan() {
+    if (rrState.rafPending) return;
+    rrState.rafPending = true;
+    const run = () => {
+      rrState.rafPending = false;
+      scanRr();
+    };
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
+    else setTimeout(run, 16);
   }
 
   function paintRrButtons() {
@@ -2659,21 +3139,159 @@
         });
         row.append(btn);
       }
-      const watched = getRrWatch().some((g) => g.id === id);
+      let attack = row.querySelector('.mugdesk-rr-attack');
+      if (!attack) {
+        attack = document.createElement('a');
+        attack.className = 'mugdesk-rr-attack';
+        attack.target = '_blank';
+        attack.rel = 'noopener noreferrer';
+        attack.textContent = 'Attack';
+        row.append(attack);
+      }
+      attack.href = Core.attackUrl(id);
+      const watched = combinedRrWatch().some((g) => g.id === id);
       btn.disabled = watched;
       btn.textContent = watched ? 'Watching RR' : 'Watch RR';
     });
   }
 
+  function attachRrObserver() {
+    if (!onRrPage) return;
+    const root = rrListRoot();
+    if (rrState.observer && rrState.root === root && root && root.isConnected) return;
+    if (rrState.observer) rrState.observer.disconnect();
+    rrState.root = root;
+    rrState.observer = new MutationObserver((mutations) => {
+      if (mutations.every(isOwnMugMutation)) return;
+      scheduleRrScan();
+    });
+    rrState.observer.observe(root || document.body, { childList: true, subtree: true });
+  }
+
   function startRrWatch() {
     if (!onRrPage) return;
     scanRr();
-    if (rrState.observer) rrState.observer.disconnect();
-    rrState.observer = new MutationObserver(() => {
-      clearTimeout(rrState.timer);
-      rrState.timer = setTimeout(scanRr, 250);
+    attachRrObserver();
+    if (!rrState.fallback) {
+      rrState.fallback = setInterval(() => {
+        if (!onRrPage || document.hidden) return;
+        const root = rrListRoot();
+        if (!rrState.root || !rrState.root.isConnected || rrState.root !== root) attachRrObserver();
+        scanRr();
+      }, 500);
+    }
+  }
+
+  function readPokerMoney(text) {
+    const raw = String(text || '');
+    const parsed = Core.parseMoney(raw.replace(/[^0-9.,kmbt$]/gi, ''));
+    if (parsed != null) return parsed;
+    return Core.firstPrice(raw) || 0;
+  }
+
+  function findPokerHeroSeat(root) {
+    const selectors = [
+      '[id^="player-"][class*="self___"]',
+      '[class*="selfPositioner"] [id^="player-"]',
+      '[class*="playerMeGateway"] [id^="player-"]',
+      '[class*="Self"] [id^="player-"]',
+    ];
+    for (let i = 0; i < selectors.length; i++) {
+      const el = root.querySelector(selectors[i]);
+      if (!el) continue;
+      if (el.id && el.id.indexOf('player-') === 0) return el;
+      const inner = el.querySelector('[id^="player-"]');
+      if (inner) return inner;
+    }
+    return null;
+  }
+
+  function readPokerSeats() {
+    if (!onPokerPage) return [];
+    const heroSeat = findPokerHeroSeat(document);
+    const rows = [...document.querySelectorAll('[id^="player-"]')].map((seat) => {
+      if (seat.closest && seat.closest('#mugdesk-host')) return null;
+      const nameNode = seat.querySelector('[class*="name___"], [class*="playerName"], [class*="userName"]');
+      const stackNode = seat.querySelector('[class*="money___"], [class*="potString___"], [class*="stack"]');
+      const className = String(seat.className || '');
+      return {
+        seatId: seat.id || '',
+        name: Core.cleanText(nameNode ? nameNode.textContent : '', 40),
+        userId: Core.extractSeatUserId(seat),
+        stack: readPokerMoney(stackNode ? stackNode.textContent : ''),
+        isHero: heroSeat ? seat === heroSeat || seat.id === heroSeat.id : /self___/.test(className),
+      };
+    }).filter(Boolean);
+    return Core.parseHoldemSeats(rows);
+  }
+
+  function readPokerLogLines() {
+    return [...document.querySelectorAll('[class*="log___"], [class*="logList"], [class*="message___"]')]
+      .map((n) => Core.cleanText(n.textContent, 160))
+      .filter(Boolean);
+  }
+
+  function scanPoker() {
+    if (!onPokerPage || document.hidden) return;
+    const seats = readPokerSeats();
+    const minExitCash = Number(getSettings().pokerExitMin);
+    const fired = Core.detectTableExits(pokerState.seats, seats, {
+      tracker: pokerState.tracker,
+      minExitCash: minExitCash,
+      logLines: readPokerLogLines(),
+      now: Date.now(),
     });
-    rrState.observer.observe(document.body, { childList: true, subtree: true });
+    pokerState.seats = seats;
+    fired.forEach((exit) => {
+      pokerState.exits = [exit].concat(pokerState.exits).slice(0, Core.EXIT_HISTORY_CAP);
+      const text = pokerExitText(exit);
+      showMugBanner({
+        id: 'poker:' + exit.id,
+        userId: exit.userId || '',
+        title: text,
+      });
+      if (exit.userId) addAlert(exit.userId, text, 0);
+    });
+    if (fired.length) renderPokerExits();
+    attachPokerObserver();
+  }
+
+  function schedulePokerScan() {
+    if (pokerState.rafPending) return;
+    pokerState.rafPending = true;
+    const run = () => {
+      pokerState.rafPending = false;
+      scanPoker();
+    };
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
+    else setTimeout(run, 16);
+  }
+
+  function attachPokerObserver() {
+    if (!onPokerPage) return;
+    const root = pokerTableRoot();
+    if (pokerState.observer && pokerState.root === root && root && root.isConnected) return;
+    if (pokerState.observer) pokerState.observer.disconnect();
+    pokerState.root = root;
+    pokerState.observer = new MutationObserver((mutations) => {
+      if (mutations.every(isOwnMugMutation)) return;
+      schedulePokerScan();
+    });
+    pokerState.observer.observe(root || document.body, { childList: true, subtree: true });
+  }
+
+  function startPokerWatch() {
+    if (!onPokerPage) return;
+    scanPoker();
+    attachPokerObserver();
+    if (!pokerState.fallback) {
+      pokerState.fallback = setInterval(() => {
+        if (!onPokerPage || document.hidden) return;
+        const root = pokerTableRoot();
+        if (!pokerState.root || !pokerState.root.isConnected || pokerState.root !== root) attachPokerObserver();
+        scanPoker();
+      }, 500);
+    }
   }
 
   async function importMuggers() {
@@ -3241,7 +3859,34 @@
   const importButton = h('button', { type: 'button', onclick: () => { retryNow(); importMuggers(); } }, 'Import Muggers');
   const rrBox = h('div', { class: 'rr-list', hidden: true });
   const rrList = h('ul');
-  rrBox.append(h('p', { class: 'note' }, 'Open Russian Roulette games on this page. Watch RR alerts you when a watched game leaves the table.'), rrList);
+  const rrAutoWatchSelect = h('select', {
+    'aria-label': 'Auto-watch RR games at or above',
+    onchange: () => {
+      const v = Number(rrAutoWatchSelect.value) || 0;
+      setSetting('rrAutoWatchMin', v, v ? 'Auto-watching RR games of ' + Core.formatShort(v) + ' and up.' : 'RR auto-watch is off.');
+      scanRr();
+      renderRr();
+    },
+  }, Core.STAKE_OPTIONS.map((n) => h('option', { value: n }, n ? Core.formatShort(n) : 'Off')));
+  rrBox.append(
+    h('p', { class: 'note' }, 'Open Russian Roulette games on this page. Watch RR alerts you when a watched game leaves the table. Auto-watch tracks high-stakes games for this visit only and does not add them to your target list.'),
+    h('label', { class: 'field' }, 'Auto-watch RR bets at least', rrAutoWatchSelect),
+    rrList);
+  const pokerBox = h('div', { class: 'poker-exits', hidden: true });
+  const pokerExitList = h('ul');
+  const pokerExitSelect = h('select', {
+    'aria-label': 'Alert when a Hold\'em player leaves with at least',
+    onchange: () => {
+      const v = Number(pokerExitSelect.value) || 0;
+      setSetting('pokerExitMin', v, v ? 'Poker exit alerts start at ' + Core.formatShort(v) + '.' : 'Poker exit alerts are off.');
+      renderPokerExits();
+    },
+  }, Core.STAKE_OPTIONS.map((n) => h('option', { value: n }, n ? Core.formatShort(n) : 'Off')));
+  pokerBox.append(
+    h('h3', null, 'Poker Exits'),
+    h('p', { class: 'note' }, 'Seated Hold\'em players already on this table. When someone leaves with a stack at or above the threshold, Barracuda shows an Attack banner. Attack and Profile are links you tap.'),
+    h('label', { class: 'field' }, 'Alert exits at least', pokerExitSelect),
+    pokerExitList);
   const peopleBox = h('div', { class: 'people-list', hidden: true });
   const peopleList = h('ul');
   const peopleNote = h('p', { class: 'note' }, 'Players already listed on this page. Sorted by Fair Fight when an FFScouter key is saved. Nothing is fetched from Torn pages.');
@@ -3258,7 +3903,7 @@
   const targetList = h('ul');
   panes.targets = h('div', null,
     h('div', { class: 'bar' }, newButton, refreshButton, importButton, h('label', null, 'Auto', intervalSelect)),
-    adding, rrBox, peopleBox, emptyTargets, targetList);
+    adding, rrBox, pokerBox, peopleBox, emptyTargets, targetList);
 
   // Rows are kept and updated in place, in a fixed order, so a tap never lands on a different player.
   const rows = new Map();
@@ -3558,9 +4203,11 @@
   function renderRr() {
     if (!rrBox) return;
     rrBox.hidden = !onRrPage;
-    if (!onRrPage || drawer.hidden || currentTab !== 'targets') return;
+    if (!onRrPage) return;
+    if (shadow.activeElement !== rrAutoWatchSelect) rrAutoWatchSelect.value = String(Number(getSettings().rrAutoWatchMin) || 0);
+    if (drawer.hidden || currentTab !== 'targets') return;
     const now = tornNow();
-    const watched = new Set(getRrWatch().map((g) => g.key));
+    const watched = new Set(combinedRrWatch().map((g) => g.key));
     rrList.replaceChildren(...rrState.games.map((g) => {
       const snap = getSnaps()[g.id];
       const ff = ffOf(g.id);
@@ -3571,13 +4218,38 @@
       return h('li', { class: 'target' },
         h('div', { class: 'who' }, bits.join(' · ')),
         h('div', { class: 'acts' },
-          h('a', { class: 'btn', href: Core.attackUrl(g.id) }, 'Attack'),
+          h('a', { class: 'btn', href: Core.attackUrl(g.id), target: '_blank', rel: 'noopener noreferrer' }, 'Attack'),
           h('button', {
             type: 'button', disabled: watched.has(g.key),
             onclick: () => watchRrGame(g),
           }, watched.has(g.key) ? 'Watching RR' : 'Watch RR')));
     }));
     if (!rrState.games.length) rrList.replaceChildren(h('li', { class: 'note' }, 'No open RR games found on this page yet.'));
+  }
+
+  function renderPokerExits() {
+    if (!pokerBox) return;
+    pokerBox.hidden = !onPokerPage;
+    if (!onPokerPage) return;
+    if (shadow.activeElement !== pokerExitSelect) pokerExitSelect.value = String(Number(getSettings().pokerExitMin) || 0);
+    if (drawer.hidden || currentTab !== 'targets') return;
+    const now = Date.now();
+    const rows = pokerState.exits || [];
+    if (!rows.length) {
+      pokerExitList.replaceChildren(h('li', { class: 'note' }, 'No qualifying poker exits yet. Barracuda watches this table while you play or spectate.'));
+      return;
+    }
+    pokerExitList.replaceChildren(...rows.map((exit) => {
+      const ago = Core.formatAgo(Math.max(0, Math.round((now - (exit.ts || now)) / 1000)));
+      const bits = [(exit.name || 'Unknown') + (exit.userId ? ' [' + exit.userId + ']' : ''), Core.formatShort(exit.stack) + ' stack',
+        'mug ' + Core.formatShort(exit.mugMin) + '–' + Core.formatShort(exit.mugMax), ago];
+      const acts = [];
+      if (exit.userId) {
+        acts.push(h('a', { class: 'btn strong', href: Core.attackUrl(exit.userId), target: '_blank', rel: 'noopener noreferrer' }, 'Attack'));
+        acts.push(h('a', { class: 'btn', href: Core.profileUrl(exit.userId), target: '_blank', rel: 'noopener noreferrer' }, 'Profile'));
+      }
+      return h('li', { class: 'target' }, h('div', { class: 'who' }, bits.join(' · ')), h('div', { class: 'acts' }, acts));
+    }));
   }
 
   const peopleState = { players: [] };
@@ -3983,6 +4655,27 @@
     setSetting('hideClothing', settingsHideClothing.checked, settingsHideClothing.checked ? 'Clothing Store workers are hidden on Radar.' : 'Clothing Store workers stay visible with a warning.');
     renderSettings(); renderRadar();
   } });
+  const stakeOptionNodes = () => Core.STAKE_OPTIONS.map((n) => h('option', { value: n }, n ? Core.formatShort(n) : 'Off'));
+  const settingsRrAutoWatch = h('select', {
+    onchange: () => {
+      const v = Number(settingsRrAutoWatch.value) || 0;
+      setSetting('rrAutoWatchMin', v, v ? 'Auto-watching RR games of ' + Core.formatShort(v) + ' and up.' : 'RR auto-watch is off.');
+      renderSettings();
+      if (onRrPage) scanRr();
+    },
+  }, stakeOptionNodes());
+  const settingsPokerExit = h('select', {
+    onchange: () => {
+      const v = Number(settingsPokerExit.value) || 0;
+      setSetting('pokerExitMin', v, v ? 'Poker exit alerts start at ' + Core.formatShort(v) + '.' : 'Poker exit alerts are off.');
+      renderSettings();
+      renderPokerExits();
+    },
+  }, stakeOptionNodes());
+  const settingsRrVibrate = h('input', { type: 'checkbox', onchange: () => {
+    setSetting('rrVibrate', settingsRrVibrate.checked, settingsRrVibrate.checked ? 'Mug banners will vibrate when this device allows it.' : 'Mug banners stay silent.');
+    renderSettings();
+  } });
   const settingsMaxFF = h('input', {
     type: 'number', inputmode: 'decimal', min: 0, max: 10, step: 0.1,
     onchange: () => {
@@ -4108,6 +4801,9 @@
     h('button', { type: 'submit', class: 'strong' }, 'Save FFScouter key'), forgetFfKey),
     ffKeyState,
     h('label', { class: 'check' }, settingsHideClothing, 'Hide Clothing Store'),
+    h('label', { class: 'field' }, 'Auto-watch RR bets at least', settingsRrAutoWatch),
+    h('label', { class: 'field' }, 'Poker exit alerts at least', settingsPokerExit),
+    h('label', { class: 'check' }, settingsRrVibrate, 'Vibrate on RR and poker mug banners'),
     h('label', { class: 'field' }, 'Max Fair Fight (0 = off)', settingsMaxFF),
     h('label', { class: 'field' }, 'Skip Faction ID (blank = off)', settingsSkipFaction),
     clearRejectsButton,
@@ -4141,6 +4837,9 @@
     checks.forEach((c) => { c.box.checked = !!s[c.name]; });
     if (shadow.activeElement !== thresholdInput) thresholdInput.value = Core.formatMoney(s.threshold);
     settingsHideClothing.checked = s.hideClothing !== false;
+    settingsRrVibrate.checked = s.rrVibrate !== false;
+    if (shadow.activeElement !== settingsRrAutoWatch) settingsRrAutoWatch.value = String(Number(s.rrAutoWatchMin) || 0);
+    if (shadow.activeElement !== settingsPokerExit) settingsPokerExit.value = String(Number(s.pokerExitMin) || 0);
     if (shadow.activeElement !== settingsMaxFF) settingsMaxFF.value = String(Core.clamp(s.maxFF, 0, 10, 0));
     if (shadow.activeElement !== settingsSkipFaction) settingsSkipFaction.value = skipFactionId();
     workerFeedOn.checked = s.useWorkerFeed !== false;
@@ -4190,10 +4889,25 @@
   .mugdesk-strip button:focus-visible { outline: 2px solid #f0f4f5; outline-offset: 1px; }
   [data-mugdesk-high] { outline: 2px solid #e9b949 !important; outline-offset: -2px; }`;
   const RR_CSS = `
-  .mugdesk-rr-watch { font: 13px/1.3 system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; min-height: 36px;
+  .mugdesk-rr-watch, .mugdesk-rr-attack { font: 13px/1.3 system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; min-height: 44px;
     padding: 0 10px; margin: 4px 8px; border: 1px solid #e9b949; border-radius: 6px; background: #22303b; color: #e9b949;
-    cursor: pointer; touch-action: manipulation; }
-  .mugdesk-rr-watch:disabled { opacity: .7; cursor: default; }`;
+    cursor: pointer; touch-action: manipulation; display: inline-flex; align-items: center; text-decoration: none; }
+  .mugdesk-rr-watch:disabled { opacity: .7; cursor: default; }
+  .mugdesk-rr-attack { border-color: #f08d94; background: #7f1d1d; color: #fff; font-weight: 800; }
+  .mugdesk-rr-banner-stack { position: fixed; top: 8px; left: 8px; right: 8px; z-index: 2147483646; display: flex; flex-direction: column; gap: 8px;
+    pointer-events: none; font: 15px/1.35 system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; }
+  .mugdesk-rr-banner { pointer-events: auto; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between;
+    padding: 12px; border-radius: 12px; background: #3b0d0d; color: #fff7ed; border: 2px solid #f59e0b; box-shadow: 0 10px 28px rgba(0,0,0,.45); }
+  .mugdesk-rr-banner-copy { flex: 1 1 220px; min-width: 0; }
+  .mugdesk-rr-banner-copy b { display: block; font-size: 15px; }
+  .mugdesk-rr-banner-ago { color: #fdba74; font-size: 13px; }
+  .mugdesk-rr-banner-acts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .mugdesk-rr-banner-attack { min-height: 44px; min-width: 96px; padding: 0 16px; border-radius: 8px; background: #dc2626; color: #fff;
+    font-weight: 800; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; }
+  .mugdesk-rr-banner-profile, .mugdesk-rr-banner-dismiss { min-height: 44px; min-width: 44px; padding: 0 12px; border-radius: 8px;
+    border: 1px solid #f59e0b; background: #3f2e10; color: #fde68a; text-decoration: none; display: inline-flex; align-items: center;
+    justify-content: center; cursor: pointer; font: inherit; }
+  .mugdesk-rr-banner-dismiss { background: transparent; color: #fff7ed; font-size: 22px; }`;
 
   // Text with a space between separate pieces, so "$950" beside "120" is never read as 950120.
   function spacedText(node) {
@@ -4396,7 +5110,7 @@
   body.append(...TABS.map(([id]) => panes[id]));
   document.body.append(host);
   if (onMarketPage || onBazaarPage) document.head.append(h('style', null, MARKET_CSS));
-  if (onRrPage) document.head.append(h('style', null, RR_CSS));
+  if (onRrPage || onPokerPage) document.head.append(h('style', null, RR_CSS));
   placePill();
   const saved = getSettings();
   calc.plunder.value = saved.plunder; calc.merits.value = saved.merits; calc.other.value = saved.other;
@@ -4405,6 +5119,7 @@
   renderLicenseUi();
   refreshMarket();
   startRrWatch();
+  startPokerWatch();
   startAttackWatch();
   scanPeople();
   queueFfLookup();
@@ -4416,12 +5131,18 @@
   ['pointerup', 'touchend', 'keydown'].forEach((type) => document.addEventListener(type, unlockAudio, { capture: true, passive: true }));
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !drawer.hidden) toggleDrawer(false); });
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) { if (observer) observer.disconnect(); if (rrState.observer) rrState.observer.disconnect(); refreshMarket(); startTicker(); return; }
+    if (document.hidden) {
+      if (observer) observer.disconnect();
+      if (rrState.observer) rrState.observer.disconnect();
+      if (pokerState.observer) pokerState.observer.disconnect();
+      refreshMarket(); startTicker(); return;
+    }
     stopTicker();
     placeAgain(); // what matters most may have changed while you were away
     tick();
     refreshMarket();
     startRrWatch();
+    startPokerWatch();
     startAttackWatch();
     scanPeople();
     if (!drawer.hidden && currentTab === 'log') renderLog();
@@ -4435,14 +5156,16 @@
     radarTick();
     workerFeedTick();
     if (onRrPage) scanRr();
+    if (onPokerPage) scanPoker();
     if (onPeoplePage) scanPeople();
     if (onAttackPage) captureAttackMug();
     tickAlerts();
     renderPill();
     renderTargets();
+    if (mugBanners.length) renderMugBanners();
     if (!drawer.hidden && currentTab === 'radar') renderRadar();
     if (!drawer.hidden && currentTab === 'settings') renderSettings();
-    if (!drawer.hidden && currentTab === 'targets') { renderRr(); renderPeople(); }
+    if (!drawer.hidden && currentTab === 'targets') { renderRr(); renderPokerExits(); renderPeople(); }
     if (!drawer.hidden && currentTab === 'log' && logDay !== Core.dayStart(tornNow())) renderLog();
   }
   if (store.full) say(FULL_MESSAGE, true);
