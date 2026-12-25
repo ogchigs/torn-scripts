@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Mug Desk
 // @namespace    mug-desk
-// @version      1.2.1
+// @version      1.3.0
 // @description  Personal mugging helper for Torn: a small target watchlist with hospital countdowns, an Item Market highlighter, a mug yield calculator and a profit log. Uses only your own API key. Never attacks or clicks for you.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/ogchigs/torn-scripts/main/mug-desk.user.js
@@ -25,13 +25,15 @@
 //     a key you save here and never log it. No request is ever made to a Torn game page, and nothing
 //     is read from Torn's live data feeds.
 //   * Endpoints: /v2/user/{id}/profile and /v2/user/{id}/job for players you added or Radar found,
-//     /v2/user/timestamp for the clock, and /v2/user/attacks only when you tap Import Muggers.
-//     Profile, job and timestamp need a Public key. Attacks needs a Limited key.
+//     /v2/user/{id}/faction when Skip Faction ID is set and the profile did not include a faction,
+//     /v2/user/timestamp for the clock, /v2/user/attacks when you tap Import Muggers or Sync My Mugs.
+//     Profile, job, faction and timestamp need a Public key. Attacks needs a Limited key.
 //   * At most 40 calls in any 60 seconds per device (Torn allows 100), shared between open tabs.
 //     Automatic checks are off until you turn them on, and pause while the tab is hidden.
 //   * The Item Market helper only marks up listings on the page you are looking at. It stops when
-//     the tab is hidden and never raises an alert about a listing. On the Russian Roulette page the
-//     script only reads game rows already on screen.
+//     the tab is hidden and never raises an alert about a listing. On the Russian Roulette, People,
+//     User List, Travel and Abroad pages the script only reads player links already on screen.
+//     On the attack page it only reads the result text already shown after a mug.
 //   * Attack and Profile are ordinary links that you tap. Nothing is clicked or submitted for you.
 //   * Everything is stored on this device. This script shares nothing with any other tool.
 //   * It has not been reviewed or approved by Torn staff.
@@ -43,7 +45,7 @@
   // CORE: pure logic, no browser access (tested in Node)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.2.1';
+    const VERSION = '1.3.0';
     const LIMITS = {
       callsPerMinute: 40,
       windowMs: 60000,
@@ -69,6 +71,10 @@
     const CLOTHING_PENALTY = 40;
     const FF_SAFE = 2.5;
     const FF_MID = 3.5;
+    const REJECT_TTL = 86400;
+    const DEFAULT_SKIP_FACTION = 14821;
+    const MARKET_FEE = 0.05;
+    const LIKELY_WEIGHT = 0.35;
 
     const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
 
@@ -152,6 +158,28 @@
       return null;
     }
 
+    function factionIdOf(data) {
+      if (!data || typeof data !== 'object') return null;
+      const bags = [data, data.profile, data.faction, data.profile && data.profile.faction];
+      for (let i = 0; i < bags.length; i++) {
+        const bag = bags[i];
+        if (!bag || typeof bag !== 'object') continue;
+        const raw = bag.faction_id != null ? bag.faction_id
+          : bag.factionId != null ? bag.factionId
+            : (bag === data.faction || bag === (data.profile && data.profile.faction) ? bag.id : null);
+        const id = parseTargetId(raw);
+        if (id) return id;
+      }
+      return null;
+    }
+
+    function parseSkipFaction(value) {
+      if (value == null) return String(DEFAULT_SKIP_FACTION);
+      const s = String(value).trim();
+      if (!s) return '';
+      return parseTargetId(s) || '';
+    }
+
     // Torn v2 user profile -> the few fields kept on this device. Null when the reply is not usable.
     function toSnapshot(data, id, fetchedAt) {
       const p = data && (data.profile || data);
@@ -170,6 +198,7 @@
         lastActionAt: isNum(la.timestamp) ? la.timestamp : 0,
         clothing,
         clothingRating: clothing ? clothingRating(data) : null,
+        factionId: factionIdOf(data) || factionIdOf(p) || '',
         fetchedAt,
       };
     }
@@ -328,6 +357,46 @@
       return '~' + formatShort(est.low) + '\u2013' + formatShort(est.high);
     }
 
+    // Buy-mug: spend unitPrice * qty, mug the cash just paid to the seller, then resell.
+    // likelyMug uses minPct + 0.35 * (maxPct - minPct), the same Mug 2.0 rates as mugEstimate.
+    function buyMugMath(input) {
+      const src = input || {};
+      const unitPrice = clamp(src.unitPrice, 0, Number.MAX_SAFE_INTEGER, 0);
+      const qty = Math.max(1, Math.round(clamp(src.qty, 1, 1e9, 1)));
+      const marketPrice = clamp(src.marketPrice, 0, Number.MAX_SAFE_INTEGER, 0);
+      const totalSpend = Math.round(unitPrice * qty);
+      const est = mugEstimate({
+        cash: totalSpend, merits: src.merits, plunder: src.plunder, other: src.other,
+        clothing: !!src.clothing, energy: MUG.energy,
+      });
+      const minPct = est.lowRate;
+      const maxPct = est.highRate;
+      const likelyPct = Math.round((minPct + LIKELY_WEIGHT * (maxPct - minPct)) * 1e6) / 1e6;
+      const minMug = est.low;
+      const maxMug = est.high;
+      const likelyMug = Math.floor(totalSpend * likelyPct + 1e-6);
+      const netSpendLikely = totalSpend - likelyMug;
+      const bazaarGross = Math.round(marketPrice * qty);
+      const marketNet = Math.round(bazaarGross * (1 - MARKET_FEE));
+      const netProfitBazaar = bazaarGross - netSpendLikely;
+      const netProfitMarket = marketNet - netSpendLikely;
+      return {
+        unitPrice, qty, marketPrice, totalSpend,
+        minPct, maxPct, likelyPct,
+        minMug, likelyMug, maxMug,
+        netUnitBest: qty ? (totalSpend - maxMug) / qty : 0,
+        netUnitLikely: qty ? netSpendLikely / qty : 0,
+        netUnitWorst: qty ? (totalSpend - minMug) / qty : 0,
+        netProfitBazaar,
+        netProfitMarket,
+        profitPerEnergy: netProfitBazaar / MUG.energy,
+        profitPerEnergyMarket: netProfitMarket / MUG.energy,
+        breakEvenPct: totalSpend > 0 ? Math.max(0, (totalSpend - bazaarGross) / totalSpend) : 0,
+        breakEvenPctMarket: totalSpend > 0 ? Math.max(0, (totalSpend - marketNet) / totalSpend) : 0,
+        clothing: !!src.clothing,
+      };
+    }
+
     // 12-hour mug protection decays linearly. remainingPct is 1 at the mug and 0 at 12 hours.
     function mugProtection(muggedAt, now) {
       const at = Number(muggedAt) || 0;
@@ -406,6 +475,62 @@
       if (data.attacks && typeof data.attacks === 'object') return Object.keys(data.attacks).map((k) => data.attacks[k]);
       if (Array.isArray(data)) return data;
       return [];
+    }
+
+    function attackAmount(atk) {
+      if (!atk || typeof atk !== 'object') return null;
+      const bags = [atk, atk.mug, atk.result_details, atk.details];
+      const keys = ['money_mugged', 'moneyMugged', 'mugged', 'amount', 'cash', 'money'];
+      for (let i = 0; i < bags.length; i++) {
+        const bag = bags[i];
+        if (!bag || typeof bag !== 'object') continue;
+        for (let k = 0; k < keys.length; k++) {
+          const n = Number(bag[keys[k]]);
+          if (Number.isFinite(n) && n >= 0) return Math.round(n);
+        }
+      }
+      return null;
+    }
+
+    function attackStamp(atk) {
+      return Number(atk && (atk.ended || atk.timestamp_ended || atk.started || atk.timestamp_started)) || 0;
+    }
+
+    function attackKey(atk) {
+      if (!atk || typeof atk !== 'object') return '';
+      if (atk.id != null && atk.id !== '') return String(atk.id);
+      if (atk.code) return String(atk.code);
+      return '';
+    }
+
+    // Outgoing mugs by the key owner. Works with v2 nested attacker/defender and v1 flat ids.
+    function outgoingMugs(data, myId) {
+      const mine = parseTargetId(myId);
+      const out = [];
+      const seen = new Set();
+      attackList(data).forEach((atk) => {
+        if (!atk || typeof atk !== 'object') return;
+        const result = String(atk.result || '').toLowerCase();
+        if (result !== 'mugged') return;
+        const attackerId = attackPartyId(atk.attacker, atk.attacker_id);
+        const defenderId = attackPartyId(atk.defender, atk.defender_id);
+        if (!defenderId) return;
+        if (mine && attackerId && attackerId !== mine) return;
+        if (mine && defenderId === mine) return;
+        const attackId = attackKey(atk);
+        const at = attackStamp(atk);
+        const dedupe = attackId || (defenderId + ':' + at);
+        if (seen.has(dedupe)) return;
+        seen.add(dedupe);
+        out.push({
+          attackId,
+          targetId: defenderId,
+          name: attackPartyName(atk.defender, atk.defender_name) || ('Player ' + defenderId),
+          amount: attackAmount(atk),
+          at,
+        });
+      });
+      return out;
     }
 
     // Incoming mugs against the key owner. Works with v2 nested attacker/defender and v1 flat ids.
@@ -507,14 +632,177 @@
       if (energy === null || !Number.isInteger(energy)) return { error: 'Enter the energy spent as a whole number.' };
       const id = parseTargetId(input.target);
       const name = cleanText(String(input.target || '').replace(/\s*\[\d+\]\s*$/, ''), 40);
-      return {
-        entry: {
-          uid, at, amount, energy,
-          targetId: id || '',
-          name: id && (/^\d+$/.test(name) || /:\/\//.test(name)) ? 'Player ' + id : name || 'Unknown',
-          source: SOURCES.includes(input.source) ? input.source : 'Other',
-        },
+      const entry = {
+        uid, at, amount, energy,
+        targetId: id || '',
+        name: id && (/^\d+$/.test(name) || /:\/\//.test(name)) ? 'Player ' + id : name || 'Unknown',
+        source: SOURCES.includes(input.source) ? input.source : 'Other',
       };
+      if (input.attackId) entry.attackId = String(input.attackId);
+      return { entry };
+    }
+
+    function parseMugMessage(text) {
+      const s = String(text == null ? '' : text).replace(/\s+/g, ' ');
+      const patterns = [
+        /You mugged\s+(.+?)\s+and stole\s+\$?\s*([\d,]+)/i,
+        /mugged\s+(.+?)\s+for\s+\$?\s*([\d,]+)/i,
+        /You mugged\s+(.+?)\s+for\s+\$?\s*([\d,]+)/i,
+      ];
+      for (let i = 0; i < patterns.length; i++) {
+        const m = patterns[i].exec(s);
+        if (!m) continue;
+        const amount = parseMoney(m[2]);
+        if (amount === null) continue;
+        const rawName = cleanText(m[1].replace(/\s*\[\d+\]\s*$/, ''), 40);
+        const id = parseTargetId(m[1]) || parseTargetId(s);
+        return { name: rawName || (id ? 'Player ' + id : 'Unknown'), amount, targetId: id || '' };
+      }
+      return null;
+    }
+
+    function mugAlreadyLogged(log, incoming, windowSec) {
+      const rows = Array.isArray(log) ? log : [];
+      const win = Number(windowSec) > 0 ? Number(windowSec) : 180;
+      const attackId = incoming && incoming.attackId ? String(incoming.attackId) : '';
+      const targetId = incoming && incoming.targetId ? String(incoming.targetId) : '';
+      const amount = incoming && Number.isFinite(Number(incoming.amount)) ? Number(incoming.amount) : null;
+      const at = Number(incoming && incoming.at) || 0;
+      return rows.some((e) => {
+        if (!e) return false;
+        if (attackId && e.attackId && String(e.attackId) === attackId) return true;
+        if (!targetId || String(e.targetId) !== targetId) return false;
+        if (amount !== null && Number(e.amount) !== amount) return false;
+        if (at && e.at && Math.abs(Number(e.at) - at) > win) return false;
+        return true;
+      });
+    }
+
+    function logAnalytics(entries) {
+      const rows = (Array.isArray(entries) ? entries : []).filter((e) => e && Number.isFinite(e.amount));
+      const totalMugs = rows.length;
+      const totalCash = rows.reduce((a, e) => a + e.amount, 0);
+      const averageMug = totalMugs ? totalCash / totalMugs : 0;
+      let biggest = null;
+      rows.forEach((e) => { if (!biggest || e.amount > biggest.amount) biggest = e; });
+      const byTarget = new Map();
+      rows.forEach((e) => {
+        const key = e.targetId || e.name || 'Unknown';
+        const cur = byTarget.get(key) || { targetId: e.targetId || '', name: e.name || 'Unknown', amount: 0, count: 0 };
+        cur.amount += e.amount;
+        cur.count += 1;
+        if (e.name) cur.name = e.name;
+        byTarget.set(key, cur);
+      });
+      const topTargets = [...byTarget.values()].sort((a, b) => b.amount - a.amount || b.count - a.count).slice(0, 3);
+      return {
+        totalMugs,
+        totalCash,
+        averageMug,
+        biggestMug: biggest ? biggest.amount : 0,
+        biggest,
+        perEnergy: totalMugs ? totalCash / (totalMugs * MUG.energy) : null,
+        topTargets,
+      };
+    }
+
+    function pruneRejects(map, now) {
+      const src = map && typeof map === 'object' && !Array.isArray(map) ? map : {};
+      const t = Number(now) || 0;
+      const out = {};
+      Object.keys(src).forEach((id) => {
+        const pid = parseTargetId(id);
+        const row = src[id];
+        if (!pid || !row || typeof row !== 'object') return;
+        const until = Number(row.until) || 0;
+        if (until > t) out[pid] = { reason: cleanText(row.reason, 40) || 'Rejected', until };
+      });
+      return out;
+    }
+
+    function isRejected(map, id, now) {
+      const pid = parseTargetId(id);
+      const row = pid && map && map[pid];
+      return !!(row && Number(row.until) > (Number(now) || 0));
+    }
+
+    function rememberReject(map, id, reason, now, ttl) {
+      const pid = parseTargetId(id);
+      const next = pruneRejects(map, now);
+      if (!pid) return next;
+      const life = Number(ttl) > 0 ? Number(ttl) : REJECT_TTL;
+      next[pid] = { reason: cleanText(reason, 40) || 'Rejected', until: (Number(now) || 0) + life };
+      return next;
+    }
+
+    function normalizeBlacklist(list) {
+      const seen = new Set();
+      const out = [];
+      (Array.isArray(list) ? list : Object.keys(list || {})).forEach((raw) => {
+        const id = parseTargetId(raw && raw.id != null ? raw.id : raw);
+        if (!id || seen.has(id)) return;
+        seen.add(id);
+        out.push(id);
+      });
+      return out;
+    }
+
+    function isBlacklisted(list, id) {
+      const pid = parseTargetId(id);
+      return !!(pid && normalizeBlacklist(list).includes(pid));
+    }
+
+    function isOwnFaction(factionId, skipFactionId) {
+      const skip = parseSkipFaction(skipFactionId);
+      const theirs = parseTargetId(factionId);
+      return !!(skip && theirs && skip === theirs);
+    }
+
+    function radarSkipReason(id, options) {
+      const opts = options || {};
+      const pid = parseTargetId(id);
+      if (!pid) return '';
+      if (isBlacklisted(opts.blacklist, pid)) return 'Blacklisted';
+      if (isRejected(opts.rejects, pid, opts.now)) {
+        const row = opts.rejects[pid];
+        return (row && row.reason) || 'Rejected';
+      }
+      if (isOwnFaction(opts.factionId, opts.skipFactionId)) return 'Own faction';
+      return '';
+    }
+
+    function radarRejectReason(snap, options) {
+      const opts = options || {};
+      const s = snap || {};
+      if (isBlacklisted(opts.blacklist, s.id || opts.id)) return 'Blacklisted';
+      if (isOwnFaction(s.factionId || opts.factionId, opts.skipFactionId)) return 'Own faction';
+      if (opts.hideClothing && s.clothing) return 'Clothing Store';
+      const maxLevel = Number(opts.maxLevel) || 0;
+      if (maxLevel > 0 && isNum(s.level) && s.level > maxLevel) return 'Above max level';
+      const maxFF = Number(opts.maxFF) || 0;
+      const ff = parseFfNumber(opts.fairFight != null ? opts.fairFight : s.fairFight);
+      if (maxFF > 0 && ff != null && ff > maxFF) return 'Fair Fight';
+      return '';
+    }
+
+    function isPeoplePage(href) {
+      const h = String(href || '').toLowerCase();
+      return h.indexOf('index.php?page=people') !== -1
+        || h.indexOf('userlist') !== -1
+        || h.indexOf('travel') !== -1
+        || h.indexOf('abroad') !== -1;
+    }
+
+    function sortPeopleByFf(players, ffById) {
+      const cache = ffById && typeof ffById === 'object' ? ffById : {};
+      return (Array.isArray(players) ? players : []).slice().sort((a, b) => {
+        const fa = parseFfNumber(cache[a.id] && (cache[a.id].fair_fight != null ? cache[a.id].fair_fight : cache[a.id].fairFight));
+        const fb = parseFfNumber(cache[b.id] && (cache[b.id].fair_fight != null ? cache[b.id].fair_fight : cache[b.id].fairFight));
+        if (fa == null && fb == null) return String(a.name || '').localeCompare(String(b.name || ''));
+        if (fa == null) return 1;
+        if (fb == null) return -1;
+        return fa - fb;
+      });
     }
 
     // Item Market text helpers
@@ -794,6 +1082,7 @@
         activity: ['Online', 'Idle', 'Offline'].includes(row.snap.activity) ? row.snap.activity : '',
         until: isNum(row.snap.until) ? row.snap.until : 0,
         clothing: !!row.snap.clothing,
+        factionId: parseTargetId(row.snap.factionId) || '',
         fetchedAt: Number(row.snap.fetchedAt) || 0,
       } : null;
       return {
@@ -1039,6 +1328,10 @@
       isClothingStore, clothingRating, formatMugRange, mugProtection, formatProtBadge,
       parseFfStats, ffTier, ffCacheFresh, incomingMuggers, parseRrGames, rrGameKey, finishedRrGames,
       PROT_SEC, FF_CACHE_SEC, CLOTHING_TYPE, CLOTHING_PENALTY, FF_SAFE, FF_MID,
+      buyMugMath, factionIdOf, parseSkipFaction, outgoingMugs, parseMugMessage, mugAlreadyLogged,
+      logAnalytics, pruneRejects, isRejected, rememberReject, normalizeBlacklist, isBlacklisted,
+      isOwnFaction, radarSkipReason, radarRejectReason, isPeoplePage, sortPeopleByFf,
+      REJECT_TTL, DEFAULT_SKIP_FACTION, MARKET_FEE, LIKELY_WEIGHT,
     };
   })();
 
@@ -1130,7 +1423,7 @@
     radar: false, radarWeav3r: true, radarExchange: true, radarAlerts: true,
     radarMinSale: Core.RADAR.minSale, radarMaxLevel: 0,
     radarItems: Core.RADAR.defaultItems.join(', '), radarPollSec: Core.RADAR.weav3rSec,
-    hideClothing: true, maxFF: 0,
+    hideClothing: true, maxFF: 0, skipFactionId: Core.DEFAULT_SKIP_FACTION,
   };
   const asList = (v) => (Array.isArray(v) ? v : []);
   const asMap = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
@@ -1146,6 +1439,38 @@
   const getProt = () => asMap(store.get('prot', {}));
   const getFfCache = () => asMap(store.get('ffcache', {}));
   const getRrWatch = () => asList(store.get('rrwatch', [])).filter((g) => g && g.id && g.key);
+  const getBlacklist = () => Core.normalizeBlacklist(store.get('blacklist', []));
+  const getRejects = () => Core.pruneRejects(asMap(store.get('radarRejects', {})), tornNow());
+  function saveRejects(map) {
+    store.set('radarRejects', Core.pruneRejects(map, tornNow()));
+  }
+  function skipFactionId() {
+    return Core.parseSkipFaction(getSettings().skipFactionId);
+  }
+  function addBlacklist(id) {
+    const pid = Core.parseTargetId(id);
+    if (!pid) return false;
+    const list = getBlacklist();
+    if (!list.includes(pid)) list.push(pid);
+    store.set('blacklist', list);
+    saveRejects(Core.rememberReject(getRejects(), pid, 'Blacklisted', tornNow()));
+    radar.feed = radar.feed.filter((c) => c.id !== pid);
+    persistRadar();
+    return true;
+  }
+  function clearBlacklistAndRejects() {
+    store.set('blacklist', []);
+    store.set('radarRejects', {});
+  }
+  function radarSkipNow(id, factionId) {
+    return Core.radarSkipReason(id, {
+      blacklist: getBlacklist(),
+      rejects: getRejects(),
+      factionId,
+      skipFactionId: skipFactionId(),
+      now: tornNow(),
+    });
+  }
   function ffKey() {
     const own = store.get('ffKey', '');
     return typeof own === 'string' ? own : '';
@@ -1285,6 +1610,12 @@
       next.clothing = Core.isClothingStore(jobData);
       next.clothingRating = next.clothing ? Core.clothingRating(jobData) : null;
     } catch (e) { /* profile still usable without job */ }
+    if (!next.factionId && skipFactionId()) {
+      try {
+        const fac = await callTorn('/user/' + encodeURIComponent(id) + '/faction', { soft: true, softMessage: 'Could not read that player\'s faction.' });
+        next.factionId = Core.factionIdOf(fac) || '';
+      } catch (e) { /* profile still usable without faction */ }
+    }
     return next;
   }
 
@@ -1541,6 +1872,7 @@
       pollSec: Core.clamp(s.radarPollSec, 6, 60, Core.RADAR.weav3rSec),
       hideClothing: s.hideClothing !== false,
       maxFF: Core.clamp(s.maxFF, 0, 10, 0),
+      skipFactionId: skipFactionId(),
     };
   }
 
@@ -1577,7 +1909,8 @@
   }
 
   function pruneRadar(now) {
-    radar.feed = radar.feed.filter((c) => now - c.detectedAt <= Core.RADAR.feedTtlSec);
+    radar.feed = radar.feed.filter((c) => now - c.detectedAt <= Core.RADAR.feedTtlSec
+      && !radarSkipNow(c.id, c.snap && c.snap.factionId));
     Object.keys(radar.cooldown).forEach((id) => {
       if (now - radar.cooldown[id] > Core.RADAR.cooldownSec) delete radar.cooldown[id];
     });
@@ -1618,6 +1951,8 @@
   function rememberRadar(event, now) {
     const id = String(event.playerId || event.id || '');
     if (!id) return;
+    const known = (radar.feed.find((c) => c.id === id) || {}).snap || getSnaps()[id] || null;
+    if (radarSkipNow(id, known && known.factionId)) return;
     if (radar.cooldown[id] && now - radar.cooldown[id] < Core.RADAR.cooldownSec) {
       const existing = radar.feed.find((c) => c.id === id);
       if (existing) {
@@ -1651,6 +1986,7 @@
     if (!s.alerts || c.alerted) return;
     const scored = scoredCandidate(c, now, s.maxLevel);
     const prot = protectionOf(c.id, now);
+    if (radarSkipNow(c.id, c.snap && c.snap.factionId)) return;
     if (!c.snap || !Core.radarAlertWorthy({
       state: c.snap.state, activity: c.snap.activity, saleValue: c.saleValue, clothing: !!c.snap.clothing,
       fairFight: scored.fairFight, source: c.source,
@@ -1666,8 +2002,18 @@
     alert.radar = true;
   }
 
+  function applyRadarReject(id, reason) {
+    if (!reason) return;
+    saveRejects(Core.rememberReject(getRejects(), id, reason, tornNow()));
+    radar.feed = radar.feed.filter((c) => c.id !== id);
+    radar.pending = radar.pending.filter((pid) => pid !== id);
+    persistRadar();
+  }
+
   async function checkRadarTarget(id) {
     if (!apiKey() || checking.has(id) || radar.checkingIds.has(id) || radar.checking >= 2) return;
+    const skip = radarSkipNow(id, ((radar.feed.find((c) => c.id === id) || {}).snap || getSnaps()[id] || {}).factionId);
+    if (skip) { applyRadarReject(id, skip); return; }
     radar.checking += 1;
     radar.checkingIds.add(id);
     try {
@@ -1679,6 +2025,17 @@
       if (getTargets().some((t) => t.id === id)) {
         snaps[id] = next;
         store.keep('snaps', snaps);
+      }
+      const s = radarSettings();
+      const ff = ffOf(id);
+      const reason = Core.radarRejectReason(next, {
+        id, blacklist: getBlacklist(), skipFactionId: s.skipFactionId,
+        hideClothing: s.hideClothing, maxLevel: s.maxLevel, maxFF: s.maxFF,
+        fairFight: ff && ff.fair_fight,
+      });
+      if (reason) {
+        applyRadarReject(id, reason);
+        return;
       }
       const row = radar.feed.find((c) => c.id === id);
       if (row) {
@@ -1708,6 +2065,8 @@
         continue;
       }
       const row = radar.feed.find((c) => c.id === id);
+      const skip = radarSkipNow(id, row && row.snap && row.snap.factionId);
+      if (skip) { applyRadarReject(id, skip); continue; }
       if (row && row.snap && Math.abs(tornNow() - row.snap.fetchedAt) < Core.LIMITS.freshSec) {
         maybeRadarAlert(row, tornNow());
         continue;
@@ -1865,7 +2224,8 @@
     const cache = getFfCache();
     const want = ids && ids.length ? ids : getTargets().map((t) => t.id)
       .concat(radar.feed.map((c) => c.id))
-      .concat(rrState.games.map((g) => g.id));
+      .concat(rrState.games.map((g) => g.id))
+      .concat(peopleState.players.map((p) => p.id));
     want.forEach((id) => {
       const pid = Core.parseTargetId(id);
       if (!pid) return;
@@ -1904,6 +2264,13 @@
         };
       });
       store.set('ffcache', cache);
+      const radarNow = radarSettings();
+      if (radarNow.maxFF > 0) {
+        radar.feed.slice().forEach((row) => {
+          const ff = cache[row.id];
+          if (ff && ff.fair_fight != null && ff.fair_fight > radarNow.maxFF) applyRadarReject(row.id, 'Fair Fight');
+        });
+      }
       ffState.note = parsed.ok ? '' : (parsed.error || 'FFScouter did not return stats.');
     } catch (e) {
       ffState.note = 'Could not reach FFScouter.';
@@ -1912,6 +2279,7 @@
       renderTargets();
       renderRadar();
       renderRr();
+      renderPeople();
       if (ffState.pending.size) drainFfLookup();
     }
   }
@@ -2213,7 +2581,13 @@
   .flag.hot { background: #4a2428; color: var(--rose); }
   .flag.clothing { background: #4a2428; color: var(--rose); }
   .flag.prot { border: 1px solid var(--line); color: var(--quiet); font-weight: 650; }
-  .rr-list { margin: 8px 0 12px; }
+  .rr-list, .people-list { margin: 8px 0 12px; }
+  .pnl { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; margin: 0 0 12px; }
+  .pnl div { background: var(--raised); border: 1px solid var(--line); border-radius: 6px; padding: 8px; }
+  .pnl small { display: block; color: var(--quiet); font-size: 12px; }
+  .pnl strong { display: block; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .buy-yield { margin: 10px 0 6px; }
+  .radar-row .head button.plain { min-height: 32px; min-width: 32px; padding: 0; }
 
   /* Alerts sit at the bottom, away from Torn's header and menu. Taps pass through all but their buttons. */
   .notices { flex: none; display: grid; gap: 6px; padding: 8px; justify-items: center; }
@@ -2248,6 +2622,8 @@
   // cover a weapon or an attack button, and alerts there let taps pass through.
   const onAttackPage = /[?&]sid=attack(&|$)/i.test(window.location.search);
   const onMarketPage = /[?&]sid=ItemMarket(&|$)/i.test(window.location.search);
+  const onBazaarPage = /bazaar/i.test(window.location.href);
+  const onPeoplePage = Core.isPeoplePage(window.location.href);
 
   const host = h('div', { id: 'mugdesk-host' });
   const shadow = host.attachShadow({ mode: 'open' });
@@ -2332,8 +2708,9 @@
     body.scrollTop = 0;
     drawer.style.height = '';
     if (id === 'log') renderLog();
-    if (id === 'targets') { suggestTarget(); renderTargets(); }
+    if (id === 'targets') { suggestTarget(); renderTargets(); scanPeople(); }
     if (id === 'radar') { loadItemCatalog(); renderRadar(); }
+    if (id === 'calc') renderCalc(false);
     if (id === 'settings') renderSettings();
     showAlerts();
   }
@@ -2556,6 +2933,10 @@
   const rrBox = h('div', { class: 'rr-list', hidden: true });
   const rrList = h('ul');
   rrBox.append(h('p', { class: 'note' }, 'Open Russian Roulette games on this page. Watch RR alerts you when a watched game leaves the table.'), rrList);
+  const peopleBox = h('div', { class: 'people-list', hidden: true });
+  const peopleList = h('ul');
+  const peopleNote = h('p', { class: 'note' }, 'Players already listed on this page. Sorted by Fair Fight when an FFScouter key is saved. Nothing is fetched from Torn pages.');
+  peopleBox.append(h('h3', null, 'People'), peopleNote, peopleList);
   const intervalSelect = h('select', {
     'aria-label': 'Check targets automatically',
     onchange: () => {
@@ -2568,7 +2949,7 @@
   const targetList = h('ul');
   panes.targets = h('div', null,
     h('div', { class: 'bar' }, newButton, refreshButton, importButton, h('label', null, 'Auto', intervalSelect)),
-    adding, rrBox, emptyTargets, targetList);
+    adding, rrBox, peopleBox, emptyTargets, targetList);
 
   // Rows are kept and updated in place, in a fixed order, so a tap never lands on a different player.
   const rows = new Map();
@@ -2736,16 +3117,24 @@
       detail: h('small'),
       attack: h('a', { class: 'btn', href: Core.attackUrl(id) }, 'Attack'),
       watch: h('button', { type: 'button', onclick: () => watchRadar(id) }, '+ Watch'),
+      ignore: h('button', { type: 'button', class: 'plain', 'aria-label': 'Ignore player', onclick: () => ignoreRadar(id) }, '\u00d7'),
     };
     r.state.append(r.label, ' ', r.detail);
     r.node = h('li', { class: 'target radar-row' },
-      h('div', { class: 'head' }, h('div', { class: 'who' }, r.name, ' ', r.sub, r.badge)),
+      h('div', { class: 'head' }, h('div', { class: 'who' }, r.name, ' ', r.sub, r.badge), r.ignore),
       r.summary, r.flags, r.state,
       h('div', { class: 'acts' }, r.attack,
         h('a', { class: 'btn', href: Core.profileUrl(id) }, 'Profile'),
         h('button', { type: 'button', onclick: () => { markMugged(id); say('Mug protection started for 12 hours.'); renderRadar(); renderTargets(); } }, 'Mugged'),
         r.watch));
     return r;
+  }
+
+  function ignoreRadar(id) {
+    if (!addBlacklist(id)) return;
+    say('Ignored player ' + id + '. Radar will skip them.');
+    renderRadar();
+    renderPeople();
   }
 
   function watchRadar(id) {
@@ -2798,7 +3187,8 @@
     const now = tornNow();
     const rows = radar.feed
       .map((c) => scoredCandidate(c, now, s.maxLevel))
-      .filter((c) => !(s.hideClothing && c.clothing) && !(s.maxFF > 0 && c.fairFight != null && c.fairFight > s.maxFF))
+      .filter((c) => !(s.hideClothing && c.clothing) && !(s.maxFF > 0 && c.fairFight != null && c.fairFight > s.maxFF)
+        && !radarSkipNow(c.id, c.snap && c.snap.factionId))
       .sort((a, b) => (b.score - a.score) || (b.detectedAt - a.detectedAt));
     const ids = rows.map((c) => c.id);
     [...radarRows.keys()].filter((id) => !ids.includes(id)).forEach((id) => { radarRows.get(id).node.remove(); radarRows.delete(id); });
@@ -2848,6 +3238,63 @@
           }, watched.has(g.key) ? 'Watching RR' : 'Watch RR')));
     }));
     if (!rrState.games.length) rrList.replaceChildren(h('li', { class: 'note' }, 'No open RR games found on this page yet.'));
+  }
+
+  const peopleState = { players: [] };
+
+  function readPagePlayers() {
+    if (!onPeoplePage) return [];
+    const found = new Map();
+    document.querySelectorAll('a[href*="profiles.php?XID="], a[href*="XID="]').forEach((a) => {
+      if (a.closest && a.closest('#mugdesk-host')) return;
+      const id = Core.parseTargetId(a.href);
+      if (!id) return;
+      const name = Core.cleanText(a.textContent, 40);
+      if (!found.has(id) || (!found.get(id).name && name)) found.set(id, { id, name: name || ('Player ' + id) });
+    });
+    return [...found.values()];
+  }
+
+  function scanPeople() {
+    if (!onPeoplePage || document.hidden) return;
+    const skipFac = skipFactionId();
+    const snaps = getSnaps();
+    peopleState.players = readPagePlayers().filter((p) => {
+      if (Core.isBlacklisted(getBlacklist(), p.id)) return false;
+      const snap = snaps[p.id];
+      if (snap && Core.isOwnFaction(snap.factionId, skipFac)) return false;
+      return true;
+    });
+    queueFfLookup(peopleState.players.map((p) => p.id));
+    renderPeople();
+  }
+
+  function renderPeople() {
+    if (!peopleBox) return;
+    peopleBox.hidden = !onPeoplePage;
+    if (!onPeoplePage || drawer.hidden || currentTab !== 'targets') return;
+    const ffCache = getFfCache();
+    const watched = new Set(getTargets().map((t) => t.id));
+    const rows = Core.sortPeopleByFf(peopleState.players, ffCache);
+    peopleList.replaceChildren(...rows.map((p) => {
+      const ff = ffCache[p.id];
+      const bits = [p.name + ' [' + p.id + ']'];
+      if (ff && ff.fair_fight != null) bits.push('FF ' + Number(ff.fair_fight).toFixed(2));
+      return h('li', { class: 'target' },
+        h('div', { class: 'who' }, bits.join(' · ')),
+        h('div', { class: 'acts' },
+          h('a', { class: 'btn', href: Core.attackUrl(p.id) }, 'Attack'),
+          h('button', {
+            type: 'button', disabled: watched.has(p.id),
+            onclick: () => {
+              const result = addTarget(p.id, 'On this page', 'Other');
+              say(result.message, !result.ok);
+              renderPeople();
+              renderTargets();
+            },
+          }, watched.has(p.id) ? 'Watching' : '+ Watch')));
+    }));
+    if (!rows.length) peopleList.replaceChildren(h('li', { class: 'note' }, 'No player links found on this page yet.'));
   }
 
   function updateRadarRow(r, c, now) {
@@ -2936,6 +3383,10 @@
     other: numberInput({ max: 100, step: 'any' }), energy: numberInput({ max: 1000, step: 1, value: Core.MUG.energy }),
     clothing: h('input', { type: 'checkbox', onchange: () => renderCalc(false) }),
     result: h('strong'), detail: h('div'),
+    buyUnit: h('input', { type: 'text', autocomplete: 'off', autocapitalize: 'off', placeholder: '1.2m', oninput: () => renderCalc(false) }),
+    buyQty: h('input', { type: 'number', inputmode: 'numeric', min: 1, step: 1, value: 1, oninput: () => renderCalc(false) }),
+    buyMarket: h('input', { type: 'text', autocomplete: 'off', autocapitalize: 'off', placeholder: '1.5m', oninput: () => renderCalc(false) }),
+    buyResult: h('strong'), buyDetail: h('div'),
   };
   panes.calc = h('div', null,
     h('div', { class: 'grid' },
@@ -2946,7 +3397,14 @@
       h('label', { class: 'field' }, 'Energy per mug', calc.energy),
       h('label', { class: 'check wide' }, calc.clothing, 'Target works at a 7-star Clothing Store (75% less)')),
     h('div', { class: 'yield', role: 'status' }, calc.result, calc.detail),
-    h('p', { class: 'note' }, 'Mug 2.0 take is 5% to 10% of cash on hand, times 1 + 5% per Masterful Looting merit + Plunder. Clothing Store Secret Pockets cuts the take to 25%. Low rolls are more common. If the target was mugged in the last 12 hours, expect less.'));
+    h('p', { class: 'note' }, 'Mug 2.0 take is 5% to 10% of cash on hand, times 1 + 5% per Masterful Looting merit + Plunder. Clothing Store Secret Pockets cuts the take to 25%. Low rolls are more common. If the target was mugged in the last 12 hours, expect less.'),
+    h('h3', null, 'Buy-mug'),
+    h('div', { class: 'grid' },
+      h('label', { class: 'field' }, 'Unit price', calc.buyUnit),
+      h('label', { class: 'field' }, 'Quantity', calc.buyQty),
+      h('label', { class: 'field wide' }, 'Market price each', calc.buyMarket)),
+    h('div', { class: 'yield buy-yield', role: 'status' }, calc.buyResult, calc.buyDetail),
+    h('p', { class: 'note' }, 'Buy-mug assumes you pay the seller, then mug the cash you just handed them. Likely mug is min + 35% of the min-to-max range. Bazaar resale has no fee. Item Market resale keeps 95% after Torn\'s 5% fee.'));
 
   function renderCalc(save) {
     const bonus = {
@@ -2972,6 +3430,51 @@
       ? pct(est.lowRate) + ' to ' + pct(est.highRate) + ' of their cash'
         + (est.lowPerEnergy === null ? '' : ', or ' + Core.formatShort(est.lowPerEnergy) + ' to ' + Core.formatShort(est.highPerEnergy) + ' per energy')
       : 'Enter an amount to see dollars.');
+    renderBuyMug(bonus);
+  }
+
+  function renderBuyMug(bonus) {
+    const unit = Core.parseMoney(calc.buyUnit.value);
+    const qty = Math.max(1, Math.round(Core.clamp(calc.buyQty.value, 1, 1e9, 1)));
+    const market = calc.buyMarket.value.trim() ? Core.parseMoney(calc.buyMarket.value) : 0;
+    if (calc.buyUnit.value.trim() && unit === null) {
+      setText(calc.buyResult, 'Enter a unit price like 1.2m or 1,200,000');
+      setText(calc.buyDetail, '');
+      return;
+    }
+    if (calc.buyMarket.value.trim() && market === null) {
+      setText(calc.buyResult, 'Enter a market price like 1.5m or 1,500,000');
+      setText(calc.buyDetail, '');
+      return;
+    }
+    if (!unit) {
+      setText(calc.buyResult, 'Enter unit price, quantity and market price');
+      setText(calc.buyDetail, 'Shows net cost per item after a likely mug, break-even %, and $ per energy.');
+      return;
+    }
+    const math = Core.buyMugMath({
+      unitPrice: unit, qty, marketPrice: market || 0,
+      merits: bonus.merits, plunder: bonus.plunder, clothing: calc.clothing.checked,
+    });
+    const pct = (r) => (r * 100).toFixed(2).replace(/\.?0+$/, '') + '%';
+    setText(calc.buyResult, Core.formatMoney(math.netUnitLikely) + ' net each after likely mug');
+    setText(calc.buyDetail, 'Spend ' + Core.formatMoney(math.totalSpend)
+      + ', likely mug ' + Core.formatMoney(math.likelyMug)
+      + ' (' + pct(math.likelyPct) + '). Best/worst net '
+      + Core.formatMoney(math.netUnitBest) + ' / ' + Core.formatMoney(math.netUnitWorst)
+      + '. Break-even mug ' + pct(math.breakEvenPct) + ' bazaar, ' + pct(math.breakEvenPctMarket) + ' market. '
+      + 'Bazaar profit ' + Core.formatMoney(math.netProfitBazaar)
+      + ' (' + Core.formatShort(math.profitPerEnergy) + '/e). Market after 5% fee '
+      + Core.formatMoney(math.netProfitMarket) + '.');
+  }
+
+  function fillBuyMug(unit, qty, market) {
+    if (unit) calc.buyUnit.value = String(Math.round(unit));
+    if (qty) calc.buyQty.value = String(qty);
+    if (market) calc.buyMarket.value = String(Math.round(market));
+    renderCalc(false);
+    toggleDrawer(true);
+    showTab('calc');
   }
 
   // ---- log tab --------------------------------------------------------
@@ -2980,10 +3483,14 @@
   const logEnergy = h('input', { type: 'number', inputmode: 'numeric', min: 0, max: 1000, step: 1, value: Core.MUG.energy });
   const logSource = sourceSelect();
   const totals = h('div');
+  const pnlStrip = h('div', { class: 'pnl' });
   const logDays = h('div');
+  const syncMugsButton = h('button', { type: 'button', onclick: () => { retryNow(); syncMyMugs(); } }, 'Sync My Mugs');
   let logShown = 40;
   let logDay = 0;
   panes.log = h('div', null,
+    pnlStrip,
+    h('div', { class: 'bar' }, syncMugsButton),
     h('form', {
       class: 'grid',
       onsubmit: (e) => {
@@ -3018,11 +3525,81 @@
     logAmount.focus();
   }
 
+  function recordMug(input) {
+    const at = Math.floor(Number(input.at) || tornNow());
+    const amount = input.amount == null || input.amount === '' ? 0 : input.amount;
+    const made = Core.makeLogEntry({
+      target: input.targetId ? ((input.name || 'Player') + ' [' + input.targetId + ']') : (input.name || input.target || ''),
+      amount, energy: input.energy != null ? input.energy : Core.MUG.energy, source: input.source || 'Other',
+      attackId: input.attackId,
+    }, at, Date.now().toString(36) + Math.random().toString(36).slice(2, 7));
+    if (made.error) return { ok: false, message: made.error };
+    const log = getLog();
+    if (Core.mugAlreadyLogged(log, { attackId: input.attackId, targetId: made.entry.targetId, amount: made.entry.amount, at })) {
+      if (made.entry.targetId && at && tornNow() - at <= Core.PROT_SEC) markMugged(made.entry.targetId, at);
+      return { ok: true, duplicate: true, entry: made.entry };
+    }
+    if (log.length >= Core.LIMITS.maxLog) return { ok: false, message: 'The log is full at ' + Core.LIMITS.maxLog + ' mugs. Delete some old ones first.' };
+    if (!store.set('log', [made.entry].concat(log))) return { ok: false, message: 'This device would not save the mug. Its storage may be full.' };
+    if (made.entry.targetId) markMugged(made.entry.targetId, made.entry.at);
+    return { ok: true, duplicate: false, entry: made.entry };
+  }
+
+  async function syncMyMugs() {
+    if (!apiKey()) { say('Save an API key in Settings first.', true); return; }
+    say('Reading your recent outgoing mugs...');
+    try {
+      const data = await callTorn('/user/attacks?filters=outgoing&limit=50', {
+        soft: true,
+        softMessage: 'Sync My Mugs needs a Limited API key that can read attacks.',
+      });
+      let myId = '';
+      try {
+        const me = await callTorn('/user/profile?striptags=true', { soft: true });
+        myId = me && me.profile && me.profile.id ? String(me.profile.id) : '';
+      } catch (e) { /* outgoing filter is enough */ }
+      const mugs = Core.outgoingMugs(data, myId);
+      if (!mugs.length) { say('No recent outgoing mugs found.'); return; }
+      let added = 0;
+      let skipped = 0;
+      const now = tornNow();
+      mugs.forEach((m) => {
+        const result = recordMug({
+          targetId: m.targetId, name: m.name, amount: m.amount == null ? 0 : m.amount,
+          at: m.at || now, attackId: m.attackId, source: 'Other',
+        });
+        if (result.ok && !result.duplicate) added++;
+        else skipped++;
+        if (m.targetId && m.at && now - m.at <= Core.PROT_SEC) markMugged(m.targetId, m.at);
+      });
+      say(added
+        ? 'Synced ' + added + ' mug' + (added === 1 ? '' : 's') + ' into the log.'
+          + (skipped ? ' ' + skipped + ' already logged.' : '')
+        : 'Those mugs are already in the log.');
+      renderLog();
+      renderTargets();
+      renderRadar();
+    } catch (e) {
+      say(e instanceof ApiProblem ? e.message : 'Could not sync mugs.', true);
+    }
+  }
+
   function renderLog() {
     const log = getLog();
     const now = tornNow();
     const s = Core.summarize(log, now);
+    const a = Core.logAnalytics(log);
     logDay = Core.dayStart(now);
+    const cell = (label, value) => h('div', null, h('small', null, label), h('strong', null, value));
+    pnlStrip.replaceChildren(
+      cell('Total mugs', String(a.totalMugs)),
+      cell('Total cash', Core.formatMoney(a.totalCash)),
+      cell('Average mug', Core.formatMoney(a.averageMug)),
+      cell('Biggest mug', Core.formatMoney(a.biggestMug)),
+      cell('Est. $ / energy', a.perEnergy === null ? '-' : Core.formatShort(a.perEnergy)),
+      cell('Top targets', a.topTargets.length
+        ? a.topTargets.map((t) => (t.name || 'Unknown') + ' ' + Core.formatShort(t.amount)).join(', ')
+        : '-'));
     const line = (label, t) => h('tr', null, h('td', null, label), h('td', null, String(t.count)),
       h('td', null, Core.formatShort(t.amount)), h('td', null, t.perEnergy === null ? '-' : Core.formatShort(t.perEnergy)));
     totals.replaceChildren(h('table', null,
@@ -3075,6 +3652,28 @@
       renderRadar();
     },
   });
+  const settingsSkipFaction = h('input', {
+    type: 'text', inputmode: 'numeric', autocomplete: 'off', placeholder: '14821, or blank to disable',
+    onchange: () => {
+      const raw = settingsSkipFaction.value.trim();
+      const v = raw ? Core.parseSkipFaction(raw) : '';
+      if (raw && !v) { say('Enter a faction ID, or leave it blank to disable.', true); return; }
+      setSetting('skipFactionId', v, v ? 'Radar skips faction ' + v + '.' : 'Radar no longer skips a faction.');
+      settingsSkipFaction.value = v;
+      renderRadar();
+      renderPeople();
+    },
+  });
+  const clearRejectsButton = h('button', {
+    type: 'button',
+    onclick: () => {
+      clearBlacklistAndRejects();
+      say('Cleared the blacklist and 24-hour Radar rejects.');
+      renderSettings();
+      renderRadar();
+      renderPeople();
+    },
+  }, 'Clear Blacklist / Rejects');
   const checkSetting = (name, label, after) => {
     const box = h('input', { type: 'checkbox', onchange: () => { setSetting(name, box.checked); renderSettings(); if (after) after(); } });
     return { box, node: h('label', { class: 'check' }, box, label), name };
@@ -3123,7 +3722,7 @@
       term('Data sharing', 'Nobody'),
       term('Purpose of use', 'Competitive advantage: status and hospital timers of players you add, plus Radar sale and trader alerts'),
       term('Key storage and sharing', 'Stored on this device, sent to api.torn.com and, when Torn Exchange Radar is on, to tornexchange.com'),
-      term('Key access level', 'Public: profile, job, timestamp. Limited: Import Muggers reads your attacks'))),
+      term('Key access level', 'Public: profile, job, faction, timestamp. Limited: Import Muggers and Sync My Mugs read your attacks'))),
     h('form', {
       class: 'grid',
       onsubmit: (e) => {
@@ -3142,8 +3741,11 @@
     ffKeyState,
     h('label', { class: 'check' }, settingsHideClothing, 'Hide Clothing Store'),
     h('label', { class: 'field' }, 'Max Fair Fight (0 = off)', settingsMaxFF),
+    h('label', { class: 'field' }, 'Skip Faction ID (blank = off)', settingsSkipFaction),
+    clearRejectsButton,
     h('button', { type: 'button', onclick: () => { retryNow(); importMuggers(); } }, 'Import Muggers'),
-    h('p', { class: 'note' }, 'FFScouter is optional. The key is stored on this device and sent only to ffscouter.com. Import Muggers needs a Limited Torn key.'),
+    h('button', { type: 'button', onclick: () => { retryNow(); syncMyMugs(); } }, 'Sync My Mugs'),
+    h('p', { class: 'note' }, 'FFScouter is optional. The key is stored on this device and sent only to ffscouter.com. Import Muggers and Sync My Mugs need a Limited Torn key. Skip Faction ID defaults to 14821 (Grassy Knoll). Radar remembers Clothing Store, over-cap and blacklisted players for 24 hours.'),
     h('h3', null, 'Alerts'), soundCheck.node, activityCheck.node,
     h('button', {
       type: 'button',
@@ -3165,6 +3767,8 @@
     if (shadow.activeElement !== thresholdInput) thresholdInput.value = Core.formatMoney(s.threshold);
     settingsHideClothing.checked = s.hideClothing !== false;
     if (shadow.activeElement !== settingsMaxFF) settingsMaxFF.value = String(Core.clamp(s.maxFF, 0, 10, 0));
+    if (shadow.activeElement !== settingsSkipFaction) settingsSkipFaction.value = skipFactionId();
+    clearRejectsButton.disabled = !getBlacklist().length && !Object.keys(getRejects()).length;
     const own = !!store.get('key', '');
     forgetKey.disabled = !own;
     forgetFfKey.disabled = !ffKey();
@@ -3194,8 +3798,9 @@
   .mugdesk-strip { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; flex: 0 0 100%; grid-column: 1 / -1; box-sizing: border-box;
     padding: 2px 8px; font: 13px/1.3 system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; color: #b3c2cb; background: #22303b; }
   .mugdesk-strip.mugdesk-high { color: #2b2005; background: #e9b949; font-weight: 650; }
-  .mugdesk-strip button { font: inherit; min-height: 36px; padding: 0 10px; margin: 0 0 0 auto; border: 1px solid currentColor; border-radius: 6px;
+  .mugdesk-strip button { font: inherit; min-height: 36px; padding: 0 10px; margin: 0 0 0 6px; border: 1px solid currentColor; border-radius: 6px;
     background: transparent; color: inherit; cursor: pointer; touch-action: manipulation; white-space: nowrap; }
+  .mugdesk-strip span { flex: 1 1 auto; min-width: 0; }
   .mugdesk-strip button:disabled { opacity: .7; cursor: default; }
   .mugdesk-strip button:focus-visible { outline: 2px solid #f0f4f5; outline-offset: 1px; }
   [data-mugdesk-high] { outline: 2px solid #e9b949 !important; outline-offset: -2px; }`;
@@ -3270,19 +3875,27 @@
         if (noRoom.has(row)) market.tight++;
       }
       if (row.hasAttribute('data-mugdesk-high') !== high) row.toggleAttribute('data-mugdesk-high', high);
-      if (!listing || noRoom.has(row) || !(high || (s.watchAll && listing.sellerId))) { if (strip) strip.remove(); return; }
+      if (!listing || noRoom.has(row)) { if (strip) strip.remove(); return; }
       if (!strip) {
         strip = h('div', { class: 'mugdesk-strip' }, h('span'),
-          h('button', { type: 'button', onclick: (e) => { e.preventDefault(); e.stopPropagation(); watchSeller(row); } }));
+          h('button', { type: 'button', class: 'mugdesk-math', onclick: (e) => { e.preventDefault(); e.stopPropagation(); inspectListing(row); } }, 'Mug math'),
+          h('button', { type: 'button', class: 'mugdesk-watch', onclick: (e) => { e.preventDefault(); e.stopPropagation(); watchSeller(row); } }));
         row.append(strip);
         added.push([row, strip]);
       }
       strip.classList.toggle('mugdesk-high', high);
-      const text = high
-        ? Core.formatShort(listing.total) + (listing.qty > 1 ? ' for ' + listing.qty.toLocaleString('en-US') : '') + (listing.sellerId ? '' : ', anonymous seller')
+      const settingsNow = getSettings();
+      const math = listing ? Core.buyMugMath({
+        unitPrice: listing.unit, qty: listing.qty, marketPrice: listing.unit,
+        merits: settingsNow.merits, plunder: settingsNow.plunder, clothing: false,
+      }) : null;
+      const text = listing
+        ? (high ? Core.formatShort(listing.total) + (listing.qty > 1 ? ' for ' + listing.qty.toLocaleString('en-US') : '') : '')
+          + (math ? (high ? ' · ' : '') + 'net ' + Core.formatShort(math.netUnitLikely) + '/ea after mug' : '')
+          + (listing.sellerId || !high ? '' : ', anonymous seller')
         : '';
       setText(strip.firstElementChild, text);
-      const button = strip.lastElementChild;
+      const button = strip.querySelector('.mugdesk-watch') || strip.lastElementChild;
       const isWatched = watched.has(listing.sellerId);
       button.style.display = listing.sellerId ? '' : 'none';
       button.disabled = isWatched;
@@ -3301,6 +3914,18 @@
     });
   }
 
+  function inspectListing(row) {
+    const listing = readListing(row);
+    if (!listing) return;
+    fillBuyMug(listing.unit, listing.qty, listing.unit);
+    const math = Core.buyMugMath({
+      unitPrice: listing.unit, qty: listing.qty, marketPrice: listing.unit,
+      merits: getSettings().merits, plunder: getSettings().plunder, clothing: false,
+    });
+    say('Net ' + Core.formatMoney(math.netUnitLikely) + ' each after likely mug. Break-even '
+      + (math.breakEvenPct * 100).toFixed(1) + '%. ' + Core.formatShort(math.profitPerEnergy) + '/e at this price.');
+  }
+
   // Torn reuses rows as listings change, so the seller is read again at the moment you tap.
   function watchSeller(row) {
     const listing = readListing(row);
@@ -3314,8 +3939,47 @@
     renderPill();
   }
 
+  const attackWatch = { observer: null, timer: 0, lastKey: '' };
+
+  function captureAttackMug() {
+    if (!onAttackPage || document.hidden) return;
+    const nodes = document.querySelectorAll('[class*="result"], [class*="message"], [class*="outcome"], #attack-log, .attacking');
+    let parsed = null;
+    for (let i = 0; i < nodes.length && !parsed; i++) {
+      if (nodes[i].closest && nodes[i].closest('#mugdesk-host')) continue;
+      parsed = Core.parseMugMessage(nodes[i].textContent);
+    }
+    if (!parsed) parsed = Core.parseMugMessage(document.body ? document.body.textContent : '');
+    if (!parsed) return;
+    const targetId = Core.parseTargetId(window.location.href) || parsed.targetId;
+    if (!targetId) return;
+    const key = targetId + ':' + parsed.amount;
+    if (attackWatch.lastKey === key) return;
+    const result = recordMug({
+      targetId, name: parsed.name, amount: parsed.amount, at: Math.floor(tornNow()), source: 'Other',
+    });
+    if (!result.ok) return;
+    attackWatch.lastKey = key;
+    markMugged(targetId, tornNow());
+    if (!result.duplicate) say('Logged ' + Core.formatMoney(parsed.amount) + ' from the attack result.');
+    renderLog();
+    renderTargets();
+    renderRadar();
+  }
+
+  function startAttackWatch() {
+    if (!onAttackPage) return;
+    captureAttackMug();
+    if (attackWatch.observer) attackWatch.observer.disconnect();
+    attackWatch.observer = new MutationObserver(() => {
+      clearTimeout(attackWatch.timer);
+      attackWatch.timer = setTimeout(captureAttackMug, 250);
+    });
+    attackWatch.observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+  }
+
   function marketReport() {
-    if (!onMarketPage) return 'Open the Item Market to see listings marked up.';
+    if (!onMarketPage && !onBazaarPage) return 'Open the Item Market to see listings marked up.';
     if (!getSettings().market) return 'Item Market markup is off.';
     if (!market.rows) return 'No listings found on this page yet. Open an item to see its sellers.';
     return 'On this page: ' + market.rows + ' listings read, ' + market.high + ' highlighted, ' + market.hidden + ' from anonymous sellers.'
@@ -3325,7 +3989,7 @@
   function refreshMarket() {
     clearTimeout(marketTimer);
     marketTimer = 0;
-    if (!onMarketPage || document.hidden) return;
+    if ((!onMarketPage && !onBazaarPage) || document.hidden) return;
     if (observer) observer.disconnect();
     markUpMarket();
     if (getSettings().market) {
@@ -3345,7 +4009,7 @@
   // =====================================================================
   body.append(...TABS.map(([id]) => panes[id]));
   document.body.append(host);
-  if (onMarketPage) document.head.append(h('style', null, MARKET_CSS));
+  if (onMarketPage || onBazaarPage) document.head.append(h('style', null, MARKET_CSS));
   if (onRrPage) document.head.append(h('style', null, RR_CSS));
   placePill();
   const saved = getSettings();
@@ -3354,6 +4018,8 @@
   renderPill();
   refreshMarket();
   startRrWatch();
+  startAttackWatch();
+  scanPeople();
   queueFfLookup();
 
   fitScreen();
@@ -3369,6 +4035,8 @@
     tick();
     refreshMarket();
     startRrWatch();
+    startAttackWatch();
+    scanPeople();
     if (!drawer.hidden && currentTab === 'log') renderLog();
   });
   function tick() {
@@ -3379,11 +4047,13 @@
     autoCheck();
     radarTick();
     if (onRrPage) scanRr();
+    if (onPeoplePage) scanPeople();
+    if (onAttackPage) captureAttackMug();
     tickAlerts();
     renderPill();
     renderTargets();
     if (!drawer.hidden && currentTab === 'radar') renderRadar();
-    if (!drawer.hidden && currentTab === 'targets') renderRr();
+    if (!drawer.hidden && currentTab === 'targets') { renderRr(); renderPeople(); }
     if (!drawer.hidden && currentTab === 'log' && logDay !== Core.dayStart(tornNow())) renderLog();
   }
   if (store.full) say(FULL_MESSAGE, true);
