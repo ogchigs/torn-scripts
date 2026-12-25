@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Mug Desk
 // @namespace    mug-desk
-// @version      1.3.0
+// @version      1.4.0
 // @description  Personal mugging helper for Torn: a small target watchlist with hospital countdowns, an Item Market highlighter, a mug yield calculator and a profit log. Uses only your own API key. Never attacks or clicks for you.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/ogchigs/torn-scripts/main/mug-desk.user.js
@@ -17,13 +17,16 @@
 // @connect      weav3r.dev
 // @connect      tornexchange.com
 // @connect      ffscouter.com
+// @connect      mug-radar-worker.grassyknoll.workers.dev
+// @connect      workers.dev
 // ==/UserScript==
 
 // Compliance notes
 //   * Talks to api.torn.com, read-only, with your own key. Radar may also read public Weav3r bazaar
 //     listings (no key) and Torn Exchange active traders (your key). Optional FFScouter lookups use
-//     a key you save here and never log it. No request is ever made to a Torn game page, and nothing
-//     is read from Torn's live data feeds.
+//     a key you save here and never log it. The 24/7 Worker feed is optional and uses the Worker URL
+//     and token you save here. No request is ever made to a Torn game page, and nothing is read from
+//     Torn's live data feeds.
 //   * Endpoints: /v2/user/{id}/profile and /v2/user/{id}/job for players you added or Radar found,
 //     /v2/user/{id}/faction when Skip Faction ID is set and the profile did not include a faction,
 //     /v2/user/timestamp for the clock, /v2/user/attacks when you tap Import Muggers or Sync My Mugs.
@@ -35,7 +38,8 @@
 //     User List, Travel and Abroad pages the script only reads player links already on screen.
 //     On the attack page it only reads the result text already shown after a mug.
 //   * Attack and Profile are ordinary links that you tap. Nothing is clicked or submitted for you.
-//   * Everything is stored on this device. This script shares nothing with any other tool.
+//   * Targets, settings and the mug log stay on this device. If you save a Worker token, Ignore and
+//     auto-logged mugs are posted to that Worker so Discord can skip the same player.
 //   * It has not been reviewed or approved by Torn staff.
 
 (function () {
@@ -45,7 +49,7 @@
   // CORE: pure logic, no browser access (tested in Node)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.3.0';
+    const VERSION = '1.4.0';
     const LIMITS = {
       callsPerMinute: 40,
       windowMs: 60000,
@@ -1140,6 +1144,7 @@
         traders: Array.isArray(src.traders) ? src.traders.map(parseTargetId).filter(Boolean) : null,
         feed: (Array.isArray(src.feed) ? src.feed : []).map(compactFeedRow).filter(Boolean).slice(0, RADAR.persistFeed),
         cooldown,
+        seenWorkerIds: compactSeenWorkerIds(src.seenWorkerIds),
         savedAt: Number(now) || Number(src.savedAt) || 0,
       };
     }
@@ -1147,7 +1152,7 @@
     function hydrateRadarState(blob, now) {
       const empty = {
         snapshots: {}, ready: {}, itemIndex: 0, traders: null, feed: [], cooldown: {},
-        savedAt: 0, stale: true,
+        seenWorkerIds: [], savedAt: 0, stale: true,
       };
       if (!blob || typeof blob !== 'object') return empty;
       const savedAt = Number(blob.savedAt) || 0;
@@ -1181,9 +1186,112 @@
         traders: Array.isArray(blob.traders) ? blob.traders.map(parseTargetId).filter(Boolean) : null,
         feed: (Array.isArray(blob.feed) ? blob.feed : []).map(expandFeedRow).filter(Boolean).slice(0, RADAR.persistFeed),
         cooldown,
+        seenWorkerIds: compactSeenWorkerIds(blob.seenWorkerIds),
         savedAt,
         stale,
       };
+    }
+
+    function compactSeenWorkerIds(list) {
+      const seen = new Set();
+      const out = [];
+      (Array.isArray(list) ? list : []).forEach((raw) => {
+        const id = cleanText(raw, 40);
+        if (!id || seen.has(id)) return;
+        seen.add(id);
+        out.push(id);
+      });
+      return out.slice(0, 80);
+    }
+
+    function workerPingKey(row) {
+      if (!row || typeof row !== 'object') return '';
+      if (row.workerAlertId) return cleanText(row.workerAlertId, 40);
+      if (row.alertId) return cleanText(row.alertId, 40);
+      const rawId = row.id != null ? String(row.id) : '';
+      if (rawId.indexOf(':') !== -1) return cleanText(rawId, 40);
+      const playerId = parseTargetId(row.playerId != null ? row.playerId : row.id);
+      const createdAt = Number(row.createdAt != null ? row.createdAt : row.detectedAt) || 0;
+      return playerId ? playerId + ':' + createdAt : '';
+    }
+
+    function activityFromStatusDesc(status, statusDesc) {
+      if (status !== 'Okay') return '';
+      const text = String(statusDesc || '');
+      if (/\bOffline\b/.test(text)) return 'Offline';
+      if (/\bIdle\b/.test(text)) return 'Idle';
+      if (/\bOnline\b/.test(text)) return 'Online';
+      return '';
+    }
+
+    // Convert Worker /feed alerts into Radar rows, dropping blacklist, own-faction, and 12h mug-prot targets.
+    function normalizeWorkerAlerts(payload, opts) {
+      const options = opts || {};
+      const now = Number(options.now) || 0;
+      const src = payload && typeof payload === 'object' ? payload : {};
+      const list = Array.isArray(src.alerts) ? src.alerts : Array.isArray(payload) ? payload : [];
+      const prot = options.prot && typeof options.prot === 'object' ? options.prot : {};
+      const seen = new Set();
+      const out = [];
+      list.forEach((raw) => {
+        if (!raw || typeof raw !== 'object') return;
+        const id = parseTargetId(raw.playerId != null ? raw.playerId : raw.id);
+        if (!id || seen.has(id)) return;
+        if (isBlacklisted(options.blacklist, id)) return;
+        if (isOwnFaction(raw.factionId || options.factionId, options.skipFactionId)) return;
+        const muggedAt = Number(prot[id]) || 0;
+        if (muggedAt && mugProtection(muggedAt, now).active) return;
+        seen.add(id);
+        const name = cleanText(raw.name, 40) || ('Player ' + id);
+        const status = cleanText(raw.status, 20);
+        const createdAt = Number(raw.createdAt) || now;
+        const saleValue = Number(raw.saleValue) || 0;
+        const trigger = cleanText(raw.trigger, 120) || 'Radar hit';
+        const mugMin = Number(raw.mugMin);
+        const mugMax = Number(raw.mugMax);
+        const levelN = Number(raw.level);
+        out.push({
+          id,
+          name,
+          saleValue,
+          summary: trigger,
+          source: '24/7 Worker',
+          detectedAt: createdAt,
+          alerted: false,
+          workerAlertId: workerPingKey(raw) || (id + ':' + createdAt),
+          score: Math.max(0, Math.min(100, Math.round(Number(raw.score) || 0))),
+          fairFight: parseFfNumber(raw.fairFight),
+          bsHuman: cleanText(raw.bsHuman, 24),
+          mugMin: Number.isFinite(mugMin) ? mugMin : 0,
+          mugMax: Number.isFinite(mugMax) ? mugMax : 0,
+          clothing: !!raw.clothing,
+          snap: {
+            id,
+            name,
+            level: Number.isFinite(levelN) ? levelN : null,
+            state: status,
+            activity: activityFromStatusDesc(status, raw.statusDesc),
+            until: 0,
+            clothing: !!raw.clothing,
+            factionId: parseTargetId(raw.factionId) || '',
+            fetchedAt: createdAt,
+          },
+        });
+      });
+      return out;
+    }
+
+    function newWorkerPings(alerts, seenIds) {
+      const seen = new Set(compactSeenWorkerIds(Array.isArray(seenIds) ? seenIds : Object.keys(seenIds || {}).filter((k) => seenIds[k])));
+      const fresh = new Set();
+      const out = [];
+      (Array.isArray(alerts) ? alerts : []).forEach((row) => {
+        const key = workerPingKey(row);
+        if (!key || seen.has(key) || fresh.has(key)) return;
+        fresh.add(key);
+        out.push(row);
+      });
+      return out;
     }
 
     function hotListings(snap, options) {
@@ -1332,6 +1440,7 @@
       logAnalytics, pruneRejects, isRejected, rememberReject, normalizeBlacklist, isBlacklisted,
       isOwnFaction, radarSkipReason, radarRejectReason, isPeoplePage, sortPeopleByFf,
       REJECT_TTL, DEFAULT_SKIP_FACTION, MARKET_FEE, LIKELY_WEIGHT,
+      normalizeWorkerAlerts, newWorkerPings, compactSeenWorkerIds, workerPingKey,
     };
   })();
 
@@ -1424,6 +1533,10 @@
     radarMinSale: Core.RADAR.minSale, radarMaxLevel: 0,
     radarItems: Core.RADAR.defaultItems.join(', '), radarPollSec: Core.RADAR.weav3rSec,
     hideClothing: true, maxFF: 0, skipFactionId: Core.DEFAULT_SKIP_FACTION,
+    useWorkerFeed: true,
+    workerFeedUrl: 'https://mug-radar-worker.grassyknoll.workers.dev/feed',
+    workerToken: '',
+    workerPollSec: 12,
   };
   const asList = (v) => (Array.isArray(v) ? v : []);
   const asMap = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
@@ -1832,6 +1945,12 @@
     failures: 0,
     note: '',
     scanning: false,
+    seenWorkerIds: [],
+    lastWorkerPoll: 0,
+    lastWorkerSync: 0,
+    workerAlertCount: 0,
+    workerNote: '',
+    workerBusy: false,
   };
   const itemCatalog = { items: Core.fallbackItemCatalog(), savedAt: 0, loading: false, query: '' };
 
@@ -1847,6 +1966,7 @@
     radar.traders = hydrated.traders;
     radar.feed = hydrated.feed;
     radar.cooldown = hydrated.cooldown;
+    radar.seenWorkerIds = hydrated.seenWorkerIds || [];
     radar.pending = radar.feed.filter((c) => !c.snap || Math.abs(tornNow() - (c.snap.fetchedAt || 0)) >= Core.LIMITS.freshSec).map((c) => c.id);
     if (hydrated.stale && hydrated.savedAt) radar.note = 'Radar baseline expired after 15 minutes. The next scan starts a fresh one.';
     else if (radar.feed.length) radar.note = 'Radar restored ' + radar.feed.length + ' recent hit' + (radar.feed.length === 1 ? '' : 's') + ' from this device.';
@@ -2211,6 +2331,129 @@
     if (s.exchange && localSec() - radar.lastExchange >= Core.RADAR.exchangeSec) pollExchange(false);
     if (!drawer.hidden && currentTab === 'radar') renderRadar();
     queueFfLookup();
+  }
+
+  function workerSettings() {
+    const s = getSettings();
+    return {
+      on: s.useWorkerFeed !== false,
+      url: String(s.workerFeedUrl || '').trim(),
+      token: typeof s.workerToken === 'string' ? s.workerToken.trim() : '',
+      pollSec: Core.clamp(s.workerPollSec, 6, 60, 12),
+    };
+  }
+
+  function workerSyncUrl(feedUrl) {
+    return String(feedUrl || '').replace(/\/feed(\?.*)?$/, '/sync');
+  }
+
+  function workerHeaders(token, jsonBody) {
+    const headers = { Accept: 'application/json' };
+    if (jsonBody) headers['Content-Type'] = 'application/json';
+    if (token) headers.Authorization = 'Bearer ' + token;
+    return headers;
+  }
+
+  function workerRequest(method, url, headers, body) {
+    const timeout = 15000;
+    if (gmRequest) {
+      return new Promise((resolve, reject) => {
+        gmRequest({
+          method, url, headers, data: body, timeout, anonymous: true,
+          onload: (r) => resolve({ status: Number(r.status) || 0, text: r.responseText }),
+          onerror: () => reject(new Error('network')),
+          ontimeout: () => reject(new Error('timeout')),
+          onabort: () => reject(new Error('network')),
+        });
+      });
+    }
+    if (method === 'GET') return httpGet(url, headers);
+    return window.fetch(url, {
+      method, headers, body, credentials: 'omit', referrerPolicy: 'no-referrer',
+    }).then((r) => r.text().then((text) => ({ status: r.status, text })));
+  }
+
+  function postWorkerSync(payload) {
+    const s = workerSettings();
+    if (!s.token || !s.url) return;
+    const url = workerSyncUrl(s.url);
+    if (!url || url === s.url) return;
+    workerRequest('POST', url, workerHeaders(s.token, true), JSON.stringify(payload || {})).catch(() => {});
+  }
+
+  function pingWorkerAlert(row) {
+    const bits = [row.name + ' [' + row.id + ']', 'Score ' + (Number(row.score) || 0)];
+    if (row.fairFight != null) bits.push('FF ' + Number(row.fairFight).toFixed(2));
+    if (row.mugMin || row.mugMax) bits.push('Mug ' + Core.formatMoney(row.mugMin) + ' – ' + Core.formatMoney(row.mugMax));
+    if (row.summary) bits.push(row.summary);
+    const alert = addAlert(row.id, bits.join(' · '), 0);
+    alert.radar = true;
+    const feedRow = radar.feed.find((c) => c.id === row.id);
+    if (feedRow) feedRow.alerted = true;
+  }
+
+  function mergeWorkerAlerts(rows) {
+    (Array.isArray(rows) ? rows : []).forEach((row) => {
+      if (!row || !row.id) return;
+      if (radarSkipNow(row.id, row.snap && row.snap.factionId)) return;
+      const prev = radar.feed.find((c) => c.id === row.id);
+      const next = Object.assign({}, prev || {}, row, {
+        snap: (prev && prev.snap && prev.snap.fetchedAt > (row.snap && row.snap.fetchedAt || 0)) ? prev.snap : (row.snap || (prev && prev.snap) || null),
+        alerted: !!(prev && prev.alerted),
+        source: '24/7 Worker',
+      });
+      radar.feed = [next].concat(radar.feed.filter((c) => c.id !== row.id)).slice(0, 40);
+      if (!next.snap || !next.snap.state) {
+        if (!radar.pending.includes(row.id)) radar.pending.push(row.id);
+      }
+    });
+  }
+
+  async function pollWorkerFeed(force) {
+    const s = workerSettings();
+    if (!s.on || !s.url || radar.workerBusy || document.hidden) return;
+    const now = localSec();
+    if (!force && now - radar.lastWorkerPoll < s.pollSec) return;
+    radar.workerBusy = true;
+    radar.lastWorkerPoll = now;
+    try {
+      const res = await workerRequest('GET', s.url, workerHeaders(s.token, false));
+      let data = null;
+      try { data = JSON.parse(res.text); } catch (e) { data = null; }
+      if (!data || res.status >= 400 || data.ok === false) {
+        radar.workerNote = res.status === 401 || res.status === 403
+          ? 'Worker feed refused the token. Check the Worker token in Settings.'
+          : 'Could not read the 24/7 Worker feed.';
+        return;
+      }
+      const rows = Core.normalizeWorkerAlerts(data, {
+        blacklist: getBlacklist(),
+        skipFactionId: skipFactionId(),
+        prot: getProt(),
+        now: tornNow(),
+      });
+      radar.workerAlertCount = Array.isArray(data.alerts) ? data.alerts.length : rows.length;
+      radar.lastWorkerSync = tornNow();
+      radar.workerNote = '';
+      mergeWorkerAlerts(rows);
+      const fresh = Core.newWorkerPings(rows, radar.seenWorkerIds);
+      fresh.forEach((row) => {
+        pingWorkerAlert(row);
+        radar.seenWorkerIds = Core.compactSeenWorkerIds([row.workerAlertId].concat(radar.seenWorkerIds));
+      });
+      persistRadar();
+      drainRadarChecks();
+      renderRadar();
+      if (!drawer.hidden && currentTab === 'settings') renderSettings();
+    } catch (e) {
+      radar.workerNote = 'Could not reach the 24/7 Worker feed.';
+    } finally {
+      radar.workerBusy = false;
+    }
+  }
+
+  function workerFeedTick() {
+    pollWorkerFeed(false);
   }
 
   // =====================================================================
@@ -3132,6 +3375,7 @@
 
   function ignoreRadar(id) {
     if (!addBlacklist(id)) return;
+    postWorkerSync({ ignoreId: id });
     say('Ignored player ' + id + '. Radar will skip them.');
     renderRadar();
     renderPeople();
@@ -3209,6 +3453,7 @@
     if (tier) flags.push(h('span', { class: 'flag ' + tier }, 'FF ' + Number(fair).toFixed(2)));
     if (human) flags.push(h('span', { class: 'flag' }, human));
     if ((snap && snap.clothing) || (extra && extra.clothing)) flags.push(h('span', { class: 'flag clothing' }, 'CLOTHING (-75%)'));
+    if (extra && extra.source === '24/7 Worker') flags.push(h('span', { class: 'flag' }, '24/7 Worker'));
     const prot = extra && extra.protection ? extra.protection : protectionOf(id, now);
     if (prot && prot.active) flags.push(h('span', { class: 'flag prot' }, Core.formatProtBadge(prot)));
     node.replaceChildren(...flags);
@@ -3697,6 +3942,31 @@
     },
   });
   const marketState = h('p', { class: 'note' });
+  const workerFeedOn = h('input', { type: 'checkbox', onchange: () => {
+    setSetting('useWorkerFeed', workerFeedOn.checked, workerFeedOn.checked ? '24/7 Worker feed is on while Torn is open.' : '24/7 Worker feed is off.');
+    if (workerFeedOn.checked) pollWorkerFeed(true);
+    renderSettings();
+  } });
+  const workerFeedUrl = h('input', {
+    type: 'url', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false',
+    onchange: () => {
+      const v = workerFeedUrl.value.trim();
+      setSetting('workerFeedUrl', v, v ? 'Worker feed URL saved.' : 'Worker feed URL cleared.');
+      workerFeedUrl.value = getSettings().workerFeedUrl || '';
+      if (getSettings().useWorkerFeed !== false) pollWorkerFeed(true);
+      renderSettings();
+    },
+  });
+  const workerToken = h('input', {
+    type: 'password', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false',
+    onchange: () => {
+      const v = workerToken.value.trim();
+      setSetting('workerToken', v, v ? 'Worker token saved on this device.' : 'Worker token cleared.');
+      workerToken.value = '';
+      renderSettings();
+    },
+  });
+  const workerFeedState = h('p', { class: 'note', role: 'status' });
   const term = (a, b) => h('tr', null, h('th', null, a), h('td', null, b));
   panes.settings = h('div', null,
     h('form', {
@@ -3719,7 +3989,7 @@
     keyState, pdaKeyReady ? pdaCheck.node : null,
     h('table', { class: 'terms' }, h('tbody', null,
       term('Data storage', 'Only on this device, until you delete it'),
-      term('Data sharing', 'Nobody'),
+      term('Data sharing', 'Nobody, unless you save a Worker token. Then Ignore and mug IDs go to that Worker only'),
       term('Purpose of use', 'Competitive advantage: status and hospital timers of players you add, plus Radar sale and trader alerts'),
       term('Key storage and sharing', 'Stored on this device, sent to api.torn.com and, when Torn Exchange Radar is on, to tornexchange.com'),
       term('Key access level', 'Public: profile, job, faction, timestamp. Limited: Import Muggers and Sync My Mugs read your attacks'))),
@@ -3746,6 +4016,12 @@
     h('button', { type: 'button', onclick: () => { retryNow(); importMuggers(); } }, 'Import Muggers'),
     h('button', { type: 'button', onclick: () => { retryNow(); syncMyMugs(); } }, 'Sync My Mugs'),
     h('p', { class: 'note' }, 'FFScouter is optional. The key is stored on this device and sent only to ffscouter.com. Import Muggers and Sync My Mugs need a Limited Torn key. Skip Faction ID defaults to 14821 (Grassy Knoll). Radar remembers Clothing Store, over-cap and blacklisted players for 24 hours.'),
+    h('h3', null, '24/7 Worker'),
+    h('label', { class: 'check' }, workerFeedOn, 'Use 24/7 Worker feed'),
+    h('label', { class: 'field wide' }, 'Worker feed URL', workerFeedUrl),
+    h('label', { class: 'field wide' }, 'Worker token (optional)', workerToken),
+    workerFeedState,
+    h('p', { class: 'note' }, 'While Torn is open, Mug Desk polls the Worker for Discord alerts and shows in-game pings. Save the Worker token to protect the feed and to tell Discord when you Ignore or mug someone.'),
     h('h3', null, 'Alerts'), soundCheck.node, activityCheck.node,
     h('button', {
       type: 'button',
@@ -3768,6 +4044,15 @@
     settingsHideClothing.checked = s.hideClothing !== false;
     if (shadow.activeElement !== settingsMaxFF) settingsMaxFF.value = String(Core.clamp(s.maxFF, 0, 10, 0));
     if (shadow.activeElement !== settingsSkipFaction) settingsSkipFaction.value = skipFactionId();
+    workerFeedOn.checked = s.useWorkerFeed !== false;
+    if (shadow.activeElement !== workerFeedUrl) workerFeedUrl.value = s.workerFeedUrl || '';
+    if (shadow.activeElement !== workerToken) workerToken.placeholder = s.workerToken ? 'Token saved on this device' : 'Optional Bearer token';
+    const workerWhen = radar.lastWorkerSync ? Core.formatAgo(Math.max(0, tornNow() - radar.lastWorkerSync)) : '';
+    setText(workerFeedState, radar.workerNote
+      || (s.useWorkerFeed === false ? 'Worker feed is off.'
+        : radar.lastWorkerSync
+          ? 'Last Worker sync ' + workerWhen + ', ' + radar.workerAlertCount + ' alert' + (radar.workerAlertCount === 1 ? '' : 's') + '.'
+          : 'Worker feed has not synced yet.'));
     clearRejectsButton.disabled = !getBlacklist().length && !Object.keys(getRejects()).length;
     const own = !!store.get('key', '');
     forgetKey.disabled = !own;
@@ -3961,6 +4246,7 @@
     if (!result.ok) return;
     attackWatch.lastKey = key;
     markMugged(targetId, tornNow());
+    postWorkerSync({ muggedId: targetId, muggedAt: Math.floor(tornNow()) });
     if (!result.duplicate) say('Logged ' + Core.formatMoney(parsed.amount) + ' from the attack result.');
     renderLog();
     renderTargets();
@@ -4046,6 +4332,7 @@
     if (document.hidden) return;
     autoCheck();
     radarTick();
+    workerFeedTick();
     if (onRrPage) scanRr();
     if (onPeoplePage) scanPeople();
     if (onAttackPage) captureAttackMug();
@@ -4053,6 +4340,7 @@
     renderPill();
     renderTargets();
     if (!drawer.hidden && currentTab === 'radar') renderRadar();
+    if (!drawer.hidden && currentTab === 'settings') renderSettings();
     if (!drawer.hidden && currentTab === 'targets') { renderRr(); renderPeople(); }
     if (!drawer.hidden && currentTab === 'log' && logDay !== Core.dayStart(tornNow())) renderLog();
   }
