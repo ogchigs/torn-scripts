@@ -340,6 +340,26 @@ describe('buildDiscordPayload', () => {
     assert.equal(embed.color, COLOR_MID);
     assert.equal(embed.fields.some((f) => f.name === 'Fair Fight / BS'), false);
   });
+
+  it('includes a numeric battle-stat estimate when the human string is missing', () => {
+    const payload = buildDiscordPayload({
+      id: '12345',
+      name: 'SomePlayer',
+      score: 82,
+      saleValue: 12500000,
+      trigger: 'Sold 10x Xanax',
+      status: 'Okay',
+      activity: 'Idle',
+      level: 67,
+      fairFight: 2.14,
+      bsEstimate: 450000000,
+      mugRange: { min: 937500, max: 1875000 },
+    });
+    const ff = payload.embeds[0].fields.find((f) => f.name === 'Fair Fight / BS');
+    assert.ok(ff);
+    assert.match(ff.value, /FF 2.14/);
+    assert.match(ff.value, /BS 450000000/);
+  });
 });
 
 describe('recordAlertFeed', () => {
@@ -366,12 +386,26 @@ describe('recordAlertFeed', () => {
     const feed = recordAlertFeed([], sample, now);
     assert.equal(feed.length, 1);
     assert.deepEqual(Object.keys(feed[0]).sort(), [
-      'bsHuman', 'clothing', 'createdAt', 'fairFight', 'id', 'level', 'mugMax', 'mugMin',
+      'bsEstimate', 'bsHuman', 'bs_estimate', 'bs_estimate_human', 'clothing', 'createdAt', 'fairFight', 'id', 'level', 'mugMax', 'mugMin',
       'name', 'playerId', 'saleValue', 'score', 'status', 'statusDesc', 'trigger',
     ].sort());
     assert.equal(feed[0].playerId, '111');
     assert.equal(feed[0].score, 82);
     assert.equal(feed[0].mugMin, 637500);
+    assert.equal(feed[0].bsHuman, '1.2b');
+    assert.equal(feed[0].bs_estimate_human, '1.2b');
+  });
+
+  it('keeps numeric bs_estimate on /feed when the human string is missing', () => {
+    const feed = recordAlertFeed([], {
+      ...sample,
+      bsHuman: '',
+      bsEstimate: 1200000000,
+    }, now);
+    assert.equal(feed[0].bsHuman, '');
+    assert.equal(feed[0].bsEstimate, 1200000000);
+    assert.equal(feed[0].bs_estimate, 1200000000);
+    assert.equal(feed[0].fairFight, 2.1);
   });
 
   it('replaces an older entry for the same playerId with the fresher alert', () => {

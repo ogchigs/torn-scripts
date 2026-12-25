@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Barracuda
 // @namespace    mug-desk
-// @version      1.5.2
+// @version      1.5.3
 // @description  Personal mugging helper for Torn: a small target watchlist with hospital countdowns, an Item Market highlighter, a mug yield calculator, a profit log, Russian Roulette and Hold'em exit alerts, and the 24/7 Barracuda Radar feed. Uses only your own API key. Never attacks or clicks for you.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/ogchigs/torn-scripts/main/mug-desk.user.js
@@ -51,7 +51,7 @@
   // CORE: pure logic, no browser access (tested in Node)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.5.2';
+    const VERSION = '1.5.3';
     const LIMITS = {
       callsPerMinute: 40,
       windowMs: 60000,
@@ -459,6 +459,27 @@
       if (n <= FF_SAFE) return 'safe';
       if (n <= FF_MID) return 'mid';
       return 'hot';
+    }
+
+    function formatBsEstimate(ff) {
+      if (!ff || typeof ff !== 'object') return '';
+      const human = cleanText(ff.bs_estimate_human || ff.bsHuman || ff.bsEstimateHuman || '', 24);
+      if (human) return human;
+      const n = parseFfNumber(ff.bs_estimate != null ? ff.bs_estimate : ff.bsEstimate);
+      if (n == null) return '';
+      const short = formatShort(n);
+      if (!short || short === '-') return '';
+      return String(short).replace(/\$/g, '').replace(/[kmbt]/gi, (unit) => unit.toUpperCase());
+    }
+
+    function formatStatEstimate(ff) {
+      const src = ff && typeof ff === 'object' ? ff : null;
+      const bs = formatBsEstimate(src);
+      const fair = parseFfNumber(src && (src.fair_fight != null ? src.fair_fight : src.fairFight));
+      if (bs && fair != null) return 'Est ' + bs + ' · FF ' + Number(fair).toFixed(2);
+      if (bs) return 'Est ' + bs;
+      if (fair != null) return 'FF ' + Number(fair).toFixed(2);
+      return '';
     }
 
     function ffCacheFresh(entry, now) {
@@ -1528,8 +1549,9 @@
           alerted: false,
           workerAlertId: workerPingKey(raw) || (id + ':' + createdAt),
           score: Math.max(0, Math.min(100, Math.round(Number(raw.score) || 0))),
-          fairFight: parseFfNumber(raw.fairFight),
-          bsHuman: cleanText(raw.bsHuman, 24),
+          fairFight: parseFfNumber(raw.fairFight != null ? raw.fairFight : raw.fair_fight),
+          bsHuman: cleanText(raw.bsHuman || raw.bs_estimate_human || raw.bsEstimateHuman || '', 24),
+          bsEstimate: parseFfNumber(raw.bsEstimate != null ? raw.bsEstimate : raw.bs_estimate),
           mugMin: Number.isFinite(mugMin) ? mugMin : 0,
           mugMax: Number.isFinite(mugMax) ? mugMax : 0,
           clothing: !!raw.clothing,
@@ -1663,7 +1685,7 @@
       hydrateRadarState, seedExchangeIds, parseItemCatalog, fallbackItemCatalog, rememberItemNames,
       searchItemCatalog, catalogFresh,
       isClothingStore, clothingRating, formatMugRange, mugProtection, formatProtBadge,
-      parseFfStats, ffTier, ffCacheFresh, incomingMuggers, parseRrGames, rrGameKey, finishedRrGames,
+      parseFfStats, ffTier, formatBsEstimate, formatStatEstimate, ffCacheFresh, incomingMuggers, parseRrGames, rrGameKey, finishedRrGames,
       autoWatchRrGames, rrPot, rrMugRange, shouldDelayRrFinish, extractSeatUserId, parseHoldemSeats,
       detectTableExits, emptyExitTracker, RR_AUTO_WATCH_DEFAULT, POKER_EXIT_DEFAULT, STAKE_OPTIONS,
       EXIT_MISSING_TICKS, EXIT_COOLDOWN_MS, EXIT_HISTORY_CAP,
@@ -1836,6 +1858,67 @@
   function ffOf(id) {
     const entry = getFfCache()[id];
     return Core.ffCacheFresh(entry, localSec()) ? entry : (entry || null);
+  }
+  function ffRecord(id, extra) {
+    const cached = id ? ffOf(id) : null;
+    if (cached && Core.formatStatEstimate(cached)) return cached;
+    if (!extra || typeof extra !== 'object') return cached;
+    return {
+      fair_fight: extra.fair_fight != null ? extra.fair_fight : extra.fairFight,
+      fairFight: extra.fairFight != null ? extra.fairFight : extra.fair_fight,
+      bs_estimate: extra.bs_estimate != null ? extra.bs_estimate : extra.bsEstimate,
+      bsEstimate: extra.bsEstimate != null ? extra.bsEstimate : extra.bs_estimate,
+      bs_estimate_human: extra.bs_estimate_human || extra.bsHuman || extra.bsEstimateHuman || '',
+      bsHuman: extra.bsHuman || extra.bs_estimate_human || '',
+    };
+  }
+  function hasCachedStat() {
+    const cache = getFfCache();
+    return Object.keys(cache).some((id) => !!Core.formatStatEstimate(cache[id]));
+  }
+  function ffHintNeeded() {
+    return !ffKey() && !hasCachedStat();
+  }
+  function statBadge(ff, className) {
+    const label = Core.formatStatEstimate(ff);
+    if (!label) return null;
+    const fair = ff && (ff.fair_fight != null ? ff.fair_fight : ff.fairFight);
+    const tier = Core.ffTier(fair);
+    return h('span', { class: className + (tier ? ' ' + tier : '') }, label);
+  }
+  function withStatText(id, text, extra) {
+    const label = Core.formatStatEstimate(ffRecord(id, extra));
+    if (!label) return text;
+    const body = String(text || '');
+    return body.indexOf(label) >= 0 ? body : (body ? body + ' · ' + label : label);
+  }
+  function hydrateFfFromWorker(rows) {
+    const cache = getFfCache();
+    const now = localSec();
+    let changed = false;
+    (Array.isArray(rows) ? rows : []).forEach((row) => {
+      if (!row || !row.id) return;
+      const fairFight = row.fairFight != null ? Number(row.fairFight) : (row.fair_fight != null ? Number(row.fair_fight) : null);
+      const bsEstimate = row.bsEstimate != null ? Number(row.bsEstimate) : (row.bs_estimate != null ? Number(row.bs_estimate) : null);
+      const human = Core.cleanText(row.bsHuman || row.bs_estimate_human || row.bsEstimateHuman || '', 24);
+      const fairOk = Number.isFinite(fairFight) ? fairFight : null;
+      const bsOk = Number.isFinite(bsEstimate) ? bsEstimate : null;
+      if (fairOk == null && bsOk == null && !human) return;
+      const existing = cache[row.id];
+      if (existing && existing.source !== 'worker' && Core.ffCacheFresh(existing, now)) return;
+      cache[row.id] = {
+        player_id: row.id,
+        fair_fight: fairOk,
+        bs_estimate: bsOk,
+        bs_estimate_human: human,
+        last_updated: 0,
+        fetchedAt: now,
+        source: 'worker',
+        missing: false,
+      };
+      changed = true;
+    });
+    if (changed) store.set('ffcache', cache);
   }
 
   // =====================================================================
@@ -2298,6 +2381,7 @@
       clothing: !!(snap && snap.clothing),
       fairFight: ff && ff.fair_fight,
       bsHuman: ff && ff.bs_estimate_human,
+      bsEstimate: ff && ff.bs_estimate,
       payout,
       protection: protectionOf(c.id, now),
     });
@@ -2351,8 +2435,8 @@
     const status = c.snap.state === 'Okay'
       ? (c.snap.activity || 'Okay')
       : c.snap.state + (c.snap.state === 'Hospital' && c.snap.until ? ' ' + Core.formatCountdown(Core.secondsLeft(c.snap, now)) : '');
-    const text = scored.name + ' [' + c.id + '] ' + scored.tier + ' ' + scored.score
-      + ' · ' + (c.summary || 'Radar hit') + ' · ' + status;
+    const text = withStatText(c.id, scored.name + ' [' + c.id + '] ' + scored.tier + ' ' + scored.score
+      + ' · ' + (c.summary || 'Radar hit') + ' · ' + status, scored);
     const alert = addAlert(c.id, text, 0);
     alert.radar = true;
   }
@@ -2644,7 +2728,8 @@
 
   function pingWorkerAlert(row) {
     const bits = [row.name + ' [' + row.id + ']', 'Score ' + (Number(row.score) || 0)];
-    if (row.fairFight != null) bits.push('FF ' + Number(row.fairFight).toFixed(2));
+    const stat = Core.formatStatEstimate(ffRecord(row.id, row));
+    if (stat) bits.push(stat);
     if (row.mugMin || row.mugMax) bits.push('Mug ' + Core.formatMoney(row.mugMin) + ' – ' + Core.formatMoney(row.mugMax));
     if (row.summary) bits.push(row.summary);
     const alert = addAlert(row.id, bits.join(' · '), 0);
@@ -2772,6 +2857,7 @@
       radar.lastWorkerSync = tornNow();
       radar.workerNote = '';
       mergeWorkerAlerts(rows);
+      hydrateFfFromWorker(rows);
       const fresh = Core.newWorkerPings(rows, radar.seenWorkerIds);
       fresh.forEach((row) => {
         pingWorkerAlert(row);
@@ -2804,11 +2890,13 @@
     const want = ids && ids.length ? ids : getTargets().map((t) => t.id)
       .concat(radar.feed.map((c) => c.id))
       .concat(rrState.games.map((g) => g.id))
-      .concat(peopleState.players.map((p) => p.id));
+      .concat(peopleState.players.map((p) => p.id))
+      .concat((pokerState.seats || []).map((s) => s.userId))
+      .concat((pokerState.exits || []).map((e) => e.userId));
     want.forEach((id) => {
       const pid = Core.parseTargetId(id);
       if (!pid) return;
-      if (Core.ffCacheFresh(cache[pid], now)) return;
+      if (Core.ffCacheFresh(cache[pid], now) && cache[pid].source !== 'worker') return;
       ffState.pending.add(pid);
     });
     drainFfLookup();
@@ -2859,6 +2947,9 @@
       renderRadar();
       renderRr();
       renderPeople();
+      renderMugBanners();
+      paintRrButtons();
+      renderPokerExits();
       if (ffState.pending.size) drainFfLookup();
     }
   }
@@ -2888,7 +2979,8 @@
       || el.closest('.mugdesk-rr-banner')
       || el.closest('.mugdesk-rr-banner-stack')
       || el.closest('.mugdesk-rr-watch')
-      || el.closest('.mugdesk-rr-attack'));
+      || el.closest('.mugdesk-rr-attack')
+      || el.closest('.mugdesk-rr-stat'));
   }
 
   function rrListRoot() {
@@ -2998,6 +3090,8 @@
       const copy = h('div', { class: 'mugdesk-rr-banner-copy' },
         h('b', null, banner.title),
         h('span', { class: 'mugdesk-rr-banner-ago' }, ago + 's ago'));
+      const pill = banner.userId ? statBadge(ffRecord(banner.userId), 'mugdesk-stat-pill') : null;
+      if (pill) copy.append(pill);
       const acts = h('div', { class: 'mugdesk-rr-banner-acts' });
       if (banner.userId) {
         acts.append(h('a', {
@@ -3047,6 +3141,7 @@
     mugBanners.unshift(banner);
     if (mugBanners.length > 3) mugBanners.length = 3;
     renderMugBanners();
+    if (banner.userId) queueFfLookup([banner.userId]);
     pingMugAlert();
   }
 
@@ -3059,7 +3154,7 @@
         userId: g.id,
         title: text,
       });
-      addAlert(g.id, text, 0);
+      addAlert(g.id, withStatText(g.id, text), 0);
     });
   }
 
@@ -3152,6 +3247,20 @@
       const watched = combinedRrWatch().some((g) => g.id === id);
       btn.disabled = watched;
       btn.textContent = watched ? 'Watching RR' : 'Watch RR';
+      const ff = ffRecord(id);
+      const label = Core.formatStatEstimate(ff);
+      let stat = row.querySelector('.mugdesk-rr-stat');
+      if (label) {
+        if (!stat) {
+          stat = document.createElement('span');
+          row.append(stat);
+        }
+        const tier = Core.ffTier(ff && (ff.fair_fight != null ? ff.fair_fight : ff.fairFight));
+        stat.className = 'mugdesk-rr-stat' + (tier ? ' ' + tier : '');
+        stat.textContent = label;
+      } else if (stat) {
+        stat.remove();
+      }
     });
   }
 
@@ -3242,6 +3351,7 @@
       now: Date.now(),
     });
     pokerState.seats = seats;
+    queueFfLookup(seats.map((s) => s.userId).concat((pokerState.exits || []).map((e) => e.userId)));
     fired.forEach((exit) => {
       pokerState.exits = [exit].concat(pokerState.exits).slice(0, Core.EXIT_HISTORY_CAP);
       const text = pokerExitText(exit);
@@ -3250,7 +3360,7 @@
         userId: exit.userId || '',
         title: text,
       });
-      if (exit.userId) addAlert(exit.userId, text, 0);
+      if (exit.userId) addAlert(exit.userId, withStatText(exit.userId, text), 0);
     });
     if (fired.length) renderPokerExits();
     attachPokerObserver();
@@ -3492,6 +3602,11 @@
   .flag.hot { background: #4a2428; color: var(--rose); }
   .flag.clothing { background: #4a2428; color: var(--rose); }
   .flag.prot { border: 1px solid var(--line); color: var(--quiet); font-weight: 650; }
+  .mugdesk-stat-pill { display: inline-flex; align-items: center; margin-top: 6px; padding: 2px 8px; border-radius: 999px;
+    font-size: 13px; font-weight: 800; letter-spacing: .02em; background: #1f2933; color: #fff7ed; }
+  .mugdesk-stat-pill.safe { background: #14532d; color: #bbf7d0; }
+  .mugdesk-stat-pill.mid { background: #78350f; color: #fde68a; }
+  .mugdesk-stat-pill.hot { background: #7f1d1d; color: #fecaca; }
   .rr-list, .people-list { margin: 8px 0 12px; }
   .pnl { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; margin: 0 0 12px; }
   .pnl div { background: var(--raised); border: 1px solid var(--line); border-radius: 6px; padding: 8px; }
@@ -3740,7 +3855,7 @@
     // late: a release that was already long past when it came up, as when you open Torn after a while.
     // Only such an alert ever gives up its place, and only to one that is not.
     Object.assign(a, { until, at: now, text, ttl: 20, near: false, late: !isFresh(until || now, now) });
-    setText(a.span, text);
+    setText(a.span, withStatText(id, text));
     const shown = alerts.filter((x) => x.place >= 0);
     if (a.place < 0 && !a.late && shown.length >= places) {
       const old = shown.filter((x) => x.late).sort((x, y) => x.until - y.until)[0];
@@ -3868,9 +3983,11 @@
       renderRr();
     },
   }, Core.STAKE_OPTIONS.map((n) => h('option', { value: n }, n ? Core.formatShort(n) : 'Off')));
+  const rrFfNote = h('p', { class: 'note' }, 'Save an FFScouter key in Settings to show battle-stat estimates on these RR rows.');
   rrBox.append(
     h('p', { class: 'note' }, 'Open Russian Roulette games on this page. Watch RR alerts you when a watched game leaves the table. Auto-watch tracks high-stakes games for this visit only and does not add them to your target list.'),
     h('label', { class: 'field' }, 'Auto-watch RR bets at least', rrAutoWatchSelect),
+    rrFfNote,
     rrList);
   const pokerBox = h('div', { class: 'poker-exits', hidden: true });
   const pokerExitList = h('ul');
@@ -3882,10 +3999,12 @@
       renderPokerExits();
     },
   }, Core.STAKE_OPTIONS.map((n) => h('option', { value: n }, n ? Core.formatShort(n) : 'Off')));
+  const pokerFfNote = h('p', { class: 'note' }, 'Save an FFScouter key in Settings to show battle-stat estimates on poker exits.');
   pokerBox.append(
     h('h3', null, 'Poker Exits'),
     h('p', { class: 'note' }, 'Seated Hold\'em players already on this table. When someone leaves with a stack at or above the threshold, Barracuda shows an Attack banner. Attack and Profile are links you tap.'),
     h('label', { class: 'field' }, 'Alert exits at least', pokerExitSelect),
+    pokerFfNote,
     pokerExitList);
   const peopleBox = h('div', { class: 'people-list', hidden: true });
   const peopleList = h('ul');
@@ -3900,10 +4019,11 @@
     },
   }, Core.INTERVALS.map((s) => h('option', { value: s }, s === 0 ? 'Off' : s < 60 ? s + ' sec' : s / 60 + ' min')));
   const emptyTargets = h('p', { class: 'note' }, 'No targets yet. Add someone you spotted at Russian Roulette, a poker table or the Item Market, and their status and hospital timer show here.');
+  const targetsFfNote = h('p', { class: 'note' }, 'Save an FFScouter key in Settings to show battle-stat estimates on mug targets.');
   const targetList = h('ul');
   panes.targets = h('div', null,
     h('div', { class: 'bar' }, newButton, refreshButton, importButton, h('label', null, 'Auto', intervalSelect)),
-    adding, rrBox, pokerBox, peopleBox, emptyTargets, targetList);
+    adding, rrBox, pokerBox, peopleBox, targetsFfNote, emptyTargets, targetList);
 
   // Rows are kept and updated in place, in a fixed order, so a tap never lands on a different player.
   const rows = new Map();
@@ -3938,6 +4058,7 @@
       updateRow(rows.get(t.id), t, snaps[t.id]);
     });
     emptyTargets.hidden = targets.length > 0;
+    targetsFfNote.hidden = !ffHintNeeded();
     adding.hidden = !(formOpen || !targets.length);
     newButton.hidden = !targets.length;
     newButton.setAttribute('aria-expanded', String(!adding.hidden));
@@ -4186,12 +4307,11 @@
 
   function fillFlags(node, id, snap, extra, now) {
     const flags = [];
-    const ff = extra && extra.fairFight != null ? extra : ffOf(id);
+    const ff = ffRecord(id, extra);
     const fair = ff && (ff.fairFight != null ? ff.fairFight : ff.fair_fight);
-    const human = extra && extra.bsHuman ? extra.bsHuman : (ff && ff.bs_estimate_human);
     const tier = Core.ffTier(fair);
-    if (tier) flags.push(h('span', { class: 'flag ' + tier }, 'FF ' + Number(fair).toFixed(2)));
-    if (human) flags.push(h('span', { class: 'flag' }, human));
+    const stat = Core.formatStatEstimate(ff);
+    if (stat) flags.push(h('span', { class: 'flag' + (tier ? ' ' + tier : '') }, stat));
     if ((snap && snap.clothing) || (extra && extra.clothing)) flags.push(h('span', { class: 'flag clothing' }, 'CLOTHING (-75%)'));
     if (extra && extra.source === '24/7 Barracuda Radar') flags.push(h('span', { class: 'flag' }, '24/7 Barracuda Radar'));
     const prot = extra && extra.protection ? extra.protection : protectionOf(id, now);
@@ -4205,18 +4325,21 @@
     rrBox.hidden = !onRrPage;
     if (!onRrPage) return;
     if (shadow.activeElement !== rrAutoWatchSelect) rrAutoWatchSelect.value = String(Number(getSettings().rrAutoWatchMin) || 0);
+    rrFfNote.hidden = !ffHintNeeded();
     if (drawer.hidden || currentTab !== 'targets') return;
     const now = tornNow();
     const watched = new Set(combinedRrWatch().map((g) => g.key));
     rrList.replaceChildren(...rrState.games.map((g) => {
       const snap = getSnaps()[g.id];
-      const ff = ffOf(g.id);
+      const ff = ffRecord(g.id);
       const bits = [g.name + ' [' + g.id + ']'];
       if (g.bet) bits.push(Core.formatShort(g.bet));
-      if (ff && ff.fair_fight != null) bits.push('FF ' + Number(ff.fair_fight).toFixed(2));
       if (snap) bits.push(Core.statusLabel(snap));
+      const who = h('div', { class: 'who' }, bits.join(' · '));
+      const badge = statBadge(ff, 'flag');
+      if (badge) who.append(' ', badge);
       return h('li', { class: 'target' },
-        h('div', { class: 'who' }, bits.join(' · ')),
+        who,
         h('div', { class: 'acts' },
           h('a', { class: 'btn', href: Core.attackUrl(g.id), target: '_blank', rel: 'noopener noreferrer' }, 'Attack'),
           h('button', {
@@ -4232,6 +4355,7 @@
     pokerBox.hidden = !onPokerPage;
     if (!onPokerPage) return;
     if (shadow.activeElement !== pokerExitSelect) pokerExitSelect.value = String(Number(getSettings().pokerExitMin) || 0);
+    pokerFfNote.hidden = !ffHintNeeded();
     if (drawer.hidden || currentTab !== 'targets') return;
     const now = Date.now();
     const rows = pokerState.exits || [];
@@ -4243,12 +4367,15 @@
       const ago = Core.formatAgo(Math.max(0, Math.round((now - (exit.ts || now)) / 1000)));
       const bits = [(exit.name || 'Unknown') + (exit.userId ? ' [' + exit.userId + ']' : ''), Core.formatShort(exit.stack) + ' stack',
         'mug ' + Core.formatShort(exit.mugMin) + '–' + Core.formatShort(exit.mugMax), ago];
+      const who = h('div', { class: 'who' }, bits.join(' · '));
+      const badge = exit.userId ? statBadge(ffRecord(exit.userId), 'flag') : null;
+      if (badge) who.append(' ', badge);
       const acts = [];
       if (exit.userId) {
         acts.push(h('a', { class: 'btn strong', href: Core.attackUrl(exit.userId), target: '_blank', rel: 'noopener noreferrer' }, 'Attack'));
         acts.push(h('a', { class: 'btn', href: Core.profileUrl(exit.userId), target: '_blank', rel: 'noopener noreferrer' }, 'Profile'));
       }
-      return h('li', { class: 'target' }, h('div', { class: 'who' }, bits.join(' · ')), h('div', { class: 'acts' }, acts));
+      return h('li', { class: 'target' }, who, h('div', { class: 'acts' }, acts));
     }));
   }
 
@@ -4291,9 +4418,11 @@
     peopleList.replaceChildren(...rows.map((p) => {
       const ff = ffCache[p.id];
       const bits = [p.name + ' [' + p.id + ']'];
-      if (ff && ff.fair_fight != null) bits.push('FF ' + Number(ff.fair_fight).toFixed(2));
+      const who = h('div', { class: 'who' }, bits.join(' · '));
+      const badge = statBadge(ff, 'flag');
+      if (badge) who.append(' ', badge);
       return h('li', { class: 'target' },
-        h('div', { class: 'who' }, bits.join(' · ')),
+        who,
         h('div', { class: 'acts' },
           h('a', { class: 'btn', href: Core.attackUrl(p.id) }, 'Attack'),
           h('button', {
@@ -4894,6 +5023,17 @@
     cursor: pointer; touch-action: manipulation; display: inline-flex; align-items: center; text-decoration: none; }
   .mugdesk-rr-watch:disabled { opacity: .7; cursor: default; }
   .mugdesk-rr-attack { border-color: #f08d94; background: #7f1d1d; color: #fff; font-weight: 800; }
+  .mugdesk-rr-stat { font: 12px/1.3 system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; font-weight: 800;
+    display: inline-flex; align-items: center; min-height: 28px; padding: 0 8px; margin: 4px 6px; border-radius: 999px;
+    background: #1f2933; color: #fff7ed; letter-spacing: .02em; }
+  .mugdesk-rr-stat.safe { background: #14532d; color: #bbf7d0; }
+  .mugdesk-rr-stat.mid { background: #78350f; color: #fde68a; }
+  .mugdesk-rr-stat.hot { background: #7f1d1d; color: #fecaca; }
+  .mugdesk-stat-pill { display: inline-flex; align-items: center; margin: 6px 0 0; padding: 2px 8px; border-radius: 999px;
+    font-size: 13px; font-weight: 800; letter-spacing: .02em; background: #1f2933; color: #fff7ed; }
+  .mugdesk-stat-pill.safe { background: #14532d; color: #bbf7d0; }
+  .mugdesk-stat-pill.mid { background: #78350f; color: #fde68a; }
+  .mugdesk-stat-pill.hot { background: #7f1d1d; color: #fecaca; }
   .mugdesk-rr-banner-stack { position: fixed; top: 8px; left: 8px; right: 8px; z-index: 2147483646; display: flex; flex-direction: column; gap: 8px;
     pointer-events: none; font: 15px/1.35 system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; }
   .mugdesk-rr-banner { pointer-events: auto; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between;
