@@ -4,7 +4,7 @@ Personal Torn userscripts. Each script is self-contained and installs from its r
 
 ## Shark - Torn Poker HUD
 
-`poker-hud.user.js` is a 100% local, strictly read-only Texas Hold'em HUD for Torn PDA and desktop Tampermonkey / Violentmonkey. Version 2.2.0 keeps every read on the visible table DOM.
+`poker-hud.user.js` is a 100% local, strictly read-only Texas Hold'em HUD for Torn PDA and desktop Tampermonkey / Violentmonkey. Version 2.3.0 keeps every read on the visible table DOM.
 
 - Live win equity, pot odds, clean outs, SPR, and a color-coded FOLD / CHECK / CALL / RAISE pill
 - Optional on-screen glow on Torn's matching action button for the current Shark recommendation
@@ -15,8 +15,6 @@ Personal Torn userscripts. Each script is self-contained and installs from its r
 - Table softness score (JUICY / SOFT / NEUTRAL / TOUGH / SHARK TANK) for table selection
 - Persistent opponent profiler (VPIP, PFR, 3-bet, AFq, fold-to-bet, style tags, notes) stored on this device
 - Session hand count and P&L, with a mugger reminder if the stack grows a lot
-- High-Stakes Exit Monitor: watches the open table while you play or spectate, then shows a cash-out banner when a seated player leaves with a stack at or above your threshold. Attack and Profile are ordinary links you tap yourself
-- Compact spectating pill (`WATCHING · N seated · $X on table`) so the exit monitor stays live when Hero is not seated
 - No API key, no network requests, no automated clicks
 
 Install: [poker-hud.user.js](https://raw.githubusercontent.com/ogchigs/torn-scripts/main/poker-hud.user.js)
@@ -26,4 +24,15 @@ Tests:
 ```bash
 node --check poker-hud.user.js
 node --test tests/poker-hud.test.mjs
+```
+
+## Barracuda
+
+`mug-desk.user.js` is the personal mugging helper. Version 1.5.2 watches Russian Roulette and Hold'em tables from the open page only, then shows a one-tap Attack banner. Attack and Profile stay ordinary links you tap yourself.
+
+Tests:
+
+```bash
+node --check mug-desk.user.js
+node --test tests/mug-desk.test.mjs
 ```
