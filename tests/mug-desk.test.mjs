@@ -1,0 +1,215 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+
+const require = createRequire(import.meta.url);
+const Core = require('../mug-desk.user.js');
+const source = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'mug-desk.user.js'), 'utf8');
+
+function mockSeatEl(opts) {
+  const href = opts.href || '';
+  const anchors = href
+    ? [{
+      href,
+      getAttribute: (name) => (name === 'href' ? href : null),
+    }]
+    : [];
+  return {
+    id: opts.id || '',
+    dataset: opts.dataset || {},
+    children: opts.children || anchors,
+    getAttribute: (name) => {
+      if (opts.attrs && opts.attrs[name] != null) return opts.attrs[name];
+      if (name === 'data-user-id' && opts.dataset && opts.dataset.userId) return opts.dataset.userId;
+      if (name === 'data-player-id' && opts.dataset && opts.dataset.playerId) return opts.dataset.playerId;
+      return null;
+    },
+    querySelectorAll: () => anchors,
+  };
+}
+
+function seat(partial) {
+  return Object.assign({
+    id: '',
+    name: '',
+    userId: null,
+    stack: 0,
+    isHero: false,
+  }, partial);
+}
+
+test('Barracuda 1.5.2 stays DOM-only on RR and Hold\'em pages', () => {
+  assert.equal(Core.VERSION, '1.5.2');
+  assert.match(source, /@version\s+1\.5\.2/);
+  assert.match(source, /VERSION = '1\.5\.2'/);
+  assert.match(source, /@match\s+https:\/\/www\.torn\.com\/\*/);
+  assert.match(source, /sid=holdem/);
+  assert.match(source, /requestAnimationFrame/);
+  assert.match(source, /rrState\.rafPending/);
+  assert.match(source, /mugdesk-rr-banner/);
+  assert.match(source, /mugdesk-rr-attack/);
+  assert.match(source, /rrAutoWatchMin/);
+  assert.match(source, /pokerExitMin/);
+  assert.match(source, /loader\.php\?sid=attack&user2ID=/);
+  assert.doesNotMatch(source, /\.innerHTML\s*=/);
+  assert.doesNotMatch(source, /fetch\s*\(\s*['"]https:\/\/www\.torn\.com/);
+});
+
+test('autoWatchRrGames watches games at or above the threshold and respects Off', () => {
+  const games = [
+    { key: '1:20000000', id: '1', name: 'High', bet: 20000000 },
+    { key: '2:10000000', id: '2', name: 'Edge', bet: 10000000 },
+    { key: '3:5000000', id: '3', name: 'Low', bet: 5000000 },
+  ];
+  const watched = Core.autoWatchRrGames(games, [], 10000000, 50);
+  assert.deepEqual(watched.map((g) => g.id), ['1', '2']);
+  assert.equal(watched[0].auto, true);
+  assert.equal(watched[0].seen, true);
+
+  const again = Core.autoWatchRrGames(games, watched, 10000000, 60);
+  assert.equal(again.length, 2);
+
+  const off = Core.autoWatchRrGames(games, [], 0, 70);
+  assert.deepEqual(off, []);
+});
+
+test('finishedRrGames detects departed watched games and estimates the 2x pot mug', () => {
+  const auto = { key: '11:10000000', id: '11', name: 'AutoAce', bet: 10000000, seen: true, alerted: false, auto: true };
+  const manual = { key: '22:5000000', id: '22', name: 'ManualMia', bet: 5000000, seen: true, alerted: false };
+  const stillThere = { key: '33:10000000', id: '33', name: 'Stay', bet: 10000000, seen: true, alerted: false };
+  const already = { key: '44:10000000', id: '44', name: 'Done', bet: 10000000, seen: true, alerted: true };
+  const live = new Set([stillThere.key]);
+  const finished = Core.finishedRrGames([auto, manual, stillThere, already], live);
+  assert.deepEqual(finished.map((g) => g.id), ['11', '22']);
+  assert.equal(finished[0].pot, 20000000);
+  assert.equal(finished[0].mugMin, Core.mugEstimate({ cash: 20000000 }).low);
+  assert.equal(finished[0].mugMax, Core.mugEstimate({ cash: 20000000 }).high);
+  assert.equal(finished[1].pot, 10000000);
+  assert.equal(Core.shouldDelayRrFinish(3, 0), true);
+  assert.equal(Core.shouldDelayRrFinish(2, 0), false);
+  assert.equal(Core.shouldDelayRrFinish(5, 1), false);
+});
+
+test('extractSeatUserId reads XID anchors, data ids, and player-<userId> while ignoring slot numbers', () => {
+  assert.equal(Core.extractSeatUserId(mockSeatEl({
+    id: 'player-3',
+    href: 'https://www.torn.com/profiles.php?XID=2133812',
+  })), '2133812');
+  assert.equal(Core.extractSeatUserId(mockSeatEl({
+    id: 'player-seat-left',
+    attrs: { 'data-user-id': '998877' },
+  })), '998877');
+  assert.equal(Core.extractSeatUserId(mockSeatEl({
+    id: 'player-seat-right',
+    dataset: { playerId: '445566' },
+  })), '445566');
+  assert.equal(Core.extractSeatUserId({ id: 'player-2133812' }), '2133812');
+  assert.equal(Core.extractSeatUserId({ id: 'player-3' }), null);
+  assert.equal(Core.extractSeatUserId({ id: 'player-9' }), null);
+  assert.equal(Core.extractSeatUserId(null), null);
+});
+
+test('detectTableExits waits two missing ticks, computes mug range and attack URL, and honors filters', () => {
+  const hero = seat({ id: 'player-1', name: 'Hero', userId: '111111', stack: 9000000, isHero: true });
+  const rich = seat({ id: 'player-2133812', name: 'CashoutCarl', userId: '2133812', stack: 12000000 });
+  const poor = seat({ id: 'player-222', name: 'ShortStack', userId: '222222', stack: 1500000 });
+  const broke = seat({ id: 'player-333', name: 'BustedBob', userId: '333333', stack: 0 });
+  const table = [hero, rich, poor, broke];
+  const withoutRich = [hero, poor, broke];
+  const opts = {
+    tracker: Core.emptyExitTracker(),
+    minExitCash: 5000000,
+    now: 1000,
+  };
+
+  assert.deepEqual(Core.detectTableExits([], table, opts), []);
+  assert.deepEqual(Core.detectTableExits(table, withoutRich, Object.assign({}, opts, { now: 1400 })), []);
+  const fired = Core.detectTableExits(withoutRich, withoutRich, Object.assign({}, opts, { now: 1800 }));
+  assert.equal(fired.length, 1);
+  assert.equal(fired[0].name, 'CashoutCarl');
+  assert.equal(fired[0].userId, '2133812');
+  assert.equal(fired[0].stack, 12000000);
+  assert.equal(fired[0].mugMin, Math.round(12000000 * 0.05));
+  assert.equal(fired[0].mugMax, Math.round(12000000 * 0.10));
+  assert.equal(fired[0].attackUrl, 'https://www.torn.com/loader.php?sid=attack&user2ID=2133812');
+  assert.equal(fired[0].profileUrl, 'https://www.torn.com/profiles.php?XID=2133812');
+
+  const heroLeave = Core.emptyExitTracker();
+  const heroOpts = { tracker: heroLeave, minExitCash: 5000000, now: 2000 };
+  Core.detectTableExits([], table, heroOpts);
+  Core.detectTableExits(table, [rich, poor, broke], Object.assign({}, heroOpts, { now: 2400 }));
+  assert.deepEqual(Core.detectTableExits([rich, poor, broke], [rich, poor, broke], Object.assign({}, heroOpts, { now: 2800 })), []);
+
+  const bust = Core.emptyExitTracker();
+  const bustOpts = { tracker: bust, minExitCash: 5000000, now: 3000 };
+  Core.detectTableExits([], table, bustOpts);
+  Core.detectTableExits(table, [hero, rich, poor], Object.assign({}, bustOpts, { now: 3400 }));
+  assert.deepEqual(Core.detectTableExits([hero, rich, poor], [hero, rich, poor], Object.assign({}, bustOpts, { now: 3800 })), []);
+
+  const low = Core.emptyExitTracker();
+  const lowOpts = { tracker: low, minExitCash: 5000000, now: 4000 };
+  Core.detectTableExits([], table, lowOpts);
+  Core.detectTableExits(table, [hero, rich, broke], Object.assign({}, lowOpts, { now: 4400 }));
+  assert.deepEqual(Core.detectTableExits([hero, rich, broke], [hero, rich, broke], Object.assign({}, lowOpts, { now: 4800 })), []);
+
+  const unmount = Core.emptyExitTracker();
+  const unmountOpts = { tracker: unmount, minExitCash: 5000000, now: 5000 };
+  Core.detectTableExits([], table, unmountOpts);
+  assert.deepEqual(Core.detectTableExits(table, [], Object.assign({}, unmountOpts, { now: 5400 })), []);
+  assert.deepEqual(Core.detectTableExits([], [], Object.assign({}, unmountOpts, { now: 5800 })), []);
+
+  const cool = Core.emptyExitTracker();
+  const coolOpts = { tracker: cool, minExitCash: 5000000, now: 6000 };
+  Core.detectTableExits([], table, coolOpts);
+  Core.detectTableExits(table, withoutRich, Object.assign({}, coolOpts, { now: 6400 }));
+  const first = Core.detectTableExits(withoutRich, withoutRich, Object.assign({}, coolOpts, { now: 6800 }));
+  assert.equal(first.length, 1);
+  Core.detectTableExits(withoutRich, table, Object.assign({}, coolOpts, { now: 7200 }));
+  Core.detectTableExits(table, withoutRich, Object.assign({}, coolOpts, { now: 7600 }));
+  const second = Core.detectTableExits(withoutRich, withoutRich, Object.assign({}, coolOpts, { now: 8000 }));
+  assert.deepEqual(second, []);
+  Core.detectTableExits(withoutRich, table, Object.assign({}, coolOpts, { now: 98000 }));
+  Core.detectTableExits(table, withoutRich, Object.assign({}, coolOpts, { now: 98400 }));
+  const afterCool = Core.detectTableExits(withoutRich, withoutRich, Object.assign({}, coolOpts, { now: 98800 }));
+  assert.equal(afterCool.length, 1);
+
+  const logged = Core.emptyExitTracker();
+  const logOpts = {
+    tracker: logged,
+    minExitCash: 5000000,
+    now: 10000,
+    logLines: ['CashoutCarl left the table'],
+  };
+  Core.detectTableExits([], table, Object.assign({}, logOpts, { logLines: [] }));
+  const instant = Core.detectTableExits(table, withoutRich, logOpts);
+  assert.equal(instant.length, 1);
+  assert.equal(instant[0].name, 'CashoutCarl');
+
+  const off = Core.emptyExitTracker();
+  const offOpts = { tracker: off, minExitCash: 0, now: 11000 };
+  Core.detectTableExits([], table, offOpts);
+  Core.detectTableExits(table, withoutRich, Object.assign({}, offOpts, { now: 11400 }));
+  assert.deepEqual(Core.detectTableExits(withoutRich, withoutRich, Object.assign({}, offOpts, { now: 11800 })), []);
+});
+
+test('spectating tables still detect high-stakes poker exits', () => {
+  const seats = [
+    seat({ name: 'Alpha', userId: '200001', stack: 8000000 }),
+    seat({ name: 'Bravo', userId: '200002', stack: 7000000 }),
+    seat({ name: 'Charlie', userId: '200003', stack: 9000000 }),
+    seat({ name: 'Delta', userId: '200004', stack: 6000000 }),
+    seat({ name: 'Echo', userId: '200005', stack: 5000000 }),
+    seat({ name: 'Foxtrot', userId: '200006', stack: 7000000 }),
+  ];
+  const opts = { tracker: Core.emptyExitTracker(), minExitCash: 5000000, now: 1000 };
+  Core.detectTableExits([], seats, opts);
+  const remaining = seats.filter((s) => s.name !== 'Charlie');
+  Core.detectTableExits(seats, remaining, Object.assign({}, opts, { now: 1400 }));
+  const fired = Core.detectTableExits(remaining, remaining, Object.assign({}, opts, { now: 1800 }));
+  assert.equal(fired.length, 1);
+  assert.equal(fired[0].name, 'Charlie');
+  assert.equal(fired[0].attackUrl, 'https://www.torn.com/loader.php?sid=attack&user2ID=200003');
+});
