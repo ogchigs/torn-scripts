@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Barracuda
 // @namespace    mug-desk
-// @version      1.5.7
-// @description  Personal mugging helper for Torn: a small target watchlist with hospital countdowns, an Item Market highlighter, a mug yield calculator, a profit log, Russian Roulette and Hold'em exit alerts, and the 24/7 Barracuda Radar feed. Uses only your own API key. Never attacks or clicks for you.
+// @version      1.5.8
+// @description  Personal mugging helper for Torn: a small target watchlist with hospital countdowns, an Item Market highlighter, a profit log, Russian Roulette and Hold'em exit alerts, and the 24/7 Barracuda Radar feed. Uses only your own Limited Access API key. Never attacks or clicks for you.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/ogchigs/torn-scripts/main/mug-desk.user.js
 // @downloadURL  https://raw.githubusercontent.com/ogchigs/torn-scripts/main/mug-desk.user.js
@@ -24,15 +24,16 @@
 
 // Compliance notes
 //   * Talks to api.torn.com, read-only, with your own key. Radar may also read public Weav3r bazaar
-//     listings (no key) and Torn Exchange active traders (your key). Optional FFScouter lookups use
-//     a key you save here and never log it. The 24/7 Barracuda Radar feed is optional. To confirm
+//     listings (no key) and Torn Exchange active traders (your key). Battle-stat estimates come from
+//     the 24/7 Barracuda Radar feed. The feed is optional. To confirm
 //     your Torn ID, Barracuda sends your saved key once to the Worker, which checks /user/basic and
 //     immediately discards the key. The Worker never stores or logs subscriber keys. No request is
 //     ever made to a Torn game page, and nothing is read from Torn's live data feeds.
 //   * Endpoints: /v2/user/{id}/profile and /v2/user/{id}/job for players you added or Radar found,
 //     /v2/user/{id}/faction when Skip Faction ID is set and the profile did not include a faction,
-//     /v2/user/timestamp for the clock, /v2/user/attacks when you tap Import Muggers or Sync My Mugs.
-//     Profile, job, faction and timestamp need a Public key. Attacks needs a Limited key.
+//     /v2/user/timestamp for the clock, /v2/user/attacks when you tap Import Muggers or Sync My Mugs,
+//     and /v2/key/info to confirm the saved key is Limited Access.
+//     Barracuda requires a Limited Access Torn API key.
 //   * At most 40 calls in any 60 seconds per device (Torn allows 100), shared between open tabs.
 //     Automatic checks are off until you turn them on, and pause while the tab is hidden.
 //   * The Item Market helper only marks up listings on the page you are looking at. It stops when
@@ -51,7 +52,7 @@
   // CORE: pure logic, no browser access (tested in Node)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.5.7';
+    const VERSION = '1.5.8';
     const LIMITS = {
       callsPerMinute: 40,
       windowMs: 60000,
@@ -324,7 +325,7 @@
         case 1: case 2: return stop('Torn did not accept this API key. Enter it again in Settings.');
         case 10: return stop('Torn is refusing this key because its owner is in federal jail.');
         case 13: return stop('Torn turned this key off because its owner has been inactive. Open Torn, then save the key again.');
-        case 16: return stop('This key cannot read player profiles. Create a Public key and save it in Settings.');
+        case 16: return stop('This key cannot read what Barracuda needs. Create a Limited Access key and save it in Settings.');
         case 18: return stop('This API key is paused. Unpause it in Torn, then save it again in Settings.');
         case 5: return wait(60, 'Torn says too many API calls were made with your key. Checks resume in a minute.');
         case 8: return wait(300, 'Torn is temporarily blocking API calls from this connection. Checks resume in 5 minutes.');
@@ -337,7 +338,7 @@
 
     // Mug 2.0: minPct = 0.05 * (1 + 0.05 * merits + plunderBonus), maxPct = 0.10 * (...).
     // Clothing Store Secret Pockets multiplies both by 0.25. `other` is an extra additive bonus
-    // kept for the calculator; Radar payouts pass other = 0.
+    // kept for mug math; Radar payouts pass other = 0.
     function mugEstimate(input) {
       const cash = clamp(input.cash, 0, Number.MAX_SAFE_INTEGER, 0);
       const plunderBonus = clamp(input.plunderBonus != null ? input.plunderBonus : (clamp(input.plunder, 0, 100, 0) / 100), 0, 1, 0);
@@ -1783,6 +1784,63 @@
         + ' ' + pad2(d.getUTCHours()) + ':' + pad2(d.getUTCMinutes()) + ' TCT';
     }
 
+    const LIMITED_ACCESS_LEVEL = 3;
+    const LIMITED_KEY_CREATE_URL = 'https://www.torn.com/preferences.php#tab=api?step=addNewKey&title=Barracuda&type=3';
+    const LIMITED_KEY_MESSAGE = 'Barracuda needs a Limited Access Torn API key. Create a Limited Access key and save it in Settings.';
+
+    function parseKeyInfo(data) {
+      const src = data && typeof data === 'object' ? data : {};
+      const info = src.info && typeof src.info === 'object' ? src.info : src;
+      const access = info.access && typeof info.access === 'object' ? info.access : {};
+      const rawLevel = info.access_level != null ? info.access_level
+        : access.level != null ? access.level
+          : src.access_level;
+      const level = Number(rawLevel);
+      const accessType = cleanText(info.access_type || access.type || src.access_type || '', 40);
+      return {
+        accessLevel: Number.isFinite(level) ? level : null,
+        accessType,
+      };
+    }
+
+    function keyAccessDecision(data) {
+      const parsed = parseKeyInfo(data);
+      if (parsed.accessLevel == null) {
+        return {
+          ok: false,
+          retry: true,
+          limited: false,
+          accessLevel: null,
+          accessType: parsed.accessType,
+          message: 'Torn did not say what this key can do. Try again in a moment.',
+        };
+      }
+      if (parsed.accessLevel < LIMITED_ACCESS_LEVEL) {
+        const kind = parsed.accessType || 'below Limited Access';
+        return {
+          ok: false,
+          retry: false,
+          limited: false,
+          accessLevel: parsed.accessLevel,
+          accessType: parsed.accessType,
+          message: 'Barracuda needs a Limited Access Torn API key. This key is ' + kind + '. Create a Limited Access key and save it in Settings.',
+        };
+      }
+      return {
+        ok: true,
+        retry: false,
+        limited: true,
+        accessLevel: parsed.accessLevel,
+        accessType: parsed.accessType,
+        message: 'Limited Access key saved and working.',
+      };
+    }
+
+    function dropTarget(targets, id) {
+      const pid = String(id || '');
+      return (Array.isArray(targets) ? targets : []).filter((t) => t && String(t.id) !== pid);
+    }
+
     function licenseBalanceView(license, now) {
       const row = license && typeof license === 'object' ? license : {};
       const t = Math.max(0, Math.floor(Number(now) || 0));
@@ -1825,6 +1883,8 @@
       REJECT_TTL, DEFAULT_SKIP_FACTION, MARKET_FEE, LIKELY_WEIGHT,
       normalizeWorkerAlerts, newWorkerPings, compactSeenWorkerIds, workerPingKey,
       formatLicenseExpiry, licenseBalanceView,
+      LIMITED_ACCESS_LEVEL, LIMITED_KEY_CREATE_URL, LIMITED_KEY_MESSAGE,
+      parseKeyInfo, keyAccessDecision, dropTarget,
     };
   })();
 
@@ -2066,6 +2126,23 @@
     return pdaKeyReady && getSettings().usePdaKey ? PDA_KEY : '';
   }
 
+  function savedKeyAccess() {
+    return asMap(store.get('keyAccess', {}));
+  }
+  function rememberKeyAccess(key, decision) {
+    if (!key || !decision || decision.retry) return;
+    store.set('keyAccess', {
+      key,
+      ok: !!decision.ok,
+      accessLevel: decision.accessLevel,
+      accessType: decision.accessType || '',
+    });
+  }
+  function keyAccessBlocked() {
+    const rec = savedKeyAccess();
+    return rec.ok === false && rec.key && rec.key === apiKey();
+  }
+
   const localSec = () => Date.now() / 1000;
   function clockOffset() {
     const c = asMap(store.get('clock', {}));
@@ -2125,10 +2202,13 @@
 
   async function callTorn(path, opts) {
     const options = opts || {};
-    const key = apiKey();
-    if (!key) throw new ApiProblem({ action: 'stop', waitSec: 0, message: 'Add your API key in Settings to check targets.' });
+    const key = options.key || apiKey();
+    if (!key) throw new ApiProblem({ action: 'stop', waitSec: 0, message: 'Add your Limited Access API key in Settings to check targets.' });
+    if (!options.key && path !== '/key/info' && keyAccessBlocked()) {
+      throw new ApiProblem({ action: 'stop', waitSec: 0, message: Core.LIMITED_KEY_MESSAGE });
+    }
     for (let attempt = 0; attempt < 2; attempt++) {
-      if (pauseLeft() > 0) throw new ApiProblem({ action: 'paused', waitSec: 0, message: getPause().message || 'Checks are paused.' });
+      if (!options.ignorePause && pauseLeft() > 0) throw new ApiProblem({ action: 'paused', waitSec: 0, message: getPause().message || 'Checks are paused.' });
       for (let wait = await takeCallSlot(); wait; wait = await takeCallSlot()) await sleep(Math.min(wait, 2000));
       const url = 'https://api.torn.com/v2' + path + (path.includes('?') ? '&' : '?')
         + 'comment=MugDesk&timestamp=' + Math.floor(Date.now() / 1000)
@@ -2155,8 +2235,8 @@
         info = { action: 'wait', waitSec: 15, message: 'Could not reach the Torn API. Check your connection; checks resume in 15 seconds.' };
       }
       // A key that was replaced while this call was running must not be marked bad.
-      if (!options.soft && info.action === 'stop' && apiKey() === key) store.keep('pause', { stopped: true, message: info.message });
-      if (!options.soft && info.action === 'wait') store.keep('pause', { at: localSec(), until: localSec() + info.waitSec, message: info.message });
+      if (!options.soft && !options.key && info.action === 'stop' && apiKey() === key) store.keep('pause', { stopped: true, message: info.message });
+      if (!options.soft && !options.key && info.action === 'wait') store.keep('pause', { at: localSec(), until: localSec() + info.waitSec, message: info.message });
       throw new ApiProblem(info);
     }
     throw new ApiProblem({ action: 'stop', waitSec: 0, message: 'Torn did not receive your API key. Enter it again in Settings.' });
@@ -2340,7 +2420,7 @@
     const target = { id, note: Core.cleanText(note, Core.LIMITS.maxNote), source: Core.SOURCES.includes(source) ? source : 'Other', addedAt: Math.floor(localSec()) };
     if (!store.set('targets', [target].concat(targets))) return { ok: false, message: 'This device would not save the target. Its storage may be full.' };
     if (apiKey()) checkTarget(id).catch(() => {});
-    return { ok: true, message: apiKey() ? 'Added.' : 'Added. Save an API key in Settings to see their status.' };
+    return { ok: true, message: apiKey() ? 'Added.' : 'Added. Save a Limited Access API key in Settings to see their status.' };
   }
 
   function removeTarget(id) {
@@ -2352,7 +2432,7 @@
     const snap = snaps[id];
     delete snaps[id];
     store.keep('snaps', snaps);
-    store.set('targets', targets.filter((t) => t.id !== id));
+    store.set('targets', Core.dropTarget(targets, id));
     const alerted = asMap(store.get('alerted', {}));
     const record = alerted[id];
     delete alerted[id];
@@ -2710,7 +2790,7 @@
     if (!s.exchange || radarPaused()) return;
     const key = apiKey();
     if (!key) {
-      radar.note = 'Save an API key in Settings to watch Torn Exchange traders.';
+      radar.note = 'Save a Limited Access API key in Settings to watch Torn Exchange traders.';
       return;
     }
     const now = localSec();
@@ -2779,8 +2859,8 @@
     const s = getSettings();
     return {
       on: s.useWorkerFeed !== false,
-      url: String(s.workerFeedUrl || '').trim(),
-      token: typeof s.workerToken === 'string' ? s.workerToken.trim() : '',
+      url: DEFAULTS.workerFeedUrl,
+      token: '',
       pollSec: Core.clamp(s.workerPollSec, 6, 60, 12),
     };
   }
@@ -3042,7 +3122,7 @@
       }
       if (!data || res.status >= 400 || data.ok === false) {
         radar.workerNote = res.status === 401 || res.status === 403
-          ? 'Could not open the Radar feed. Tap Check Payment, or check the custom access token in Advanced.'
+          ? 'Could not open the Radar feed. Tap Check Payment.'
           : 'Could not read the 24/7 Radar feed.';
         return;
       }
@@ -3674,12 +3754,12 @@
   }
 
   async function importMuggers() {
-    if (!apiKey()) { say('Save an API key in Settings first.', true); return; }
+    if (!apiKey()) { say('Save a Limited Access API key in Settings first.', true); return; }
     say('Reading your recent incoming attacks...');
     try {
       const data = await callTorn('/user/attacks?filters=incoming&limit=50', {
         soft: true,
-        softMessage: 'Importing people who mugged you needs a Limited API key that can read attacks.',
+        softMessage: 'Importing people who mugged you needs a Limited Access API key that can read attacks.',
       });
       let myId = '';
       try {
@@ -3805,8 +3885,8 @@
     pointer-events: auto; flex: none; max-height: min(64vh, 580px, var(--room)); display: flex; flex-direction: column;
     background: var(--ground); border-top: 2px solid var(--brass); box-shadow: 0 -4px 18px rgba(0,0,0,.5);
   }
-  .tabs { display: flex; flex-wrap: wrap; align-items: stretch; border-bottom: 1px solid var(--line); flex: none; }
-  .tabs button { flex: 1 1 4.6em; min-width: 0; min-height: 44px; padding: 6px 4px; border: 0; border-radius: 0; color: var(--quiet); white-space: normal; line-height: 1.2; }
+  .tabs { display: flex; flex-wrap: nowrap; align-items: stretch; border-bottom: 1px solid var(--line); flex: none; }
+  .tabs button { flex: 1 1 0; min-width: 0; min-height: 44px; padding: 6px 4px; border: 0; border-radius: 0; color: var(--quiet); white-space: nowrap; line-height: 1.2; }
   .tabs button[aria-selected=true] { color: var(--text); font-weight: 650; box-shadow: inset 0 -3px 0 var(--brass); }
   .tabs .close { flex: 0 0 52px; padding: 0 8px; border-left: 1px solid var(--line); color: var(--text); white-space: nowrap; }
   .body { overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; padding: 12px; flex: 1 1 auto; padding-bottom: max(12px, env(safe-area-inset-bottom)); }
@@ -3846,9 +3926,7 @@
   .memo { overflow-wrap: anywhere; }
   .acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
   .acts .btn:first-child { flex: 1 1 auto; }
-
-  .yield { margin: 14px 0 6px; padding-top: 12px; border-top: 1px solid var(--line); }
-  .yield strong { display: block; font-size: 24px; line-height: 1.2; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .target .acts .delete { min-height: 44px; min-width: 72px; flex: 1 1 72px; }
   table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; margin: 8px 0; }
   th, td { text-align: right; padding: 6px 4px; border-bottom: 1px solid var(--line); font-weight: 400; vertical-align: top; }
   th:first-child, td:first-child { text-align: left; }
@@ -3885,7 +3963,6 @@
   .pnl div { background: var(--raised); border: 1px solid var(--line); border-radius: 6px; padding: 8px; }
   .pnl small { display: block; color: var(--quiet); font-size: 12px; }
   .pnl strong { display: block; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-  .buy-yield { margin: 10px 0 6px; }
   .radar-row .head button.plain { min-height: 40px; min-width: 40px; padding: 0; }
 
   /* Alerts sit at the bottom, away from Torn's header and menu. Taps pass through all but their buttons. */
@@ -3916,10 +3993,6 @@
   .balance-card dt { color: var(--quiet); font-size: 13px; }
   .balance-card dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
   .feed-status { margin: 4px 0 0; color: var(--quiet); font-size: 13px; }
-  details.advanced { margin: 16px 0 0; border: 1px solid var(--line); border-radius: 10px; background: var(--raised); }
-  details.advanced summary { min-height: 44px; padding: 10px 12px; cursor: pointer; font-weight: 650; list-style-position: inside; }
-  details.advanced .advanced-body { padding: 0 12px 12px; display: grid; gap: 8px; }
-  details.advanced .terms { margin-top: 4px; }
   .toast:not(.settling) a, .toast:not(.settling) button { pointer-events: auto; }
   .toast.settling a, .toast.settling button { pointer-events: none; }
   .notices.passive .toast a, .notices.passive .toast button { display: none; }
@@ -3927,9 +4000,10 @@
   .announcer { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
   @media (max-width: 420px) {
-    .tabs button { padding: 6px 3px; font-size: 13px; }
-    .tabs .close { flex-basis: 48px; padding: 0 6px; font-size: 13px; }
+    .tabs button { padding: 6px 2px; font-size: 13px; }
+    .tabs .close { flex: 0 0 48px; padding: 0 6px; font-size: 13px; }
     .grid { grid-template-columns: minmax(0, 1fr); }
+    .target .acts a.btn, .target .acts button { flex: 1 1 calc(50% - 6px); min-height: 44px; }
     .bar label { margin-left: 0; width: 100%; }
     .balance-card dl { grid-template-columns: minmax(0, 1fr); }
   }
@@ -4003,7 +4077,7 @@
   });
 
   // ---- drawer ---------------------------------------------------------
-  const TABS = [['targets', 'Targets'], ['radar', 'Radar'], ['calc', 'Calculator'], ['log', 'Mug log'], ['settings', 'Settings']];
+  const TABS = [['targets', 'Targets'], ['radar', 'Radar'], ['log', 'Mug log'], ['settings', 'Settings']];
   const messageText = h('span', { role: 'status' });
   const undoButton = h('button', { type: 'button', hidden: true }, 'Undo');
   const message = h('div', { class: 'message', hidden: true }, messageText, undoButton);
@@ -4036,7 +4110,6 @@
     if (id === 'log') renderLog();
     if (id === 'targets') { suggestTarget(); renderTargets(); scanPeople(); }
     if (id === 'radar') { loadItemCatalog(); renderRadar(); }
-    if (id === 'calc') renderCalc(false);
     if (id === 'settings') renderSettings();
     showAlerts();
   }
@@ -4275,7 +4348,7 @@
       renderRr();
     },
   }, Core.STAKE_OPTIONS.map((n) => h('option', { value: n }, n ? Core.formatShort(n) : 'Off')));
-  const rrFfNote = h('p', { class: 'note' }, 'Save an FFScouter key in Settings to show battle-stat estimates on these RR rows.');
+  const rrFfNote = h('p', { class: 'note' }, 'Battle-stat estimates show here when the Radar feed has them.');
   rrBox.append(
     h('h3', null, 'Russian Roulette'),
     h('p', { class: 'note' }, 'Open games on this page. Watch a game to get an alert when it ends. Auto-watch covers high-stakes games for this visit only and does not add them to your target list.'),
@@ -4292,7 +4365,7 @@
       renderPokerExits();
     },
   }, Core.STAKE_OPTIONS.map((n) => h('option', { value: n }, n ? Core.formatShort(n) : 'Off')));
-  const pokerFfNote = h('p', { class: 'note' }, 'Save an FFScouter key in Settings to show battle-stat estimates on poker exits.');
+  const pokerFfNote = h('p', { class: 'note' }, 'Battle-stat estimates show here when the Radar feed has them.');
   pokerBox.append(
     h('h3', null, 'Poker exits'),
     h('p', { class: 'note' }, 'Players already seated at this Hold\'em table. When someone leaves with enough cash, Barracuda shows an Attack banner. Attack and Profile are links you tap.'),
@@ -4301,7 +4374,7 @@
     pokerExitList);
   const peopleBox = h('div', { class: 'people-list card', hidden: true });
   const peopleList = h('ul');
-  const peopleNote = h('p', { class: 'note' }, 'Players already listed on this page. Sorted by Fair Fight when an FFScouter key is saved.');
+  const peopleNote = h('p', { class: 'note' }, 'Players already listed on this page. Sorted by Fair Fight when battle-stat estimates are available.');
   peopleBox.append(h('h3', null, 'People'), peopleNote, peopleList);
   const intervalSelect = h('select', {
     'aria-label': 'Check targets automatically',
@@ -4312,7 +4385,7 @@
     },
   }, Core.INTERVALS.map((s) => h('option', { value: s }, s === 0 ? 'Off' : s < 60 ? s + ' sec' : s / 60 + ' min')));
   const emptyTargets = h('p', { class: 'note' }, 'No targets yet. Add someone you spotted at Russian Roulette, a poker table, or the Item Market. Their status and hospital timer will show here.');
-  const targetsFfNote = h('p', { class: 'note' }, 'Save an FFScouter key in Settings to show battle-stat estimates on mug targets.');
+  const targetsFfNote = h('p', { class: 'note' }, 'Battle-stat estimates show on mug targets when the Radar feed has them.');
   const targetList = h('ul');
   panes.targets = h('div', null,
     h('div', { class: 'bar card' }, newButton, refreshButton, importButton, h('label', null, 'Auto-check', intervalSelect)),
@@ -4335,7 +4408,10 @@
         h('a', { class: 'btn', href: Core.profileUrl(t.id) }, 'Profile'),
         h('button', { type: 'button', onclick: () => startLog(t.id) }, 'Log mug'),
         h('button', { type: 'button', onclick: () => { markMugged(t.id); say('Mug protection started for 12 hours.'); renderTargets(); renderRadar(); } }, 'Mugged'),
-        h('button', { type: 'button', class: 'plain', onclick: () => removeTarget(t.id) }, 'Remove')));
+        h('button', {
+          type: 'button', class: 'delete',
+          onclick: (e) => { e.preventDefault(); e.stopPropagation(); removeTarget(t.id); },
+        }, 'Delete')));
     return r;
   }
 
@@ -4447,7 +4523,8 @@
 
   function subscribeSteps() {
     return h('ol', { class: 'subscribe-steps' },
-      h('li', null, 'Save your Torn API key in Barracuda (Public or Limited access is enough).'),
+      h('li', null, 'Save a Limited Access Torn API key in Barracuda. ',
+        h('a', { href: Core.LIMITED_KEY_CREATE_URL }, 'Create a Limited Access key'), '.'),
       h('li', null,
         'Send ', h('b', null, '1 Xanax'), ' to ',
         h('a', { href: OWNER_PROFILE_URL }, 'OGChigs [2133812]'),
@@ -4884,111 +4961,6 @@
     pill.classList.toggle('closing', next !== undefined && next <= Core.LIMITS.exitWarnSec);
   }
 
-  // ---- calculator tab -------------------------------------------------
-  const numberInput = (attrs) => h('input', Object.assign({ type: 'number', inputmode: 'decimal', min: 0, oninput: () => renderCalc(true) }, attrs));
-  const calc = {
-    cash: h('input', { type: 'text', autocomplete: 'off', autocapitalize: 'off', placeholder: '50m', oninput: () => renderCalc(false) }),
-    plunder: numberInput({ max: 100, step: 'any' }), merits: numberInput({ max: 10, step: 1, inputmode: 'numeric' }),
-    other: numberInput({ max: 100, step: 'any' }), energy: numberInput({ max: 1000, step: 1, value: Core.MUG.energy }),
-    clothing: h('input', { type: 'checkbox', onchange: () => renderCalc(false) }),
-    result: h('strong'), detail: h('div'),
-    buyUnit: h('input', { type: 'text', autocomplete: 'off', autocapitalize: 'off', placeholder: '1.2m', oninput: () => renderCalc(false) }),
-    buyQty: h('input', { type: 'number', inputmode: 'numeric', min: 1, step: 1, value: 1, oninput: () => renderCalc(false) }),
-    buyMarket: h('input', { type: 'text', autocomplete: 'off', autocapitalize: 'off', placeholder: '1.5m', oninput: () => renderCalc(false) }),
-    buyResult: h('strong'), buyDetail: h('div'),
-  };
-  panes.calc = h('div', null,
-    h('div', { class: 'card' },
-      h('h3', null, 'Mug estimate'),
-      h('div', { class: 'grid' },
-        h('label', { class: 'field wide' }, 'Cash they may be holding', calc.cash),
-        h('label', { class: 'field' }, 'Masterful Looting (0-10)', calc.merits),
-        h('label', { class: 'field' }, 'Plunder weapon %', calc.plunder),
-        h('label', { class: 'field' }, 'Faction or job bonus %', calc.other),
-        h('label', { class: 'field' }, 'Energy per mug', calc.energy),
-        h('label', { class: 'check wide' }, calc.clothing, 'Target works at a 7-star Clothing Store (75% less)')),
-      h('div', { class: 'yield', role: 'status' }, calc.result, calc.detail),
-      h('p', { class: 'note' }, 'A mug takes 5% to 10% of cash on hand, plus Masterful Looting and Plunder. Clothing Store workers keep more, so the take is smaller. Low rolls are more common. If they were mugged in the last 12 hours, expect less.')),
-    h('div', { class: 'card' },
-      h('h3', null, 'Buy then mug'),
-      h('div', { class: 'grid' },
-        h('label', { class: 'field' }, 'Unit price', calc.buyUnit),
-        h('label', { class: 'field' }, 'Quantity', calc.buyQty),
-        h('label', { class: 'field wide' }, 'Market price each', calc.buyMarket)),
-      h('div', { class: 'yield buy-yield', role: 'status' }, calc.buyResult, calc.buyDetail),
-      h('p', { class: 'note' }, 'This assumes you pay the seller, then mug the cash you just handed them. Bazaar resale has no fee. Item Market resale keeps 95% after Torn\'s 5% fee.')));
-
-  function renderCalc(save) {
-    const bonus = {
-      plunder: Core.clamp(calc.plunder.value, 0, 100, 0),
-      merits: Math.round(Core.clamp(calc.merits.value, 0, 10, 0)),
-      other: Core.clamp(calc.other.value, 0, 100, 0),
-    };
-    if (save && !store.set('settings', Object.assign(getSettings(), bonus))) {
-      say('This device would not save your bonuses. Its storage may be full.', true);
-    }
-    const cash = Core.parseMoney(calc.cash.value);
-    const est = Core.mugEstimate({
-      cash: cash || 0, plunder: bonus.plunder, merits: bonus.merits, other: bonus.other,
-      clothing: calc.clothing.checked, energy: calc.energy.value,
-    });
-    const pct = (r) => (r * 100).toFixed(2).replace(/\.?0+$/, '') + '%';
-    if (calc.cash.value.trim() && cash === null) {
-      setText(calc.result, 'Enter cash like 50m or 1,250,000');
-    } else {
-      setText(calc.result, cash ? Core.formatMoney(est.low) + ' to ' + Core.formatMoney(est.high) : pct(est.lowRate) + ' to ' + pct(est.highRate) + ' of their cash');
-    }
-    setText(calc.detail, cash
-      ? pct(est.lowRate) + ' to ' + pct(est.highRate) + ' of their cash'
-        + (est.lowPerEnergy === null ? '' : ', or ' + Core.formatShort(est.lowPerEnergy) + ' to ' + Core.formatShort(est.highPerEnergy) + ' per energy')
-      : 'Enter an amount to see dollars.');
-    renderBuyMug(bonus);
-  }
-
-  function renderBuyMug(bonus) {
-    const unit = Core.parseMoney(calc.buyUnit.value);
-    const qty = Math.max(1, Math.round(Core.clamp(calc.buyQty.value, 1, 1e9, 1)));
-    const market = calc.buyMarket.value.trim() ? Core.parseMoney(calc.buyMarket.value) : 0;
-    if (calc.buyUnit.value.trim() && unit === null) {
-      setText(calc.buyResult, 'Enter a unit price like 1.2m or 1,200,000');
-      setText(calc.buyDetail, '');
-      return;
-    }
-    if (calc.buyMarket.value.trim() && market === null) {
-      setText(calc.buyResult, 'Enter a market price like 1.5m or 1,500,000');
-      setText(calc.buyDetail, '');
-      return;
-    }
-    if (!unit) {
-      setText(calc.buyResult, 'Enter unit price, quantity and market price');
-      setText(calc.buyDetail, 'Shows net cost per item after a likely mug, break-even %, and $ per energy.');
-      return;
-    }
-    const math = Core.buyMugMath({
-      unitPrice: unit, qty, marketPrice: market || 0,
-      merits: bonus.merits, plunder: bonus.plunder, clothing: calc.clothing.checked,
-    });
-    const pct = (r) => (r * 100).toFixed(2).replace(/\.?0+$/, '') + '%';
-    setText(calc.buyResult, Core.formatMoney(math.netUnitLikely) + ' net each after likely mug');
-    setText(calc.buyDetail, 'Spend ' + Core.formatMoney(math.totalSpend)
-      + ', likely mug ' + Core.formatMoney(math.likelyMug)
-      + ' (' + pct(math.likelyPct) + '). Best/worst net '
-      + Core.formatMoney(math.netUnitBest) + ' / ' + Core.formatMoney(math.netUnitWorst)
-      + '. Break-even mug ' + pct(math.breakEvenPct) + ' bazaar, ' + pct(math.breakEvenPctMarket) + ' market. '
-      + 'Bazaar profit ' + Core.formatMoney(math.netProfitBazaar)
-      + ' (' + Core.formatShort(math.profitPerEnergy) + '/e). Market after 5% fee '
-      + Core.formatMoney(math.netProfitMarket) + '.');
-  }
-
-  function fillBuyMug(unit, qty, market) {
-    if (unit) calc.buyUnit.value = String(Math.round(unit));
-    if (qty) calc.buyQty.value = String(qty);
-    if (market) calc.buyMarket.value = String(Math.round(market));
-    renderCalc(false);
-    toggleDrawer(true);
-    showTab('calc');
-  }
-
   // ---- log tab --------------------------------------------------------
   const logTarget = h('input', { type: 'text', autocomplete: 'off', placeholder: 'Name or ID' });
   const logAmount = h('input', { type: 'text', autocomplete: 'off', autocapitalize: 'off', placeholder: '1,250,000' });
@@ -5057,12 +5029,12 @@
   }
 
   async function syncMyMugs() {
-    if (!apiKey()) { say('Save an API key in Settings first.', true); return; }
+    if (!apiKey()) { say('Save a Limited Access API key in Settings first.', true); return; }
     say('Reading your recent outgoing mugs...');
     try {
       const data = await callTorn('/user/attacks?filters=outgoing&limit=50', {
         soft: true,
-        softMessage: 'Adding recent mugs needs a Limited API key that can read attacks.',
+        softMessage: 'Adding recent mugs needs a Limited Access API key that can read attacks.',
       });
       let myId = '';
       try {
@@ -5144,12 +5116,9 @@
   }
 
   // ---- settings tab ---------------------------------------------------
-  const keyInput = h('input', { type: 'password', autocomplete: 'off', placeholder: '16-character key', maxlength: 32 });
+  const keyInput = h('input', { type: 'password', autocomplete: 'off', placeholder: '16-character Limited Access key', maxlength: 32 });
   const keyState = h('p', { class: 'note', role: 'status' });
-  const forgetKey = h('button', { type: 'button', onclick: () => { store.del('key'); store.del('pause'); store.del('barracudaSessionToken'); store.del('barracudaLicense'); say('Key removed from this device.'); renderSettings(); renderLicenseUi(); } }, 'Remove key');
-  const ffKeyInput = h('input', { type: 'password', autocomplete: 'off', placeholder: 'FFScouter key', maxlength: 32 });
-  const ffKeyState = h('p', { class: 'note', role: 'status' });
-  const forgetFfKey = h('button', { type: 'button', onclick: () => { store.del('ffKey'); store.del('ffcache'); say('FFScouter key removed from this device.'); renderSettings(); } }, 'Remove FFScouter key');
+  const forgetKey = h('button', { type: 'button', onclick: () => { store.del('key'); store.del('keyAccess'); store.del('pause'); store.del('barracudaSessionToken'); store.del('barracudaLicense'); say('Key removed from this device.'); renderSettings(); renderLicenseUi(); } }, 'Remove key');
   const settingsHideClothing = h('input', { type: 'checkbox', onchange: () => {
     setSetting('hideClothing', settingsHideClothing.checked, settingsHideClothing.checked ? 'Clothing Store workers are hidden on Radar.' : 'Clothing Store workers stay visible with a warning.');
     renderSettings(); renderRadar();
@@ -5215,7 +5184,7 @@
     checkSetting('activityAlerts', 'Status change alerts'),
     checkSetting('market', 'Highlight valuable Item Market listings', () => refreshMarket()),
     checkSetting('watchAll', 'Show Watch seller on every listing', () => refreshMarket()),
-    checkSetting('usePdaKey', 'Use the key already in Torn PDA when none is saved here', () => renderSettings()),
+    checkSetting('usePdaKey', 'Use the Limited Access key already in Torn PDA when none is saved here', () => { renderSettings(); enforceSavedKeyAccess(); }),
   ];
   const [soundCheck, activityCheck, marketCheck, watchAllCheck, pdaCheck] = checks;
   const thresholdInput = h('input', {
@@ -5234,62 +5203,67 @@
     if (workerFeedOn.checked) pollWorkerFeed(true);
     renderSettings();
   } });
-  const workerFeedUrl = h('input', {
-    type: 'url', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false',
-    onchange: () => {
-      const v = workerFeedUrl.value.trim();
-      setSetting('workerFeedUrl', v, v ? 'Custom feed URL saved.' : 'Custom feed URL cleared.');
-      workerFeedUrl.value = getSettings().workerFeedUrl || '';
-      if (getSettings().useWorkerFeed !== false) pollWorkerFeed(true);
-      renderSettings();
-    },
-  });
-  const workerToken = h('input', {
-    type: 'password', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false',
-    onchange: () => {
-      const v = workerToken.value.trim();
-      setSetting('workerToken', v, v ? 'Custom access token saved on this device.' : 'Custom access token cleared.');
-      workerToken.value = '';
-      renderSettings();
-    },
-  });
   const workerFeedState = h('p', { class: 'feed-status', role: 'status' });
   const term = (a, b) => h('tr', null, h('th', null, a), h('td', null, b));
+  let keyCheckBusy = false;
+  async function confirmLimitedKey(key) {
+    const data = await callTorn('/key/info', {
+      key,
+      soft: true,
+      ignorePause: true,
+      softMessage: 'Could not check this API key.',
+    });
+    return Core.keyAccessDecision(data);
+  }
+  async function enforceSavedKeyAccess() {
+    const key = apiKey();
+    if (!key) return { ok: false, error: 'no_key' };
+    try {
+      const decision = await confirmLimitedKey(key);
+      if (decision.retry) return decision;
+      rememberKeyAccess(key, decision);
+      if (!decision.ok) {
+        store.keep('pause', { stopped: true, message: decision.message });
+        if (!drawer.hidden && currentTab === 'settings') renderSettings();
+        return decision;
+      }
+      return decision;
+    } catch (e) {
+      return {
+        ok: false,
+        retry: true,
+        message: 'Could not reach Torn to check this API key. Your saved key was left as it was.',
+      };
+    }
+  }
   const keyForm = h('form', {
     class: 'grid',
     onsubmit: (e) => {
       e.preventDefault();
       const key = keyInput.value.trim();
       if (!/^[A-Za-z0-9]{16}$/.test(key)) { say('A Torn API key is 16 letters and numbers.', true); return; }
-      keyInput.value = '';
-      store.del('pause');
-      if (!store.set('key', key)) { say('This device would not save the key. Its storage may be full.', true); return; }
-      say('Testing the key...');
-      const result = (text, problem) => { if (apiKey() === key) { say(text, problem); renderSettings(); } };
-      syncClock(true).then(() => {
-        result('Key saved and working.');
+      if (keyCheckBusy) return;
+      keyCheckBusy = true;
+      say('Checking that this is a Limited Access key...');
+      confirmLimitedKey(key).then((decision) => {
+        if (!decision.ok) { say(decision.message, true); return; }
+        keyInput.value = '';
+        store.del('pause');
+        if (!store.set('key', key)) { say('This device would not save the key. Its storage may be full.', true); return; }
+        rememberKeyAccess(key, decision);
+        say(decision.message);
+        syncClock(true).catch(() => {});
         refreshBarracudaBalance();
-      }, (err) => result(err.message, true));
-      renderSettings();
+        renderSettings();
+      }, () => {
+        say('Could not reach Torn to check this key. Your saved key was left as it was.', true);
+      }).finally(() => { keyCheckBusy = false; });
     },
   },
-  h('label', { class: 'field wide' }, 'Your Torn API key (Public is enough)', keyInput),
+  h('label', { class: 'field wide' }, 'Your Limited Access Torn API key', keyInput),
+  h('p', { class: 'note wide' }, 'Barracuda needs a Limited Access key. ',
+    h('a', { href: Core.LIMITED_KEY_CREATE_URL }, 'Create a Limited Access key'), '.'),
   h('button', { type: 'submit', class: 'strong' }, 'Save key'), forgetKey);
-  const ffKeyForm = h('form', {
-    class: 'grid',
-    onsubmit: (e) => {
-      e.preventDefault();
-      const key = ffKeyInput.value.trim();
-      if (!/^[A-Za-z0-9]{8,32}$/.test(key)) { say('Enter the FFScouter API key.', true); return; }
-      ffKeyInput.value = '';
-      if (!store.set('ffKey', key)) { say('This device would not save the FFScouter key. Its storage may be full.', true); return; }
-      say('FFScouter key saved on this device.');
-      queueFfLookup();
-      renderSettings();
-    },
-  },
-  h('label', { class: 'field wide' }, 'FFScouter API key (optional)', ffKeyInput),
-  h('button', { type: 'submit', class: 'strong' }, 'Save FFScouter key'), forgetFfKey);
   panes.settings = h('div', null,
     settingsBalance,
     h('div', { class: 'card stack' },
@@ -5311,6 +5285,7 @@
       h('p', { class: 'note' }, 'Sound works after you tap the page once. After opening a new Torn page, tap anywhere to turn sound back on.')),
     h('div', { class: 'card stack' },
       h('h3', null, 'API key'),
+      h('p', { class: 'note' }, 'A Limited Access Torn API key is required.'),
       keyForm, keyState, pdaKeyReady ? pdaCheck.node : null,
       h('div', { class: 'acts' },
         h('button', { type: 'button', onclick: () => { retryNow(); importMuggers(); } }, 'Import people who mugged you'),
@@ -5325,23 +5300,18 @@
       h('h3', null, 'Item Market'), marketCheck.node, watchAllCheck.node,
       h('label', { class: 'field' }, 'Highlight listings worth at least', thresholdInput),
       marketState),
-    h('details', { class: 'advanced' },
-      h('summary', null, 'Advanced'),
-      h('div', { class: 'advanced-body' },
-        h('label', { class: 'field wide' }, 'Custom feed URL', workerFeedUrl),
-        h('label', { class: 'field wide' }, 'Custom access token', workerToken),
-        h('p', { class: 'note' }, 'Change these only if you were given a custom feed. Check Payment is enough for everyday use.'),
-        ffKeyForm, ffKeyState,
-        h('label', { class: 'field' }, 'Skip faction ID (blank = off)', settingsSkipFaction),
-        clearRejectsButton,
-        licenseNote,
-        h('table', { class: 'terms' }, h('tbody', null,
-          term('Data storage', 'Only on this device, until you delete it'),
-          term('Data sharing', 'Ignored players and mug IDs are sent to Barracuda Radar after your Torn ID is confirmed'),
-          term('Purpose of use', 'Status and hospital timers of players you add, plus Radar sale and trader alerts'),
-          term('Key storage and sharing', 'Stored on this device, sent to api.torn.com, and sent once to confirm your Torn ID. The key is discarded immediately after that check'),
-          term('Key access level', 'Public: profile, job, faction, timestamp. Limited: importing people who mugged you and adding recent mugs'))),
-        h('p', { class: 'note' }, 'Barracuda ' + Core.VERSION + '. Uses up to ' + Core.LIMITS.callsPerMinute + ' of your 100 API calls per minute on each device. Other scripts on your account count toward the same 100. Radar reads Weav3r without a key and Torn Exchange with your key. FFScouter lookups are saved for 30 minutes.'))));
+    h('div', { class: 'card stack' },
+      h('h3', null, 'Radar filters'),
+      h('label', { class: 'field' }, 'Skip faction ID (blank = off)', settingsSkipFaction),
+      clearRejectsButton,
+      licenseNote,
+      h('table', { class: 'terms' }, h('tbody', null,
+        term('Data storage', 'Only on this device, until you delete it'),
+        term('Data sharing', 'Ignored players and mug IDs are sent to Barracuda Radar after your Torn ID is confirmed'),
+        term('Purpose of use', 'Status and hospital timers of players you add, plus Radar sale and trader alerts'),
+        term('Key storage and sharing', 'Stored on this device, sent to api.torn.com, and sent once to confirm your Torn ID. The key is discarded immediately after that check'),
+        term('Key access level', 'Limited Access is required for Barracuda'))),
+      h('p', { class: 'note' }, 'Barracuda ' + Core.VERSION + '. Uses up to ' + Core.LIMITS.callsPerMinute + ' of your 100 API calls per minute on each device. Other scripts on your account count toward the same 100. Radar reads Weav3r without a key and Torn Exchange with your key. Battle-stat estimates come from the 24/7 Radar feed.')));
 
   function feedStatusText() {
     const s = getSettings();
@@ -5365,24 +5335,23 @@
     if (shadow.activeElement !== settingsMaxFF) settingsMaxFF.value = String(Core.clamp(s.maxFF, 0, 10, 0));
     if (shadow.activeElement !== settingsSkipFaction) settingsSkipFaction.value = skipFactionId();
     workerFeedOn.checked = s.useWorkerFeed !== false;
-    if (shadow.activeElement !== workerFeedUrl) workerFeedUrl.value = s.workerFeedUrl || '';
-    if (shadow.activeElement !== workerToken) workerToken.placeholder = s.workerToken ? 'Token saved on this device' : 'Leave blank to use Check Payment';
     setText(workerFeedState, feedStatusText());
     renderLicenseUi();
     clearRejectsButton.disabled = !getBlacklist().length && !Object.keys(getRejects()).length;
     const own = !!store.get('key', '');
     forgetKey.disabled = !own;
-    forgetFfKey.disabled = !ffKey();
-    setText(ffKeyState, ffKey() ? 'An FFScouter key is saved on this device.' : 'No FFScouter key saved. Fair Fight badges stay hidden until you add one.');
     const pause = getPause();
-    setText(keyState, !apiKey() ? 'No key saved yet. In Torn, open Settings, then API Keys, and create a Public key.'
-      : pause.stopped ? pause.message
-        : own ? 'A key is saved on this device.' : 'Using the key from Torn PDA.');
+    setText(keyState, !apiKey() ? 'No key saved yet. Create a Limited Access key in Torn, then paste it here.'
+      : keyAccessBlocked() || pause.stopped ? (pause.message || Core.LIMITED_KEY_MESSAGE)
+        : own ? 'A Limited Access key is saved on this device.' : 'Using the Limited Access key from Torn PDA.');
     setText(marketState, marketReport());
   }
 
   // A key problem stays until you save a key or ask for a check yourself; other pauses run out alone.
-  function retryNow() { if (getPause().stopped) store.del('pause'); }
+  function retryNow() {
+    if (getPause().stopped) store.del('pause');
+    if (keyAccessBlocked()) store.keep('pause', { stopped: true, message: Core.LIMITED_KEY_MESSAGE });
+  }
 
   // =====================================================================
   // ITEM MARKET: marks up listings on the page you are viewing. No requests, no alerts.
@@ -5505,7 +5474,6 @@
       if (!listing || noRoom.has(row)) { if (strip) strip.remove(); return; }
       if (!strip) {
         strip = h('div', { class: 'mugdesk-strip' }, h('span'),
-          h('button', { type: 'button', class: 'mugdesk-math', onclick: (e) => { e.preventDefault(); e.stopPropagation(); inspectListing(row); } }, 'Mug math'),
           h('button', { type: 'button', class: 'mugdesk-watch', onclick: (e) => { e.preventDefault(); e.stopPropagation(); watchSeller(row); } }));
         row.append(strip);
         added.push([row, strip]);
@@ -5539,18 +5507,6 @@
       const high = !!node && Core.firstPrice(spacedText(node)) >= s.threshold;
       if (tile.hasAttribute('data-mugdesk-high') !== high) tile.toggleAttribute('data-mugdesk-high', high);
     });
-  }
-
-  function inspectListing(row) {
-    const listing = readListing(row);
-    if (!listing) return;
-    fillBuyMug(listing.unit, listing.qty, listing.unit);
-    const math = Core.buyMugMath({
-      unitPrice: listing.unit, qty: listing.qty, marketPrice: listing.unit,
-      merits: getSettings().merits, plunder: getSettings().plunder, clothing: false,
-    });
-    say('Net ' + Core.formatMoney(math.netUnitLikely) + ' each after likely mug. Break-even '
-      + (math.breakEvenPct * 100).toFixed(1) + '%. ' + Core.formatShort(math.profitPerEnergy) + '/e at this price.');
   }
 
   // Torn reuses rows as listings change, so the seller is read again at the moment you tap.
@@ -5640,10 +5596,8 @@
   if (onMarketPage || onBazaarPage) document.head.append(h('style', null, MARKET_CSS));
   if (onRrPage || onPokerPage) document.head.append(h('style', null, RR_CSS));
   placePill();
-  const saved = getSettings();
-  calc.plunder.value = saved.plunder; calc.merits.value = saved.merits; calc.other.value = saved.other;
-  renderCalc(false);
   renderPill();
+  enforceSavedKeyAccess();
   renderLicenseUi();
   refreshMarket();
   startRrWatch();
