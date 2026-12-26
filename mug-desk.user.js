@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Barracuda
 // @namespace    mug-desk
-// @version      1.5.6
+// @version      1.5.7
 // @description  Personal mugging helper for Torn: a small target watchlist with hospital countdowns, an Item Market highlighter, a mug yield calculator, a profit log, Russian Roulette and Hold'em exit alerts, and the 24/7 Barracuda Radar feed. Uses only your own API key. Never attacks or clicks for you.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/ogchigs/torn-scripts/main/mug-desk.user.js
@@ -51,7 +51,7 @@
   // CORE: pure logic, no browser access (tested in Node)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.5.6';
+    const VERSION = '1.5.7';
     const LIMITS = {
       callsPerMinute: 40,
       windowMs: 60000,
@@ -2416,7 +2416,7 @@
     radar.cooldown = hydrated.cooldown;
     radar.seenWorkerIds = hydrated.seenWorkerIds || [];
     radar.pending = radar.feed.filter((c) => !c.snap || Math.abs(tornNow() - (c.snap.fetchedAt || 0)) >= Core.LIMITS.freshSec).map((c) => c.id);
-    if (hydrated.stale && hydrated.savedAt) radar.note = 'Radar baseline expired after 15 minutes. The next scan starts a fresh one.';
+    if (hydrated.stale && hydrated.savedAt) radar.note = 'Radar\'s saved list expired after 15 minutes. The next scan starts fresh.';
     else if (radar.feed.length) radar.note = 'Radar restored ' + radar.feed.length + ' recent hit' + (radar.feed.length === 1 ? '' : 's') + ' from this device.';
     const cached = store.get('itemCatalog', null);
     if (Core.catalogFresh(cached, localSec())) {
@@ -2452,7 +2452,7 @@
     radar.failures += 1;
     const wait = Core.radarBackoffSec(status, text, radar.failures);
     radar.backoffUntil = Date.now() + wait * 1000;
-    radar.note = 'Radar paused for ' + wait + 's after a blocked or failed trade-site reply.';
+    radar.note = 'Radar paused for ' + wait + 's after a failed check.';
   }
 
   function radarOk() {
@@ -2682,7 +2682,7 @@
         radar.note = 'Radar checked ' + label + ', ' + diff.events.length + ' sale' + (diff.events.length === 1 ? '' : 's') + '.';
       } else {
         radar.note = baseline
-          ? 'Radar baseline saved for ' + label + '.'
+          ? 'Radar saved a starting list for ' + label + '.'
           : 'Radar checked ' + label + ', no new sales.';
       }
     } catch (e) {
@@ -2733,7 +2733,7 @@
       if (baseline) {
         radar.note = hits.length
           ? 'Radar listed ' + hits.length + ' active Torn Exchange trader' + (hits.length === 1 ? '' : 's') + '.'
-          : 'Radar baseline saved for Torn Exchange traders.';
+          : 'Radar saved a starting list of Torn Exchange traders.';
       } else if (hits.length) {
         radar.note = 'Radar found ' + hits.length + ' new Torn Exchange trader' + (hits.length === 1 ? '' : 's') + '.';
       }
@@ -3026,7 +3026,7 @@
         await ensureBarracudaSession(false);
       }
       if (!s.token && !licenseActive()) {
-        radar.workerNote = 'Subscribe to Barracuda to use the 24/7 Radar feed.';
+        radar.workerNote = 'Subscribe on the Radar tab to use this feed.';
         renderLicenseUi();
         return;
       }
@@ -3036,14 +3036,14 @@
       if (res.status === 402) {
         notePaymentSync(data);
         saveLicense(getSessionToken(), Object.assign({}, getLicense(), data && data.license ? data.license : { active: false, owner: false }));
-        radar.workerNote = 'Subscribe to Barracuda to use the 24/7 Radar feed.';
+        radar.workerNote = 'Subscribe on the Radar tab to use this feed.';
         renderLicenseUi();
         return;
       }
       if (!data || res.status >= 400 || data.ok === false) {
         radar.workerNote = res.status === 401 || res.status === 403
-          ? 'Barracuda feed refused the token. Check Payment or the Worker token in Settings.'
-          : 'Could not read the 24/7 Barracuda Radar feed.';
+          ? 'Could not open the Radar feed. Tap Check Payment, or check the custom access token in Advanced.'
+          : 'Could not read the 24/7 Radar feed.';
         return;
       }
       const rows = Core.normalizeWorkerAlerts(data, {
@@ -3067,7 +3067,7 @@
       renderRadar();
       if (!drawer.hidden && currentTab === 'settings') renderSettings();
     } catch (e) {
-      radar.workerNote = 'Could not reach the 24/7 Barracuda Radar feed.';
+      radar.workerNote = 'Could not reach the 24/7 Radar feed.';
     } finally {
       radar.workerBusy = false;
     }
@@ -3679,7 +3679,7 @@
     try {
       const data = await callTorn('/user/attacks?filters=incoming&limit=50', {
         soft: true,
-        softMessage: 'Import Muggers needs a Limited API key that can read attacks.',
+        softMessage: 'Importing people who mugged you needs a Limited API key that can read attacks.',
       });
       let myId = '';
       try {
@@ -3701,7 +3701,7 @@
         : 'Those muggers are already on the watchlist, or the list is full.');
       renderTargets();
     } catch (e) {
-      say(e instanceof ApiProblem ? e.message : 'Could not import muggers.', true);
+      say(e instanceof ApiProblem ? e.message : 'Could not import people who mugged you.', true);
     }
   }
 
@@ -3773,7 +3773,7 @@
   }
   button, input, select { font: inherit; color: inherit; margin: 0; }
   button, a.btn {
-    min-height: 40px; padding: 0 12px; border: 1px solid var(--line); border-radius: 6px; background: transparent;
+    min-height: 40px; min-width: 40px; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px; background: transparent;
     color: var(--text); cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; justify-content: center;
     white-space: nowrap; touch-action: manipulation; -webkit-tap-highlight-color: transparent;
   }
@@ -3782,7 +3782,7 @@
   button:disabled { opacity: .55; cursor: default; }
   :focus-visible { outline: 2px solid var(--brass); outline-offset: 2px; }
   input, select {
-    min-height: 40px; width: 100%; min-width: 0; padding: 0 10px; border: 1px solid var(--line); border-radius: 6px;
+    min-height: 40px; width: 100%; min-width: 0; padding: 0 10px; border: 1px solid var(--line); border-radius: 8px;
     background: #1a262f; font-size: 16px;
   }
   select { appearance: auto; }
@@ -3805,27 +3805,31 @@
     pointer-events: auto; flex: none; max-height: min(64vh, 580px, var(--room)); display: flex; flex-direction: column;
     background: var(--ground); border-top: 2px solid var(--brass); box-shadow: 0 -4px 18px rgba(0,0,0,.5);
   }
-  .tabs { display: flex; align-items: stretch; border-bottom: 1px solid var(--line); flex: none; }
-  .tabs button { flex: 1 1 auto; min-height: 44px; padding: 0 6px; border: 0; border-radius: 0; color: var(--quiet); }
+  .tabs { display: flex; flex-wrap: wrap; align-items: stretch; border-bottom: 1px solid var(--line); flex: none; }
+  .tabs button { flex: 1 1 4.6em; min-width: 0; min-height: 44px; padding: 6px 4px; border: 0; border-radius: 0; color: var(--quiet); white-space: normal; line-height: 1.2; }
   .tabs button[aria-selected=true] { color: var(--text); font-weight: 650; box-shadow: inset 0 -3px 0 var(--brass); }
-  .tabs .close { flex: 0 0 auto; padding: 0 12px; border-left: 1px solid var(--line); color: var(--text); }
-  .body { overflow-y: auto; overscroll-behavior: contain; padding: 12px; flex: 1 1 auto; padding-bottom: max(12px, env(safe-area-inset-bottom)); }
-  .message { flex: none; display: flex; gap: 8px; align-items: center; justify-content: space-between; padding: 6px 12px; background: var(--raised); }
+  .tabs .close { flex: 0 0 52px; padding: 0 8px; border-left: 1px solid var(--line); color: var(--text); white-space: nowrap; }
+  .body { overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; padding: 12px; flex: 1 1 auto; padding-bottom: max(12px, env(safe-area-inset-bottom)); }
+  .message { flex: none; display: flex; gap: 8px; align-items: center; justify-content: space-between; padding: 8px 12px; background: var(--raised); }
   .message.problem { color: var(--rose); }
-  .message button { min-height: 32px; flex: none; }
+  .message button { min-height: 40px; flex: none; }
 
   form { margin: 0; }
-  .grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; align-items: end; }
+  .grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; align-items: end; }
   .wide { grid-column: 1 / -1; }
-  label.field { display: grid; gap: 3px; color: var(--quiet); font-size: 13px; }
-  label.check { display: flex; gap: 10px; align-items: center; min-height: 40px; }
+  label.field { display: grid; gap: 4px; color: var(--quiet); font-size: 13px; }
+  label.check { display: flex; gap: 10px; align-items: center; min-height: 44px; padding: 2px 0; }
   .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
   .bar label { display: flex; align-items: center; gap: 6px; color: var(--quiet); font-size: 13px; margin-left: auto; }
-  .bar select { width: auto; }
+  .bar select { width: auto; min-width: 5.5em; }
   .note { color: var(--quiet); font-size: 13px; margin: 8px 0; max-width: 60ch; }
   .picks { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
   .adding { padding-bottom: 12px; }
-  .picks button { min-height: 36px; }
+  .picks button { min-height: 40px; }
+  .card { margin: 0 0 12px; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--raised); }
+  .card > h3:first-child, .card > p:first-child { margin-top: 0; }
+  .card .note:last-child { margin-bottom: 0; }
+  .stack { display: grid; gap: 8px; }
 
   ul { list-style: none; margin: 0; padding: 0; }
   .target { padding: 12px 0; border-top: 1px solid var(--line); }
@@ -3861,7 +3865,7 @@
   .score.low { color: var(--quiet); border: 1px solid var(--line); }
   .radar-row .who { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; }
   .radar-presets, .radar-chips, .radar-suggest { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
-  .radar-presets button, .radar-chips button, .radar-suggest button { min-height: 36px; }
+  .radar-presets button, .radar-chips button, .radar-suggest button { min-height: 40px; }
   .radar-suggest { display: grid; }
   .radar-suggest button { justify-content: flex-start; width: 100%; white-space: normal; text-align: left; }
   .flags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
@@ -3882,7 +3886,7 @@
   .pnl small { display: block; color: var(--quiet); font-size: 12px; }
   .pnl strong { display: block; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
   .buy-yield { margin: 10px 0 6px; }
-  .radar-row .head button.plain { min-height: 32px; min-width: 32px; padding: 0; }
+  .radar-row .head button.plain { min-height: 40px; min-width: 40px; padding: 0; }
 
   /* Alerts sit at the bottom, away from Torn's header and menu. Taps pass through all but their buttons. */
   .notices { flex: none; display: grid; gap: 6px; padding: 8px; justify-items: center; }
@@ -3896,8 +3900,10 @@
   .toast-title { font-size: 11px; font-weight: 650; color: var(--brass); letter-spacing: .02em; }
   .toast span { flex: 1 1 auto; min-width: 0; max-height: 2.6em; font-size: 13px; line-height: 1.25; overflow: hidden; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
   .panel-head { flex: none; padding: 10px 12px 8px; font-weight: 700; letter-spacing: .02em; border-bottom: 1px solid var(--line); }
-  .license-pill { display: inline-flex; align-items: center; min-height: 28px; margin: 0 0 8px; padding: 0 10px; border: 1px solid var(--line); border-radius: 999px; color: var(--mint); font-size: 13px; }
-  .subscribe-card, .balance-card { margin: 0 0 12px; padding: 12px; border: 1px solid var(--brass); border-radius: 8px; background: var(--raised); }
+  .license-pill, .status-badge { display: inline-flex; align-items: center; min-height: 28px; margin: 0 0 8px; padding: 0 10px; border: 1px solid var(--line); border-radius: 999px; color: var(--mint); font-size: 13px; font-weight: 650; }
+  .status-badge.subscribe, .status-badge.expired { color: var(--brass); border-color: var(--brass); }
+  .status-badge.owner, .status-badge.active { color: var(--mint); }
+  .subscribe-card, .balance-card { margin: 0 0 12px; padding: 12px; border: 1px solid var(--brass); border-radius: 10px; background: var(--raised); }
   .subscribe-card p, .balance-card p { margin: 0 0 8px; }
   .subscribe-card .acts, .balance-card .acts { margin-top: 8px; }
   .subscribe-card a, .balance-card a { color: var(--brass); text-decoration: underline; }
@@ -3905,18 +3911,27 @@
   .subscribe-steps li { margin: 0 0 6px; overflow-wrap: anywhere; }
   .subscribe-support { color: var(--quiet); font-size: 13px; }
   .subscribe-sync-warn { margin: 0 0 8px; padding: 8px; border: 1px solid var(--brass); border-radius: 6px; background: #4a3b12; color: #f6d98a; font-size: 13px; }
-  .balance-card dl { display: grid; grid-template-columns: minmax(0, 7.5em) minmax(0, 1fr); gap: 4px 8px; margin: 0 0 8px; }
+  .balance-card h3 { margin: 0 0 8px; }
+  .balance-card dl { display: grid; grid-template-columns: minmax(0, 7.5em) minmax(0, 1fr); gap: 6px 8px; margin: 0 0 8px; }
   .balance-card dt { color: var(--quiet); font-size: 13px; }
   .balance-card dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+  .feed-status { margin: 4px 0 0; color: var(--quiet); font-size: 13px; }
+  details.advanced { margin: 16px 0 0; border: 1px solid var(--line); border-radius: 10px; background: var(--raised); }
+  details.advanced summary { min-height: 44px; padding: 10px 12px; cursor: pointer; font-weight: 650; list-style-position: inside; }
+  details.advanced .advanced-body { padding: 0 12px 12px; display: grid; gap: 8px; }
+  details.advanced .terms { margin-top: 4px; }
   .toast:not(.settling) a, .toast:not(.settling) button { pointer-events: auto; }
   .toast.settling a, .toast.settling button { pointer-events: none; }
   .notices.passive .toast a, .notices.passive .toast button { display: none; }
   .quiet { display: block; height: auto; max-width: 100%; max-height: 59px; overflow: hidden; padding: 4px 12px; border: 1px solid var(--line); font-size: 13px; line-height: 1.25; }
   .announcer { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
-  @media (max-width: 370px) {
-    .tabs button { padding: 0 4px; font-size: 13px; }
-    .tabs .close { padding: 0 8px; }
+  @media (max-width: 420px) {
+    .tabs button { padding: 6px 3px; font-size: 13px; }
+    .tabs .close { flex-basis: 48px; padding: 0 6px; font-size: 13px; }
+    .grid { grid-template-columns: minmax(0, 1fr); }
+    .bar label { margin-left: 0; width: 100%; }
+    .balance-card dl { grid-template-columns: minmax(0, 1fr); }
   }
   @media (min-width: 700px) {
     .dock { left: auto; right: 16px; bottom: 16px; width: 390px; }
@@ -3998,7 +4013,7 @@
     TABS.map(([id, label]) => (tabButtons[id] = h('button', {
       type: 'button', 'aria-selected': 'false', onclick: () => showTab(id),
     }, label))),
-    h('button', { type: 'button', class: 'close', onclick: () => toggleDrawer(false) }, 'Close'));
+    h('button', { type: 'button', class: 'close', 'aria-label': 'Close Barracuda', onclick: () => toggleDrawer(false) }, 'Close'));
   const body = h('div', { class: 'body' });
   const panelHead = h('div', { class: 'panel-head' }, 'Barracuda');
   const drawer = h('section', { class: 'drawer', 'aria-label': 'Barracuda', hidden: true }, panelHead, tabBar, message, body);
@@ -4213,7 +4228,7 @@
   h('label', { class: 'field wide' }, 'Note', addNote),
   h('button', { type: 'submit', class: 'strong' }, 'Add target'),
   h('button', { type: 'button', onclick: () => showPagePlayers() }, 'Players on this page'));
-  const adding = h('div', { class: 'adding' }, addForm, picks);
+  const adding = h('div', { class: 'adding card' }, addForm, picks);
   let formOpen = false;
   const newButton = h('button', {
     type: 'button', 'aria-expanded': 'false',
@@ -4248,8 +4263,8 @@
   }
 
   const refreshButton = h('button', { type: 'button', onclick: () => { retryNow(); refreshAll(); } }, 'Check all now');
-  const importButton = h('button', { type: 'button', onclick: () => { retryNow(); importMuggers(); } }, 'Import Muggers');
-  const rrBox = h('div', { class: 'rr-list', hidden: true });
+  const importButton = h('button', { type: 'button', onclick: () => { retryNow(); importMuggers(); } }, 'Import muggers');
+  const rrBox = h('div', { class: 'rr-list card', hidden: true });
   const rrList = h('ul');
   const rrAutoWatchSelect = h('select', {
     'aria-label': 'Auto-watch RR games at or above',
@@ -4262,11 +4277,12 @@
   }, Core.STAKE_OPTIONS.map((n) => h('option', { value: n }, n ? Core.formatShort(n) : 'Off')));
   const rrFfNote = h('p', { class: 'note' }, 'Save an FFScouter key in Settings to show battle-stat estimates on these RR rows.');
   rrBox.append(
-    h('p', { class: 'note' }, 'Open Russian Roulette games on this page. Watch RR alerts you when a watched game leaves the table. Auto-watch tracks high-stakes games for this visit only and does not add them to your target list.'),
-    h('label', { class: 'field' }, 'Auto-watch RR bets at least', rrAutoWatchSelect),
+    h('h3', null, 'Russian Roulette'),
+    h('p', { class: 'note' }, 'Open games on this page. Watch a game to get an alert when it ends. Auto-watch covers high-stakes games for this visit only and does not add them to your target list.'),
+    h('label', { class: 'field' }, 'Auto-watch games of at least', rrAutoWatchSelect),
     rrFfNote,
     rrList);
-  const pokerBox = h('div', { class: 'poker-exits', hidden: true });
+  const pokerBox = h('div', { class: 'poker-exits card', hidden: true });
   const pokerExitList = h('ul');
   const pokerExitSelect = h('select', {
     'aria-label': 'Alert when a Hold\'em player leaves with at least',
@@ -4278,14 +4294,14 @@
   }, Core.STAKE_OPTIONS.map((n) => h('option', { value: n }, n ? Core.formatShort(n) : 'Off')));
   const pokerFfNote = h('p', { class: 'note' }, 'Save an FFScouter key in Settings to show battle-stat estimates on poker exits.');
   pokerBox.append(
-    h('h3', null, 'Poker Exits'),
-    h('p', { class: 'note' }, 'Seated Hold\'em players already on this table. When someone leaves with a stack at or above the threshold, Barracuda shows an Attack banner. Attack and Profile are links you tap.'),
-    h('label', { class: 'field' }, 'Alert exits at least', pokerExitSelect),
+    h('h3', null, 'Poker exits'),
+    h('p', { class: 'note' }, 'Players already seated at this Hold\'em table. When someone leaves with enough cash, Barracuda shows an Attack banner. Attack and Profile are links you tap.'),
+    h('label', { class: 'field' }, 'Alert when they leave with at least', pokerExitSelect),
     pokerFfNote,
     pokerExitList);
-  const peopleBox = h('div', { class: 'people-list', hidden: true });
+  const peopleBox = h('div', { class: 'people-list card', hidden: true });
   const peopleList = h('ul');
-  const peopleNote = h('p', { class: 'note' }, 'Players already listed on this page. Sorted by Fair Fight when an FFScouter key is saved. Nothing is fetched from Torn pages.');
+  const peopleNote = h('p', { class: 'note' }, 'Players already listed on this page. Sorted by Fair Fight when an FFScouter key is saved.');
   peopleBox.append(h('h3', null, 'People'), peopleNote, peopleList);
   const intervalSelect = h('select', {
     'aria-label': 'Check targets automatically',
@@ -4295,11 +4311,11 @@
       renderTargets();
     },
   }, Core.INTERVALS.map((s) => h('option', { value: s }, s === 0 ? 'Off' : s < 60 ? s + ' sec' : s / 60 + ' min')));
-  const emptyTargets = h('p', { class: 'note' }, 'No targets yet. Add someone you spotted at Russian Roulette, a poker table or the Item Market, and their status and hospital timer show here.');
+  const emptyTargets = h('p', { class: 'note' }, 'No targets yet. Add someone you spotted at Russian Roulette, a poker table, or the Item Market. Their status and hospital timer will show here.');
   const targetsFfNote = h('p', { class: 'note' }, 'Save an FFScouter key in Settings to show battle-stat estimates on mug targets.');
   const targetList = h('ul');
   panes.targets = h('div', null,
-    h('div', { class: 'bar' }, newButton, refreshButton, importButton, h('label', null, 'Auto', intervalSelect)),
+    h('div', { class: 'bar card' }, newButton, refreshButton, importButton, h('label', null, 'Auto-check', intervalSelect)),
     adding, rrBox, pokerBox, peopleBox, targetsFfNote, emptyTargets, targetList);
 
   // Rows are kept and updated in place, in a fixed order, so a tap never lands on a different player.
@@ -4416,7 +4432,7 @@
   const radarChips = h('div', { class: 'radar-chips' });
   const radarScan = h('button', { type: 'button', onclick: () => { retryNow(); scanRadar(true); } }, 'Scan Now');
   const radarState = h('p', { class: 'note', role: 'status' });
-  const radarEmpty = h('p', { class: 'note' }, 'No Radar hits yet. Turn Radar on, or press Scan Now. The first scan lists hot Weav3r listings and active Torn Exchange traders, then Torn status checks start.');
+  const radarEmpty = h('p', { class: 'note' }, 'No Radar hits yet. Turn Radar on, or tap Scan Now. The first scan lists big Weav3r sales and active Torn Exchange traders, then status checks start.');
   const radarList = h('ul');
   const OWNER_PROFILE_URL = 'https://www.torn.com/profiles.php?XID=2133812';
   const OWNER_MESSAGE_URL = 'https://www.torn.com/messages.php#/p=compose&XID=2133812';
@@ -4469,22 +4485,25 @@
   const radarSyncNotice = radarSubscribeUi.notice;
   panes.radar = h('div', null,
     radarLicensePill, radarSubscribe,
-    h('label', { class: 'check' }, radarOn, 'Radar On'),
-    h('label', { class: 'check' }, radarWeav3r, 'Weav3r Sales'),
-    h('label', { class: 'check' }, radarExchange, 'Torn Exchange Traders'),
-    h('label', { class: 'check' }, radarAlerts, 'Alert Sound/Toast'),
-    h('label', { class: 'check' }, radarHideClothing, 'Hide Clothing Store'),
-    h('div', { class: 'grid' },
-      h('label', { class: 'field' }, 'Min Sale ($)', radarMinSale),
-      h('label', { class: 'field' }, 'Max Level (0 = any)', radarMaxLevel),
-      h('label', { class: 'field' }, 'Max Fair Fight (0 = off)', radarMaxFF),
-      h('label', { class: 'field wide' }, 'Item IDs', radarItems),
-      radarScan),
-    radarPresets,
-    h('label', { class: 'field wide' }, 'Add item by name', radarItemSearch),
-    radarSuggest, radarChips,
-    radarState, radarEmpty, radarList,
-    h('p', { class: 'note' }, 'Weav3r is polled one item at a time. Torn Exchange uses the API key saved in Settings. Attack and Profile are links you tap.'));
+    h('div', { class: 'card stack' },
+      h('h3', null, 'Radar'),
+      h('label', { class: 'check' }, radarOn, 'Radar on'),
+      h('label', { class: 'check' }, radarWeav3r, 'Watch Weav3r sales'),
+      h('label', { class: 'check' }, radarExchange, 'Watch Torn Exchange traders'),
+      h('label', { class: 'check' }, radarAlerts, 'Alert sound and banner'),
+      h('label', { class: 'check' }, radarHideClothing, 'Hide Clothing Store workers'),
+      h('div', { class: 'grid' },
+        h('label', { class: 'field' }, 'Minimum sale', radarMinSale),
+        h('label', { class: 'field' }, 'Highest level (0 = any)', radarMaxLevel),
+        h('label', { class: 'field' }, 'Highest Fair Fight (0 = off)', radarMaxFF),
+        h('label', { class: 'field wide' }, 'Item IDs to watch', radarItems),
+        radarScan),
+      radarPresets,
+      h('label', { class: 'field wide' }, 'Add item by name', radarItemSearch),
+      radarSuggest, radarChips,
+      radarState),
+    radarEmpty, radarList,
+    h('p', { class: 'note' }, 'Radar checks Weav3r sales one item at a time. Torn Exchange uses the API key saved in Settings. Attack and Profile are links you tap.'));
 
   async function loadItemCatalog() {
     if (itemCatalog.loading) return;
@@ -4586,7 +4605,7 @@
     radarScan.disabled = radar.scanning;
     setText(radarScan, radar.scanning ? 'Scanning...' : 'Scan Now');
     const wait = Math.max(0, Math.ceil((radar.backoffUntil - Date.now()) / 1000));
-    setText(radarState, wait ? 'Radar backing off for ' + wait + 's.' : (radar.note || (s.on ? 'Radar is watching while this tab is showing.' : 'Radar is off.')));
+    setText(radarState, wait ? 'Radar is waiting ' + wait + 's before trying again.' : (radar.note || (s.on ? 'Radar is watching while this tab is showing.' : 'Radar is off.')));
     if (drawer.hidden || currentTab !== 'radar') return;
     const now = tornNow();
     const rows = radar.feed
@@ -4604,35 +4623,40 @@
     radarEmpty.hidden = rows.length > 0;
   }
 
-  const settingsLicensePill = h('p', { class: 'license-pill', role: 'status' }, 'Barracuda · Subscribe');
   const settingsSubscribeUi = buildSubscribeCard();
   const settingsSubscribe = settingsSubscribeUi.card;
   const settingsSyncNotice = settingsSubscribeUi.notice;
-  const settingsBalanceStatus = h('dd');
+  const settingsBalanceBadge = h('span', { class: 'status-badge subscribe', role: 'status' }, 'Subscribe');
   const settingsBalanceRemain = h('dd');
   const settingsBalanceExpiry = h('dd');
   const settingsBalanceXanax = h('dd');
   const settingsBalanceSync = subscribeSyncNotice();
   const settingsBalance = h('div', { class: 'balance-card' },
-    h('p', null, h('b', null, 'Subscription balance')),
+    h('h3', null, 'Subscription / Balance'),
+    settingsBalanceBadge,
     settingsBalanceSync,
     h('dl', null,
-      h('dt', null, 'Status'), settingsBalanceStatus,
-      h('dt', null, 'Remaining'), settingsBalanceRemain,
+      h('dt', null, 'Time left'), settingsBalanceRemain,
       h('dt', null, 'Expires'), settingsBalanceExpiry,
       h('dt', null, 'Xanax credited'), settingsBalanceXanax),
     h('div', { class: 'acts' },
-      h('button', { type: 'button', class: 'strong', onclick: () => { refreshBarracudaBalance(); } }, 'Refresh / Check Payment')),
+      h('button', { type: 'button', class: 'strong', onclick: () => { refreshBarracudaBalance(); } }, 'Check Payment')),
     h('p', { class: 'subscribe-support' },
-      'Send 1 Xanax to ',
+      'To renew, send 1 Xanax to ',
       h('a', { href: OWNER_PROFILE_URL }, 'OGChigs [2133812]'),
-      ' with message "Barracuda" for +15 days.'));
-  const licenseNote = h('p', { class: 'note' }, 'Your Torn API key is verified once to confirm your Torn ID and is never stored on the server.');
+      ' with message barracuda.'));
+  const licenseNote = h('p', { class: 'note' }, 'Your Torn API key is checked once to confirm your Torn ID and is not stored on the server.');
+
+  function remainingLabel(view) {
+    if (!view || view.remainingText === 'No expiry') return 'No expiry';
+    const days = Number(view.daysLeft) || 0;
+    const hours = Number(view.hoursLeft) || 0;
+    return days + (days === 1 ? ' day ' : ' days ') + hours + (hours === 1 ? ' hour' : ' hours');
+  }
 
   function renderLicenseUi() {
     const label = licenseLabel();
     setText(radarLicensePill, label);
-    setText(settingsLicensePill, label);
     const showCard = !licenseActive() && !workerSettings().token;
     radarSubscribe.hidden = !showCard;
     settingsSubscribe.hidden = !showCard;
@@ -4641,8 +4665,9 @@
     settingsSyncNotice.hidden = !degraded;
     settingsBalanceSync.hidden = !degraded;
     const view = Core.licenseBalanceView(getLicense(), tornNow());
-    setText(settingsBalanceStatus, view.status);
-    setText(settingsBalanceRemain, view.remainingText);
+    setText(settingsBalanceBadge, view.status === 'Subscribe' ? 'Not subscribed' : view.status);
+    settingsBalanceBadge.className = 'status-badge ' + String(view.status || 'Subscribe').toLowerCase();
+    setText(settingsBalanceRemain, remainingLabel(view));
     setText(settingsBalanceExpiry, view.expiresText);
     setText(settingsBalanceXanax, String(view.totalXanax));
     if (showCard || !drawer.hidden && currentTab === 'settings') refreshPaymentSyncStatus(false);
@@ -4873,22 +4898,25 @@
     buyResult: h('strong'), buyDetail: h('div'),
   };
   panes.calc = h('div', null,
-    h('div', { class: 'grid' },
-      h('label', { class: 'field wide' }, 'Cash they may be holding', calc.cash),
-      h('label', { class: 'field' }, 'Masterful Looting (0-10)', calc.merits),
-      h('label', { class: 'field' }, 'Plunder weapon %', calc.plunder),
-      h('label', { class: 'field' }, 'Faction or job bonus %', calc.other),
-      h('label', { class: 'field' }, 'Energy per mug', calc.energy),
-      h('label', { class: 'check wide' }, calc.clothing, 'Target works at a 7-star Clothing Store (75% less)')),
-    h('div', { class: 'yield', role: 'status' }, calc.result, calc.detail),
-    h('p', { class: 'note' }, 'Mug 2.0 take is 5% to 10% of cash on hand, times 1 + 5% per Masterful Looting merit + Plunder. Clothing Store Secret Pockets cuts the take to 25%. Low rolls are more common. If the target was mugged in the last 12 hours, expect less.'),
-    h('h3', null, 'Buy-mug'),
-    h('div', { class: 'grid' },
-      h('label', { class: 'field' }, 'Unit price', calc.buyUnit),
-      h('label', { class: 'field' }, 'Quantity', calc.buyQty),
-      h('label', { class: 'field wide' }, 'Market price each', calc.buyMarket)),
-    h('div', { class: 'yield buy-yield', role: 'status' }, calc.buyResult, calc.buyDetail),
-    h('p', { class: 'note' }, 'Buy-mug assumes you pay the seller, then mug the cash you just handed them. Likely mug is min + 35% of the min-to-max range. Bazaar resale has no fee. Item Market resale keeps 95% after Torn\'s 5% fee.'));
+    h('div', { class: 'card' },
+      h('h3', null, 'Mug estimate'),
+      h('div', { class: 'grid' },
+        h('label', { class: 'field wide' }, 'Cash they may be holding', calc.cash),
+        h('label', { class: 'field' }, 'Masterful Looting (0-10)', calc.merits),
+        h('label', { class: 'field' }, 'Plunder weapon %', calc.plunder),
+        h('label', { class: 'field' }, 'Faction or job bonus %', calc.other),
+        h('label', { class: 'field' }, 'Energy per mug', calc.energy),
+        h('label', { class: 'check wide' }, calc.clothing, 'Target works at a 7-star Clothing Store (75% less)')),
+      h('div', { class: 'yield', role: 'status' }, calc.result, calc.detail),
+      h('p', { class: 'note' }, 'A mug takes 5% to 10% of cash on hand, plus Masterful Looting and Plunder. Clothing Store workers keep more, so the take is smaller. Low rolls are more common. If they were mugged in the last 12 hours, expect less.')),
+    h('div', { class: 'card' },
+      h('h3', null, 'Buy then mug'),
+      h('div', { class: 'grid' },
+        h('label', { class: 'field' }, 'Unit price', calc.buyUnit),
+        h('label', { class: 'field' }, 'Quantity', calc.buyQty),
+        h('label', { class: 'field wide' }, 'Market price each', calc.buyMarket)),
+      h('div', { class: 'yield buy-yield', role: 'status' }, calc.buyResult, calc.buyDetail),
+      h('p', { class: 'note' }, 'This assumes you pay the seller, then mug the cash you just handed them. Bazaar resale has no fee. Item Market resale keeps 95% after Torn\'s 5% fee.')));
 
   function renderCalc(save) {
     const bonus = {
@@ -4969,14 +4997,13 @@
   const totals = h('div');
   const pnlStrip = h('div', { class: 'pnl' });
   const logDays = h('div');
-  const syncMugsButton = h('button', { type: 'button', onclick: () => { retryNow(); syncMyMugs(); } }, 'Sync My Mugs');
+  const syncMugsButton = h('button', { type: 'button', onclick: () => { retryNow(); syncMyMugs(); } }, 'Add my recent mugs');
   let logShown = 40;
   let logDay = 0;
   panes.log = h('div', null,
-    pnlStrip,
-    h('div', { class: 'bar' }, syncMugsButton),
+    h('div', { class: 'card' }, pnlStrip, h('div', { class: 'bar' }, syncMugsButton)),
     h('form', {
-      class: 'grid',
+      class: 'grid card',
       onsubmit: (e) => {
         e.preventDefault();
         const made = Core.makeLogEntry({ target: logTarget.value, amount: logAmount.value, energy: logEnergy.value, source: logSource.value },
@@ -5035,7 +5062,7 @@
     try {
       const data = await callTorn('/user/attacks?filters=outgoing&limit=50', {
         soft: true,
-        softMessage: 'Sync My Mugs needs a Limited API key that can read attacks.',
+        softMessage: 'Adding recent mugs needs a Limited API key that can read attacks.',
       });
       let myId = '';
       try {
@@ -5057,14 +5084,14 @@
         if (m.targetId && m.at && now - m.at <= Core.PROT_SEC) markMugged(m.targetId, m.at);
       });
       say(added
-        ? 'Synced ' + added + ' mug' + (added === 1 ? '' : 's') + ' into the log.'
+        ? 'Added ' + added + ' mug' + (added === 1 ? '' : 's') + ' to the log.'
           + (skipped ? ' ' + skipped + ' already logged.' : '')
         : 'Those mugs are already in the log.');
       renderLog();
       renderTargets();
       renderRadar();
     } catch (e) {
-      say(e instanceof ApiProblem ? e.message : 'Could not sync mugs.', true);
+      say(e instanceof ApiProblem ? e.message : 'Could not add recent mugs.', true);
     }
   }
 
@@ -5102,7 +5129,7 @@
         h('button', { type: 'button', class: 'plain', onclick: () => deleteLog(e) }, 'Delete'))));
       budget -= d.entries.length;
     }
-    if (!log.length) parts.push(h('p', { class: 'note' }, 'No mugs logged yet. After a mug, enter what you took. Log a failed attempt as 0 to keep $ per energy honest.'));
+    if (!log.length) parts.push(h('p', { class: 'note' }, 'No mugs logged yet. After a mug, enter what you took. Log a failed attempt as 0 so dollars per energy stay honest.'));
     if (log.length > logShown) parts.push(h('button', { type: 'button', onclick: () => { logShown += 40; renderLog(); } }, 'Show older mugs'));
     logDays.replaceChildren(...parts);
   }
@@ -5158,11 +5185,11 @@
     },
   });
   const settingsSkipFaction = h('input', {
-    type: 'text', inputmode: 'numeric', autocomplete: 'off', placeholder: '14821, or blank to disable',
+    type: 'text', inputmode: 'numeric', autocomplete: 'off', placeholder: '14821, or blank to turn off',
     onchange: () => {
       const raw = settingsSkipFaction.value.trim();
       const v = raw ? Core.parseSkipFaction(raw) : '';
-      if (raw && !v) { say('Enter a faction ID, or leave it blank to disable.', true); return; }
+      if (raw && !v) { say('Enter a faction ID, or leave it blank to turn this off.', true); return; }
       setSetting('skipFactionId', v, v ? 'Radar skips faction ' + v + '.' : 'Radar no longer skips a faction.');
       settingsSkipFaction.value = v;
       renderRadar();
@@ -5173,21 +5200,21 @@
     type: 'button',
     onclick: () => {
       clearBlacklistAndRejects();
-      say('Cleared the blacklist and 24-hour Radar rejects.');
+      say('Cleared ignored players and Radar skips.');
       renderSettings();
       renderRadar();
       renderPeople();
     },
-  }, 'Clear Blacklist / Rejects');
+  }, 'Clear ignored players');
   const checkSetting = (name, label, after) => {
     const box = h('input', { type: 'checkbox', onchange: () => { setSetting(name, box.checked); renderSettings(); if (after) after(); } });
     return { box, node: h('label', { class: 'check' }, box, label), name };
   };
   const checks = [
     checkSetting('sound', 'Sound and vibration', () => unlockAudio()),
-    checkSetting('activityAlerts', 'Also alert when a target goes online, idle or offline'),
-    checkSetting('market', 'Mark up Item Market listings', () => refreshMarket()),
-    checkSetting('watchAll', 'Show Watch seller on every listing, not only highlighted ones', () => refreshMarket()),
+    checkSetting('activityAlerts', 'Status change alerts'),
+    checkSetting('market', 'Highlight valuable Item Market listings', () => refreshMarket()),
+    checkSetting('watchAll', 'Show Watch seller on every listing', () => refreshMarket()),
     checkSetting('usePdaKey', 'Use the key already in Torn PDA when none is saved here', () => renderSettings()),
   ];
   const [soundCheck, activityCheck, marketCheck, watchAllCheck, pdaCheck] = checks;
@@ -5203,7 +5230,7 @@
   });
   const marketState = h('p', { class: 'note' });
   const workerFeedOn = h('input', { type: 'checkbox', onchange: () => {
-    setSetting('useWorkerFeed', workerFeedOn.checked, workerFeedOn.checked ? '24/7 Barracuda Radar feed is on while Torn is open.' : '24/7 Barracuda Radar feed is off.');
+    setSetting('useWorkerFeed', workerFeedOn.checked, workerFeedOn.checked ? '24/7 Radar feed is on while Torn is open.' : '24/7 Radar feed is off.');
     if (workerFeedOn.checked) pollWorkerFeed(true);
     renderSettings();
   } });
@@ -5211,7 +5238,7 @@
     type: 'url', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false',
     onchange: () => {
       const v = workerFeedUrl.value.trim();
-      setSetting('workerFeedUrl', v, v ? 'Worker feed URL saved.' : 'Worker feed URL cleared.');
+      setSetting('workerFeedUrl', v, v ? 'Custom feed URL saved.' : 'Custom feed URL cleared.');
       workerFeedUrl.value = getSettings().workerFeedUrl || '';
       if (getSettings().useWorkerFeed !== false) pollWorkerFeed(true);
       renderSettings();
@@ -5221,88 +5248,111 @@
     type: 'password', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false',
     onchange: () => {
       const v = workerToken.value.trim();
-      setSetting('workerToken', v, v ? 'Worker token saved on this device.' : 'Worker token cleared.');
+      setSetting('workerToken', v, v ? 'Custom access token saved on this device.' : 'Custom access token cleared.');
       workerToken.value = '';
       renderSettings();
     },
   });
-  const workerFeedState = h('p', { class: 'note', role: 'status' });
+  const workerFeedState = h('p', { class: 'feed-status', role: 'status' });
   const term = (a, b) => h('tr', null, h('th', null, a), h('td', null, b));
+  const keyForm = h('form', {
+    class: 'grid',
+    onsubmit: (e) => {
+      e.preventDefault();
+      const key = keyInput.value.trim();
+      if (!/^[A-Za-z0-9]{16}$/.test(key)) { say('A Torn API key is 16 letters and numbers.', true); return; }
+      keyInput.value = '';
+      store.del('pause');
+      if (!store.set('key', key)) { say('This device would not save the key. Its storage may be full.', true); return; }
+      say('Testing the key...');
+      const result = (text, problem) => { if (apiKey() === key) { say(text, problem); renderSettings(); } };
+      syncClock(true).then(() => {
+        result('Key saved and working.');
+        refreshBarracudaBalance();
+      }, (err) => result(err.message, true));
+      renderSettings();
+    },
+  },
+  h('label', { class: 'field wide' }, 'Your Torn API key (Public is enough)', keyInput),
+  h('button', { type: 'submit', class: 'strong' }, 'Save key'), forgetKey);
+  const ffKeyForm = h('form', {
+    class: 'grid',
+    onsubmit: (e) => {
+      e.preventDefault();
+      const key = ffKeyInput.value.trim();
+      if (!/^[A-Za-z0-9]{8,32}$/.test(key)) { say('Enter the FFScouter API key.', true); return; }
+      ffKeyInput.value = '';
+      if (!store.set('ffKey', key)) { say('This device would not save the FFScouter key. Its storage may be full.', true); return; }
+      say('FFScouter key saved on this device.');
+      queueFfLookup();
+      renderSettings();
+    },
+  },
+  h('label', { class: 'field wide' }, 'FFScouter API key (optional)', ffKeyInput),
+  h('button', { type: 'submit', class: 'strong' }, 'Save FFScouter key'), forgetFfKey);
   panes.settings = h('div', null,
-    h('form', {
-      class: 'grid',
-      onsubmit: (e) => {
-        e.preventDefault();
-        const key = keyInput.value.trim();
-        if (!/^[A-Za-z0-9]{16}$/.test(key)) { say('A Torn API key is 16 letters and numbers.', true); return; }
-        keyInput.value = '';
-        store.del('pause');
-        if (!store.set('key', key)) { say('This device would not save the key. Its storage may be full.', true); return; }
-        say('Testing the key...');
-        const result = (text, problem) => { if (apiKey() === key) { say(text, problem); renderSettings(); } };
-        syncClock(true).then(() => {
-          result('Key saved and working.');
-          refreshBarracudaBalance();
-        }, (err) => result(err.message, true));
-        renderSettings();
-      },
-    },
-    h('label', { class: 'field wide' }, 'Your Torn API key (Public is enough)', keyInput),
-    h('button', { type: 'submit', class: 'strong' }, 'Save key'), forgetKey),
-    keyState, pdaKeyReady ? pdaCheck.node : null,
-    h('table', { class: 'terms' }, h('tbody', null,
-      term('Data storage', 'Only on this device, until you delete it'),
-      term('Data sharing', 'Ignore and mug IDs go to the Barracuda Worker after your Torn ID is confirmed'),
-      term('Purpose of use', 'Competitive advantage: status and hospital timers of players you add, plus Radar sale and trader alerts'),
-      term('Key storage and sharing', 'Stored on this device, sent to api.torn.com, and sent once to the Barracuda Worker to confirm your Torn ID. The Worker discards the key immediately'),
-      term('Key access level', 'Public: profile, job, faction, timestamp. Limited: Import Muggers and Sync My Mugs read your attacks'))),
-    h('form', {
-      class: 'grid',
-      onsubmit: (e) => {
-        e.preventDefault();
-        const key = ffKeyInput.value.trim();
-        if (!/^[A-Za-z0-9]{8,32}$/.test(key)) { say('Enter the FFScouter API key.', true); return; }
-        ffKeyInput.value = '';
-        if (!store.set('ffKey', key)) { say('This device would not save the FFScouter key. Its storage may be full.', true); return; }
-        say('FFScouter key saved on this device.');
-        queueFfLookup();
-        renderSettings();
-      },
-    },
-    h('label', { class: 'field wide' }, 'FFScouter API key (optional)', ffKeyInput),
-    h('button', { type: 'submit', class: 'strong' }, 'Save FFScouter key'), forgetFfKey),
-    ffKeyState,
-    h('label', { class: 'check' }, settingsHideClothing, 'Hide Clothing Store'),
-    h('label', { class: 'field' }, 'Auto-watch RR bets at least', settingsRrAutoWatch),
-    h('label', { class: 'field' }, 'Poker exit alerts at least', settingsPokerExit),
-    h('label', { class: 'check' }, settingsRrVibrate, 'Vibrate on RR and poker mug banners'),
-    h('label', { class: 'field' }, 'Max Fair Fight (0 = off)', settingsMaxFF),
-    h('label', { class: 'field' }, 'Skip Faction ID (blank = off)', settingsSkipFaction),
-    clearRejectsButton,
-    h('button', { type: 'button', onclick: () => { retryNow(); importMuggers(); } }, 'Import Muggers'),
-    h('button', { type: 'button', onclick: () => { retryNow(); syncMyMugs(); } }, 'Sync My Mugs'),
-    h('p', { class: 'note' }, 'FFScouter is optional. The key is stored on this device and sent only to ffscouter.com. Import Muggers and Sync My Mugs need a Limited Torn key. Skip Faction ID defaults to 14821 (Grassy Knoll). Radar remembers Clothing Store, over-cap and blacklisted players for 24 hours.'),
-    h('h3', null, '24/7 Barracuda Radar'),
-    settingsLicensePill, settingsBalance, settingsSubscribe, licenseNote,
-    h('label', { class: 'check' }, workerFeedOn, 'Use 24/7 Barracuda Radar feed'),
-    h('label', { class: 'field wide' }, 'Worker feed URL', workerFeedUrl),
-    h('label', { class: 'field wide' }, 'Worker token (optional)', workerToken),
-    workerFeedState,
-    h('p', { class: 'note' }, 'While Torn is open, Barracuda polls the Worker for Discord alerts and shows in-game pings. A saved Worker token can still open the feed. Otherwise Barracuda uses the session from Check Payment.'),
-    h('h3', null, 'Alerts'), soundCheck.node, activityCheck.node,
-    h('button', {
-      type: 'button',
-      onclick: () => {
-        if (!getSettings().sound) { say('Sound is off. Tick Sound and vibration first.'); return; }
-        unlockAudio();
-        setTimeout(() => say(chime() ? 'Playing the alert sound.' : 'This browser is blocking sound. On-screen alerts still work.'), 150);
-      },
-    }, 'Test sound'),
-    h('p', { class: 'note' }, 'Your browser allows sound only after you tap or click the page once. After opening a new Torn page, tap anywhere to turn sound back on. In a background tab the warning can come up to a minute early, and it says how long is left. On a phone, alerts wait until you return to Torn.'),
-    h('h3', null, 'Item Market'), marketCheck.node, watchAllCheck.node,
-    h('label', { class: 'field' }, 'Highlight listings worth at least', thresholdInput),
-    marketState,
-    h('p', { class: 'note' }, 'Barracuda ' + Core.VERSION + '. Uses up to ' + Core.LIMITS.callsPerMinute + ' of your 100 API calls per minute on each device. Other scripts on your account count toward the same 100. Radar reads Weav3r without a key and Torn Exchange with your key. FFScouter lookups are cached for 30 minutes.'));
+    settingsBalance,
+    h('div', { class: 'card stack' },
+      h('h3', null, '24/7 Radar Feed'),
+      h('label', { class: 'check' }, workerFeedOn, 'On while Torn is open'),
+      workerFeedState),
+    h('div', { class: 'card stack' },
+      h('h3', null, 'Alerts'),
+      soundCheck.node, activityCheck.node,
+      h('label', { class: 'check' }, settingsRrVibrate, 'Vibrate on mug banners'),
+      h('button', {
+        type: 'button',
+        onclick: () => {
+          if (!getSettings().sound) { say('Sound is off. Turn on Sound and vibration first.'); return; }
+          unlockAudio();
+          setTimeout(() => say(chime() ? 'Playing the alert sound.' : 'This browser is blocking sound. On-screen alerts still work.'), 150);
+        },
+      }, 'Test sound'),
+      h('p', { class: 'note' }, 'Sound works after you tap the page once. After opening a new Torn page, tap anywhere to turn sound back on.')),
+    h('div', { class: 'card stack' },
+      h('h3', null, 'API key'),
+      keyForm, keyState, pdaKeyReady ? pdaCheck.node : null,
+      h('div', { class: 'acts' },
+        h('button', { type: 'button', onclick: () => { retryNow(); importMuggers(); } }, 'Import people who mugged you'),
+        h('button', { type: 'button', onclick: () => { retryNow(); syncMyMugs(); } }, 'Add my recent mugs'))),
+    h('div', { class: 'card stack' },
+      h('h3', null, 'Watching'),
+      h('label', { class: 'check' }, settingsHideClothing, 'Hide Clothing Store workers'),
+      h('label', { class: 'field' }, 'Auto-watch RR games of at least', settingsRrAutoWatch),
+      h('label', { class: 'field' }, 'Alert poker exits of at least', settingsPokerExit),
+      h('label', { class: 'field' }, 'Highest Fair Fight (0 = off)', settingsMaxFF)),
+    h('div', { class: 'card stack' },
+      h('h3', null, 'Item Market'), marketCheck.node, watchAllCheck.node,
+      h('label', { class: 'field' }, 'Highlight listings worth at least', thresholdInput),
+      marketState),
+    h('details', { class: 'advanced' },
+      h('summary', null, 'Advanced'),
+      h('div', { class: 'advanced-body' },
+        h('label', { class: 'field wide' }, 'Custom feed URL', workerFeedUrl),
+        h('label', { class: 'field wide' }, 'Custom access token', workerToken),
+        h('p', { class: 'note' }, 'Change these only if you were given a custom feed. Check Payment is enough for everyday use.'),
+        ffKeyForm, ffKeyState,
+        h('label', { class: 'field' }, 'Skip faction ID (blank = off)', settingsSkipFaction),
+        clearRejectsButton,
+        licenseNote,
+        h('table', { class: 'terms' }, h('tbody', null,
+          term('Data storage', 'Only on this device, until you delete it'),
+          term('Data sharing', 'Ignored players and mug IDs are sent to Barracuda Radar after your Torn ID is confirmed'),
+          term('Purpose of use', 'Status and hospital timers of players you add, plus Radar sale and trader alerts'),
+          term('Key storage and sharing', 'Stored on this device, sent to api.torn.com, and sent once to confirm your Torn ID. The key is discarded immediately after that check'),
+          term('Key access level', 'Public: profile, job, faction, timestamp. Limited: importing people who mugged you and adding recent mugs'))),
+        h('p', { class: 'note' }, 'Barracuda ' + Core.VERSION + '. Uses up to ' + Core.LIMITS.callsPerMinute + ' of your 100 API calls per minute on each device. Other scripts on your account count toward the same 100. Radar reads Weav3r without a key and Torn Exchange with your key. FFScouter lookups are saved for 30 minutes.'))));
+
+  function feedStatusText() {
+    const s = getSettings();
+    if (s.useWorkerFeed === false) return 'Radar feed is off.';
+    if (radar.workerBusy) return 'Updating…';
+    if (radar.workerNote) return radar.workerNote;
+    if (!radar.lastWorkerSync) return 'Waiting for the first update.';
+    const ago = Core.formatAgo(Math.max(0, tornNow() - radar.lastWorkerSync));
+    const n = Number(radar.workerAlertCount) || 0;
+    return 'Connected · updated ' + ago + ' · ' + n + ' alert' + (n === 1 ? '' : 's');
+  }
 
   function renderSettings() {
     const s = getSettings();
@@ -5316,13 +5366,8 @@
     if (shadow.activeElement !== settingsSkipFaction) settingsSkipFaction.value = skipFactionId();
     workerFeedOn.checked = s.useWorkerFeed !== false;
     if (shadow.activeElement !== workerFeedUrl) workerFeedUrl.value = s.workerFeedUrl || '';
-    if (shadow.activeElement !== workerToken) workerToken.placeholder = s.workerToken ? 'Token saved on this device' : 'Optional Bearer token';
-    const workerWhen = radar.lastWorkerSync ? Core.formatAgo(Math.max(0, tornNow() - radar.lastWorkerSync)) : '';
-    setText(workerFeedState, radar.workerNote
-      || (s.useWorkerFeed === false ? 'Barracuda Radar feed is off.'
-        : radar.lastWorkerSync
-          ? 'Last Barracuda Radar sync ' + workerWhen + ', ' + radar.workerAlertCount + ' alert' + (radar.workerAlertCount === 1 ? '' : 's') + '.'
-          : 'Barracuda Radar feed has not synced yet.'));
+    if (shadow.activeElement !== workerToken) workerToken.placeholder = s.workerToken ? 'Token saved on this device' : 'Leave blank to use Check Payment';
+    setText(workerFeedState, feedStatusText());
     renderLicenseUi();
     clearRejectsButton.disabled = !getBlacklist().length && !Object.keys(getRejects()).length;
     const own = !!store.get('key', '');
