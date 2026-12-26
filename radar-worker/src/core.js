@@ -715,6 +715,66 @@ function logEntries(logPayload) {
   return [];
 }
 
+const BARRACUDA_SPELLINGS = [
+  'barracuda', 'baracuda', 'barracudda', 'baracudda', 'baracooda', 'barracooda',
+  'barakuda', 'barrakuda', 'barikuda', 'barrikuda', 'barrcuda', 'barracda',
+  'berracuda', 'beracuda', 'barrucuda', 'barucuda', 'barracude', 'baracude',
+  'barracud', 'baracud', 'barracuad', 'brracuda', 'barracuuda', 'baracudaa',
+  'baracoodaa', 'barrakooda', 'barracuta', 'baracuta', 'barracudah',
+  'cuda', 'kuda', 'barra',
+];
+const BARRACUDA_SPELLING_SET = new Set(BARRACUDA_SPELLINGS);
+
+function levenshtein(a, b) {
+  const left = String(a || '');
+  const right = String(b || '');
+  if (left === right) return 0;
+  if (!left.length) return right.length;
+  if (!right.length) return left.length;
+  const prev = new Array(right.length + 1);
+  const curr = new Array(right.length + 1);
+  for (let j = 0; j <= right.length; j++) prev[j] = j;
+  for (let i = 1; i <= left.length; i++) {
+    curr[0] = i;
+    const lc = left.charCodeAt(i - 1);
+    for (let j = 1; j <= right.length; j++) {
+      const cost = lc === right.charCodeAt(j - 1) ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+    }
+    for (let j = 0; j <= right.length; j++) prev[j] = curr[j];
+  }
+  return prev[right.length];
+}
+
+function tokenMatchesBarracuda(token) {
+  if (!token) return false;
+  if (BARRACUDA_SPELLING_SET.has(token)) return true;
+  if (token.length >= 6 && token.length <= 12 && levenshtein(token, 'barracuda') <= 2) return true;
+  if (levenshtein(token, 'baracuda') <= 1) return true;
+  if (levenshtein(token, 'barakuda') <= 1) return true;
+  return false;
+}
+
+/**
+ * True when a Torn item-send message is Barracuda or a common misspelling.
+ * Blank, unrelated, and other-product messages return false.
+ */
+export function matchesBarracudaMessage(message) {
+  if (typeof message !== 'string') return false;
+  const trimmed = message.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  const tokens = lower.match(/[a-z]+/g) || [];
+  const compact = lower.replace(/[^a-z]/g, '');
+  if (!compact) return false;
+  if (tokens.some(tokenMatchesBarracuda)) return true;
+  if (tokenMatchesBarracuda(compact)) return true;
+  for (let i = 0; i < BARRACUDA_SPELLINGS.length; i++) {
+    if (compact.includes(BARRACUDA_SPELLINGS[i])) return true;
+  }
+  return false;
+}
+
 function xanaxQtyFromData(data, xanaxItemId) {
   if (!data || typeof data !== 'object') return 0;
   const want = Number(xanaxItemId) || 206;
@@ -752,6 +812,7 @@ function senderIdFromData(data) {
 /**
  * Parse Torn item-receive logs into Xanax receipts.
  * Accepts Torn v2 `{ log: [...] }` and Torn v1 `{ log: { [logId]: { ... } } }`.
+ * Only receipts whose send message matches Barracuda are credited.
  */
 export function extractXanaxReceipts(logPayload, xanaxItemId = 206) {
   const itemId = Number(xanaxItemId) || 206;
@@ -761,12 +822,15 @@ export function extractXanaxReceipts(logPayload, xanaxItemId = 206) {
     const data = entry.data && typeof entry.data === 'object' ? entry.data : entry;
     const senderId = senderIdFromData(data);
     const qty = xanaxQtyFromData(data, itemId);
+    const message = typeof data.message === 'string' ? data.message : (typeof entry.message === 'string' ? entry.message : '');
     if (!senderId || qty <= 0) return;
+    if (!matchesBarracudaMessage(message)) return;
     out.push({
       logId,
       senderId,
       qty,
       timestamp: Math.max(0, Math.floor(Number(entry.timestamp) || Number(data.timestamp) || 0)),
+      message,
     });
   });
   return out;
@@ -845,12 +909,24 @@ export function revokeSubscription(billingState, playerId) {
   return state;
 }
 
+export function subscriptionInstructions(config) {
+  const cfg = config || {};
+  const price = Number(cfg.priceXanax) || 1;
+  const days = Number(cfg.periodDays) || 15;
+  const name = cfg.ownerName || cfg.payToName || 'OGChigs';
+  const id = Number(cfg.ownerId || cfg.payToId) || 2133812;
+  return 'Send ' + price + ' Xanax to ' + name + ' [' + id + '] with the message Barracuda for '
+    + days + ' days of access (' + (price * 2) + ' Xanax = ' + (days * 2)
+    + ' days). Credits automatically within ~2 minutes or immediately when clicking Verify.';
+}
+
 export function licenseStatus(billingState, playerId, now, config) {
   const cfg = config || {};
   const id = parseTargetId(playerId) || String(playerId || '');
   const t = Math.max(0, Math.floor(Number(now) || 0));
+  const instructions = subscriptionInstructions(cfg);
   if (String(id) === String(cfg.ownerId || '')) {
-    return { active: true, owner: true, playerId: id, expiresAt: null, daysLeft: null };
+    return { active: true, owner: true, playerId: id, expiresAt: null, daysLeft: null, instructions };
   }
   const state = hydrateBillingState(billingState);
   const row = state.subscribers[id];
@@ -865,6 +941,7 @@ export function licenseStatus(billingState, playerId, now, config) {
     payToName: cfg.ownerName,
     priceXanax: cfg.priceXanax,
     periodDays: cfg.periodDays,
+    instructions,
   };
 }
 
@@ -898,7 +975,7 @@ export function pruneSessions(sessions, now, ttlSec = SESSION_TTL_SEC, cap = SES
 
 export function subscriptionRequiredPayload(config) {
   const cfg = config || {};
-  return {
+  const payload = {
     ok: false,
     error: 'subscription_required',
     payToId: Number(cfg.ownerId) || 2133812,
@@ -906,6 +983,8 @@ export function subscriptionRequiredPayload(config) {
     priceXanax: Number(cfg.priceXanax) || 1,
     periodDays: Number(cfg.periodDays) || 15,
   };
+  payload.instructions = subscriptionInstructions(payload);
+  return payload;
 }
 
 export function readRequestToken(request) {

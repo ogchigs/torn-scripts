@@ -120,5 +120,5 @@ node --test test/core.test.js
 - Qualifying Discord alerts are also stored in `alertFeed` (up to 25 rows, 30 minutes) for `GET /feed`.
 - Barracuda can `POST /sync` an ignore or mug so the Worker stops alerting on that player.
 - Mug 2.0 range uses `MUG_MERITS` and `PLUNDER_PCT`. Clothing Store cuts the estimate to 25%.
-- Barracuda Radar costs `PRICE_XANAX` Xanax every `PERIOD_DAYS` days, paid to `OWNER_NAME` [`OWNER_ID`]. Owner `2133812` is always licensed.
-- If the owner Torn key cannot read item-receive logs, payment sync is skipped and Radar keeps running.
+- Barracuda Radar costs `PRICE_XANAX` Xanax every `PERIOD_DAYS` days, paid to `OWNER_NAME` [`OWNER_ID`]. Send the Xanax with the message `Barracuda` (common misspellings also credit). Blank messages, unrelated gifts, and other product names are ignored. Owner `2133812` is always licensed.
+- Payment sync reads Torn v2 item-receive logs (`/v2/user/log?log=4103`). If the owner Torn key cannot read those logs, payment sync is skipped and Radar keeps running.

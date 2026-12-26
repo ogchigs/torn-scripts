@@ -17,10 +17,12 @@ import {
   checkFeedAuth,
   emptyState,
   extractXanaxReceipts,
+  matchesBarracudaMessage,
   applyXanaxPayments,
   grantSubscription,
   revokeSubscription,
   licenseStatus,
+  subscriptionRequiredPayload,
   emptyBillingState,
   COLOR_HIGH,
   COLOR_MID,
@@ -512,6 +514,26 @@ describe('checkFeedAuth', () => {
   });
 });
 
+describe('matchesBarracudaMessage', () => {
+  it('accepts Barracuda, misspellings, shorthands, and spaced letters', () => {
+    [
+      'Barracuda', 'baracuda', 'barracudda', 'baracooda', 'barakuda', 'barrcuda',
+      'barra cuda', 'for barracoda', 'cuda', 'BERACUDA', 'b a r r a c u d a',
+      'bairacuda', 'varracuda', 'barracuds',
+    ].forEach((message) => {
+      assert.equal(matchesBarracudaMessage(message), true, message);
+    });
+  });
+
+  it('rejects blank, unrelated, and other-product messages', () => {
+    ['', '   ', 'thanks!', 'orca', 'orca sub', 'for war', 'merry christmas', 'here you go', 'Merry Christmas'].forEach((message) => {
+      assert.equal(matchesBarracudaMessage(message), false, message);
+    });
+    assert.equal(matchesBarracudaMessage(null), false);
+    assert.equal(matchesBarracudaMessage(12), false);
+  });
+});
+
 describe('extractXanaxReceipts', () => {
   it('reads Torn v2 array logs with data.items', () => {
     const receipts = extractXanaxReceipts({
@@ -519,17 +541,17 @@ describe('extractXanaxReceipts', () => {
         {
           id: 'v2-a',
           timestamp: 1700000100,
-          data: { sender: 111, items: [{ id: 206, qty: 2 }] },
+          data: { sender: 111, items: [{ id: 206, qty: 2 }], message: 'Barracuda' },
         },
         {
           id: 'v2-skip',
           timestamp: 1700000101,
-          data: { sender: 222, items: [{ id: 180, qty: 1 }] },
+          data: { sender: 222, items: [{ id: 180, qty: 1 }], message: 'Barracuda' },
         },
       ],
     });
     assert.equal(receipts.length, 1);
-    assert.deepEqual(receipts[0], { logId: 'v2-a', senderId: '111', qty: 2, timestamp: 1700000100 });
+    assert.deepEqual(receipts[0], { logId: 'v2-a', senderId: '111', qty: 2, timestamp: 1700000100, message: 'Barracuda' });
   });
 
   it('reads Torn v1 object logs with data.item and data.from', () => {
@@ -538,29 +560,73 @@ describe('extractXanaxReceipts', () => {
         abc123: {
           log: 4100,
           timestamp: 1700000200,
-          data: { from: 333, item: 206, quantity: 3 },
+          data: { from: 333, item: 206, quantity: 3, message: 'Barracuda' },
         },
         def456: {
           timestamp: 1700000201,
           data: { sender: 444, item: 206 },
+          message: 'Barracuda',
         },
       },
     });
     assert.equal(receipts.length, 2);
     const byId = Object.fromEntries(receipts.map((row) => [row.logId, row]));
-    assert.deepEqual(byId.abc123, { logId: 'abc123', senderId: '333', qty: 3, timestamp: 1700000200 });
-    assert.deepEqual(byId.def456, { logId: 'def456', senderId: '444', qty: 1, timestamp: 1700000201 });
+    assert.deepEqual(byId.abc123, { logId: 'abc123', senderId: '333', qty: 3, timestamp: 1700000200, message: 'Barracuda' });
+    assert.deepEqual(byId.def456, { logId: 'def456', senderId: '444', qty: 1, timestamp: 1700000201, message: 'Barracuda' });
   });
 
   it('reads Torn item maps keyed by item id', () => {
     const receipts = extractXanaxReceipts({
       log: {
-        map1: { timestamp: 1, data: { sender: 555, items: { 206: 4 } } },
+        map1: { timestamp: 1, data: { sender: 555, items: { 206: 4 }, message: 'Barracuda' } },
       },
     }, 206);
     assert.equal(receipts.length, 1);
     assert.equal(receipts[0].qty, 4);
     assert.equal(receipts[0].senderId, '555');
+  });
+
+  it('credits live Torn v2 log 4103 Xanax receipts with a Barracuda message', () => {
+    const receipts = extractXanaxReceipts({
+      log: [
+        {
+          id: 'ShYa6MFk4cykZDR4eh8M',
+          timestamp: 1797995426,
+          details: { id: 4103, title: 'Item receive', category: 'Item sending' },
+          data: {
+            sender: 4645931,
+            items: [{ id: 206, uid: null, qty: 2 }],
+            message: 'Barracuda',
+          },
+        },
+      ],
+    });
+    assert.equal(receipts.length, 1);
+    assert.equal(receipts[0].qty, 2);
+    assert.equal(receipts[0].senderId, '4645931');
+    const paid = applyXanaxPayments(emptyBillingState(), receipts, 1797995426, 1, 15);
+    assert.equal(paid.state.subscribers['4645931'].expiresAt, 1797995426 + 30 * 86400);
+    assert.equal(paid.state.subscribers['4645931'].totalXanax, 2);
+  });
+
+  it('credits misspelled Barracuda messages and ignores blank or unrelated gifts', () => {
+    const misspelled = extractXanaxReceipts({
+      log: ['baracuda', 'barracudda', 'baracooda', 'barakuda', 'barrcuda', 'barra cuda', 'for barracoda', 'cuda', 'BERACUDA'].map((message, i) => ({
+        id: 'typo-' + i,
+        timestamp: 1700000300 + i,
+        data: { sender: 700 + i, items: [{ id: 206, uid: null, qty: 1 }], message },
+      })),
+    });
+    assert.equal(misspelled.length, 9);
+
+    const ignored = extractXanaxReceipts({
+      log: ['', 'orca', 'for war', 'Merry Christmas'].map((message, i) => ({
+        id: 'skip-' + i,
+        timestamp: 1700000400 + i,
+        data: { sender: 800 + i, items: [{ id: 206, uid: null, qty: 1 }], message },
+      })),
+    });
+    assert.equal(ignored.length, 0);
   });
 });
 
@@ -650,6 +716,7 @@ describe('licenseStatus', () => {
       playerId: '2133812',
       expiresAt: null,
       daysLeft: null,
+      instructions: 'Send 1 Xanax to OGChigs [2133812] with the message Barracuda for 15 days of access (2 Xanax = 30 days). Credits automatically within ~2 minutes or immediately when clicking Verify.',
     });
   });
 
@@ -665,6 +732,17 @@ describe('licenseStatus', () => {
     assert.equal(license.payToName, 'OGChigs');
     assert.equal(license.priceXanax, 1);
     assert.equal(license.periodDays, 15);
+    assert.match(license.instructions, /message Barracuda/);
+    assert.match(license.instructions, /2 Xanax = 30 days/);
+  });
+
+  it('tells unpaid callers to send Xanax with the Barracuda message', () => {
+    const payload = subscriptionRequiredPayload(config);
+    assert.equal(payload.error, 'subscription_required');
+    assert.equal(payload.payToId, 2133812);
+    assert.match(payload.instructions, /Send 1 Xanax to OGChigs \[2133812\] with the message Barracuda/);
+    assert.match(payload.instructions, /2 Xanax = 30 days/);
+    assert.match(payload.instructions, /~2 minutes/);
   });
 
   it('reports an expired subscriber as inactive', () => {

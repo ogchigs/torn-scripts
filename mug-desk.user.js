@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Barracuda
 // @namespace    mug-desk
-// @version      1.5.4
+// @version      1.5.5
 // @description  Personal mugging helper for Torn: a small target watchlist with hospital countdowns, an Item Market highlighter, a mug yield calculator, a profit log, Russian Roulette and Hold'em exit alerts, and the 24/7 Barracuda Radar feed. Uses only your own API key. Never attacks or clicks for you.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/ogchigs/torn-scripts/main/mug-desk.user.js
@@ -51,7 +51,7 @@
   // CORE: pure logic, no browser access (tested in Node)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.5.4';
+    const VERSION = '1.5.5';
     const LIMITS = {
       callsPerMinute: 40,
       windowMs: 60000,
@@ -4309,8 +4309,8 @@
   const radarList = h('ul');
   const radarLicensePill = h('p', { class: 'license-pill', role: 'status' }, 'Barracuda · Subscribe');
   const radarSubscribe = h('div', { class: 'subscribe-card' },
-    h('p', null, 'Barracuda Radar costs ', h('b', null, '1 Xanax per 15 days'), '.'),
-    h('p', null, 'Send ', h('b', null, '1 Xanax'), ' to ', h('b', null, 'OGChigs [2133812]'), ' in Torn, then tap ', h('b', null, 'Check Payment'), '—access unlocks automatically.'),
+    h('p', null, 'Barracuda Radar costs ', h('b', null, '1 Xanax per 15 days'), ' (2 Xanax = 30 days).'),
+    h('p', null, 'Send ', h('b', null, '1 Xanax'), ' to ', h('b', null, 'OGChigs [2133812]'), ' with the message ', h('b', null, 'Barracuda'), ' for 15 days of access. Credits automatically within ~2 minutes or immediately when clicking ', h('b', null, 'Check Payment'), '.'),
     h('div', { class: 'acts' },
       h('a', { class: 'btn', href: 'https://www.torn.com/profiles.php?XID=2133812' }, 'OGChigs [2133812] Profile'),
       h('a', { class: 'btn', href: 'https://www.torn.com/item.php#drugs-items' }, 'Your Items (Drugs)'),
@@ -4454,8 +4454,8 @@
 
   const settingsLicensePill = h('p', { class: 'license-pill', role: 'status' }, 'Barracuda · Subscribe');
   const settingsSubscribe = h('div', { class: 'subscribe-card' },
-    h('p', null, 'Barracuda Radar costs ', h('b', null, '1 Xanax per 15 days'), '.'),
-    h('p', null, 'Send ', h('b', null, '1 Xanax'), ' to ', h('b', null, 'OGChigs [2133812]'), ' in Torn, then tap ', h('b', null, 'Check Payment'), '—access unlocks automatically.'),
+    h('p', null, 'Barracuda Radar costs ', h('b', null, '1 Xanax per 15 days'), ' (2 Xanax = 30 days).'),
+    h('p', null, 'Send ', h('b', null, '1 Xanax'), ' to ', h('b', null, 'OGChigs [2133812]'), ' with the message ', h('b', null, 'Barracuda'), ' for 15 days of access. Credits automatically within ~2 minutes or immediately when clicking ', h('b', null, 'Check Payment'), '.'),
     h('div', { class: 'acts' },
       h('a', { class: 'btn', href: 'https://www.torn.com/profiles.php?XID=2133812' }, 'OGChigs [2133812] Profile'),
       h('a', { class: 'btn', href: 'https://www.torn.com/item.php#drugs-items' }, 'Your Items (Drugs)'),
