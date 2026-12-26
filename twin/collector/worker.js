@@ -1,5 +1,5 @@
 /**
- * TWIN optional arrest-calibration collector.
+ * Angler optional arrest-calibration collector.
  * Zero-dependency Cloudflare Worker + D1.
  *
  * Accepts POST /v1/arrests with the allowlisted payload only.

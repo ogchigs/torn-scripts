@@ -1,4 +1,4 @@
--- TWIN arrest-calibration collector (Cloudflare D1)
+-- Angler arrest-calibration collector (Cloudflare D1)
 -- Stores only allowlisted anonymous arrest payloads. No API keys, usernames, or logs.
 
 CREATE TABLE IF NOT EXISTS arrest_telemetry (

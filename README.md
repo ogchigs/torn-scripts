@@ -1,6 +1,19 @@
 # torn-scripts
 
-Personal Torn userscripts. Each script is self-contained and installs from its raw GitHub URL on `main`.
+Personal Torn userscripts. Each script is self-contained and installs from its raw GitHub URL on `main`. Deepwater Services scripts use ocean names: Angler, Barracuda, and Shark.
+
+## Angler — Torn Warrants & Arrests
+
+`twin.user.js` is Angler, the Deepwater Services warrant and arrest helper (formerly TWIN). Version 1.9.0 estimates Detective Agency wanted rewards on Advanced Search, player profiles, and attack pages. The filename stays `twin.user.js` so existing Tampermonkey and Torn PDA installs keep auto-updating. Saved API keys and settings stay on the existing `twin_*` storage keys.
+
+Install: [twin.user.js](https://raw.githubusercontent.com/ogchigs/torn-scripts/main/twin.user.js)
+
+Tests:
+
+```bash
+node --check twin.user.js
+node twin/test-model.mjs
+```
 
 ## Shark - Torn Poker HUD
 

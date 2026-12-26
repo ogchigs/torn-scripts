@@ -1,4 +1,4 @@
-name: TWIN tests
+name: Angler tests
 
 on:
   pull_request:
