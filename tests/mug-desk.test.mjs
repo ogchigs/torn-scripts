@@ -56,10 +56,10 @@ function seat(partial) {
   }, partial);
 }
 
-test('Barracuda 1.5.8 stays DOM-only on RR and Hold\'em pages', () => {
-  assert.equal(Core.VERSION, '1.5.8');
-  assert.match(source, /@version\s+1\.5\.8/);
-  assert.match(source, /VERSION = '1\.5\.8'/);
+test('Barracuda 1.5.9 stays DOM-only on RR and Hold\'em pages', () => {
+  assert.equal(Core.VERSION, '1.5.9');
+  assert.match(source, /@version\s+1\.5\.9/);
+  assert.match(source, /VERSION = '1\.5\.9'/);
   assert.match(source, /Barracuda/);
   assert.match(source, /2 Xanax = 30 days/);
   assert.match(source, /1 Xanax = 15 days/);
@@ -629,6 +629,20 @@ test('Targets rows have a Delete button that removes the saved target', () => {
   assert.deepEqual(kept.map((t) => t.id), ['111', '333']);
   assert.deepEqual(Core.dropTarget(kept, '999').map((t) => t.id), ['111', '333']);
   assert.deepEqual(Core.dropTarget(null, '111'), []);
+});
+
+test('Target and Radar action buttons stay compact pills on mobile and desktop', () => {
+  assert.match(source, /\.acts \{ display: flex; flex-wrap: wrap; gap: 5px;/);
+  assert.match(source, /\.target \.acts a\.btn, \.target \.acts button \{[\s\S]*min-height: 30px;[\s\S]*font-size: 12px;[\s\S]*border-radius: 999px;/);
+  assert.match(source, /\.target \.acts \.delete \{[\s\S]*min-height: 30px;[\s\S]*border-color: transparent;/);
+  assert.match(source, /\.mug button\.plain \{ min-height: 30px;/);
+  assert.match(source, /@media \(max-width: 420px\) \{[\s\S]*\.target \.acts \{ gap: 4px; \}/);
+  assert.match(source, /@media \(max-width: 420px\) \{[\s\S]*min-height: 28px; padding: 3px 7px; font-size: 11\.5px;/);
+  assert.match(source, /class: 'target radar-row'/);
+  assert.match(source, /r\.attack\.classList\.toggle\('strong'/);
+  assert.doesNotMatch(source, /flex: 1 1 calc\(50% - 6px\)/);
+  assert.doesNotMatch(source, /\.target \.acts a\.btn, \.target \.acts button \{ flex: 1 1 calc\(50%/);
+  assert.doesNotMatch(source, /\.target \.acts \.delete \{ min-height: 44px/);
 });
 
 test('Limited Access API key is required and Public Only keys are rejected', () => {

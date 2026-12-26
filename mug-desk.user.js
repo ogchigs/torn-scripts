@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Barracuda
 // @namespace    mug-desk
-// @version      1.5.8
+// @version      1.5.9
 // @description  Personal mugging helper for Torn: a small target watchlist with hospital countdowns, an Item Market highlighter, a profit log, Russian Roulette and Hold'em exit alerts, and the 24/7 Barracuda Radar feed. Uses only your own Limited Access API key. Never attacks or clicks for you.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/ogchigs/torn-scripts/main/mug-desk.user.js
@@ -52,7 +52,7 @@
   // CORE: pure logic, no browser access (tested in Node)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.5.8';
+    const VERSION = '1.5.9';
     const LIMITS = {
       callsPerMinute: 40,
       windowMs: 60000,
@@ -3924,9 +3924,18 @@
   .state.held b { color: var(--rose); }
   .state small, .memo { color: var(--quiet); font-size: 13px; }
   .memo { overflow-wrap: anywhere; }
-  .acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
-  .acts .btn:first-child { flex: 1 1 auto; }
-  .target .acts .delete { min-height: 44px; min-width: 72px; flex: 1 1 72px; }
+  .acts { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; align-items: center; }
+  .acts .btn:first-child { flex: 0 1 auto; }
+  .target .acts a.btn, .target .acts button {
+    flex: 0 1 auto; min-height: 30px; min-width: 0; max-width: 100%;
+    padding: 4px 8px; font-size: 12px; line-height: 1.2; border-radius: 999px;
+  }
+  .target .acts a.btn.strong { font-weight: 700; }
+  .target .acts .delete {
+    min-height: 30px; min-width: 0; flex: 0 1 auto; padding: 4px 8px;
+    border-color: transparent; color: var(--quiet); background: transparent;
+  }
+  .mug button.plain { min-height: 30px; min-width: 0; padding: 4px 8px; font-size: 12px; line-height: 1.2; }
   table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; margin: 8px 0; }
   th, td { text-align: right; padding: 6px 4px; border-bottom: 1px solid var(--line); font-weight: 400; vertical-align: top; }
   th:first-child, td:first-child { text-align: left; }
@@ -4003,7 +4012,10 @@
     .tabs button { padding: 6px 2px; font-size: 13px; }
     .tabs .close { flex: 0 0 48px; padding: 0 6px; font-size: 13px; }
     .grid { grid-template-columns: minmax(0, 1fr); }
-    .target .acts a.btn, .target .acts button { flex: 1 1 calc(50% - 6px); min-height: 44px; }
+    .target .acts { gap: 4px; }
+    .target .acts a.btn, .target .acts button { flex: 0 1 auto; min-height: 28px; padding: 3px 7px; font-size: 11.5px; }
+    .target .acts .delete { min-height: 28px; padding: 3px 7px; }
+    .mug button.plain { min-height: 28px; padding: 3px 7px; font-size: 11.5px; }
     .bar label { margin-left: 0; width: 100%; }
     .balance-card dl { grid-template-columns: minmax(0, 1fr); }
   }
