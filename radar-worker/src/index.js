@@ -9,6 +9,7 @@ import {
   applyClientSync,
   applyXanaxPayments,
   buildDiscordPayload,
+  buildPaymentSyncAlertPayload,
   checkFeedAuth,
   CLIENT_MUG_COOLDOWN_SEC,
   computeMugScore,
@@ -17,22 +18,28 @@ import {
   extractExchangeTraders,
   extractXanaxReceipts,
   factionIdFromProfile,
+  formatPaymentSyncError,
   grantSubscription,
   hydrateBillingState,
   hydrateState,
   isClothingStore,
   isRejected,
   licenseStatus,
+  markPaymentAlertSent,
   mugRange,
   onCooldown,
   parseTargetId,
+  paymentSyncStatus,
   pickItemsForTick,
   pruneMap,
   pruneSessions,
   readConfig,
   readRequestToken,
   recordAlertFeed,
+  recordPaymentSyncError,
+  recordPaymentSyncOk,
   revokeSubscription,
+  shouldSendPaymentAlert,
   shouldSkipTarget,
   subscriptionRequiredPayload,
 } from './core.js';
@@ -186,18 +193,38 @@ async function fetchItemReceiveLogs(apiKey) {
     const parsed = await readJson(res);
     const code = tornErrorCode(parsed.data);
     if (code != null) {
-      console.warn('Barracuda payment sync skipped: Torn log access error ' + code);
-      return null;
+      console.warn('Barracuda payment sync failed: Torn log access error ' + code);
+      return { ok: false, tornCode: code, tornError: parsed.data && parsed.data.error };
     }
     if (!parsed.ok || !parsed.data) {
-      console.warn('Barracuda payment sync skipped: Torn log HTTP ' + parsed.status);
-      return null;
+      console.warn('Barracuda payment sync failed: Torn log HTTP ' + parsed.status);
+      return { ok: false, httpStatus: parsed.status };
     }
-    return parsed.data;
+    return { ok: true, data: parsed.data };
   } catch (e) {
-    console.warn('Barracuda payment sync skipped: could not reach Torn logs.');
-    return null;
+    console.warn('Barracuda payment sync failed: could not reach Torn logs.');
+    return { ok: false, network: true };
   }
+}
+
+async function maybeAlertPaymentSync(env, state, now) {
+  if (!env.DISCORD_WEBHOOK_URL) return state;
+  if (!shouldSendPaymentAlert(state, now)) return state;
+  try {
+    const sent = await postDiscord(env.DISCORD_WEBHOOK_URL, buildPaymentSyncAlertPayload(state.lastPaymentError));
+    if (sent) return markPaymentAlertSent(state, now);
+  } catch (e) {
+    console.warn('Barracuda payment sync Discord alert failed.');
+  }
+  return state;
+}
+
+async function failPaymentSync(env, billing, now, info) {
+  const error = formatPaymentSyncError(info);
+  let state = recordPaymentSyncError(billing, error, now);
+  state = await maybeAlertPaymentSync(env, state, now);
+  await saveBilling(env, state);
+  return state;
 }
 
 async function syncXanaxPayments(env, billing, force) {
@@ -207,12 +234,17 @@ async function syncXanaxPayments(env, billing, force) {
     return state;
   }
   state.lastPaymentCheckAt = now;
-  if (!env.TORN_API_KEY) return state;
-  const payload = await fetchItemReceiveLogs(env.TORN_API_KEY);
-  if (!payload) return state;
+  if (!env.TORN_API_KEY) {
+    return failPaymentSync(env, state, now, { missingKey: true });
+  }
+  const fetched = await fetchItemReceiveLogs(env.TORN_API_KEY);
+  if (!fetched || !fetched.ok) {
+    return failPaymentSync(env, state, now, fetched || { network: true });
+  }
   const cfg = readConfig(env);
-  const receipts = extractXanaxReceipts(payload, cfg.xanaxItemId);
-  return applyXanaxPayments(state, receipts, now, cfg.priceXanax, cfg.periodDays).state;
+  const receipts = extractXanaxReceipts(fetched.data, cfg.xanaxItemId);
+  const applied = applyXanaxPayments(state, receipts, now, cfg.priceXanax, cfg.periodDays).state;
+  return recordPaymentSyncOk(applied, now);
 }
 
 async function fetchFfStats(ids, key) {
@@ -519,6 +551,19 @@ function billingConfig(env) {
   };
 }
 
+function withPaymentSync(payload, billing, includeError) {
+  const status = paymentSyncStatus(billing, { includeError: !!includeError });
+  const out = Object.assign({}, payload, status);
+  if (payload && payload.license && typeof payload.license === 'object') {
+    out.license = Object.assign({}, payload.license, {
+      paymentSyncOk: status.paymentSyncOk,
+      lastPaymentOkAt: status.lastPaymentOkAt,
+    });
+    if (includeError) out.license.paymentSyncError = status.paymentSyncError;
+  }
+  return out;
+}
+
 function tokenMatchesSecret(token, env) {
   if (!token) return false;
   if (env.FEED_TOKEN && token === env.FEED_TOKEN) return true;
@@ -532,15 +577,20 @@ async function authorizeRadarAccess(request, env, requireToken) {
   if (tokenMatchesSecret(token, env)) return { ok: true, status: 200 };
 
   if (cfg.requireSubscription) {
+    const billing = await loadBilling(env);
     if (token) {
-      const billing = await loadBilling(env);
       const session = billing.sessions && billing.sessions[token];
       if (session && session.playerId) {
         const license = licenseStatus(billing, session.playerId, nowSec(), billingConfig(env));
         if (license.active) return { ok: true, status: 200, license };
       }
     }
-    return { ok: false, status: 402, error: 'subscription_required', payload: subscriptionRequiredPayload(cfg) };
+    return {
+      ok: false,
+      status: 402,
+      error: 'subscription_required',
+      payload: withPaymentSync(subscriptionRequiredPayload(cfg), billing, false),
+    };
   }
 
   return checkFeedAuth(request, env, requireToken);
@@ -661,27 +711,40 @@ async function handleAuthVerify(request, env) {
   const now = nowSec();
   const cfg = billingConfig(env);
   let billing = await loadBilling(env);
-  let license = licenseStatus(billing, profile.playerId, now, cfg);
-  if (!license.active) {
-    billing = await syncXanaxPayments(env, billing, true);
-    license = licenseStatus(billing, profile.playerId, now, cfg);
-  }
+  billing = await syncXanaxPayments(env, billing, true);
+  const license = licenseStatus(billing, profile.playerId, now, cfg);
 
   const token = newSessionToken();
   billing.sessions = pruneSessions(billing.sessions, now);
   billing.sessions[token] = { playerId: profile.playerId, name: profile.name, issuedAt: now };
   await saveBilling(env, billing);
-  return json({ ok: true, token, license });
+  return json(withPaymentSync({ ok: true, token, license }, billing, !!license.owner));
 }
 
 async function handleLicense(request, env) {
+  return handleAuthStatus(request, env);
+}
+
+async function handleAuthStatus(request, env) {
   const token = readRequestToken(request);
   if (!token) return json({ ok: false, error: 'Unauthorized' }, 401);
-  const billing = await loadBilling(env);
+  let billing = await loadBilling(env);
   const session = billing.sessions && billing.sessions[token];
   if (!session || !session.playerId) return json({ ok: false, error: 'Unauthorized' }, 401);
+  const url = new URL(request.url);
+  if (url.searchParams.get('refresh') === '1') {
+    billing = await syncXanaxPayments(env, billing, true);
+    await saveBilling(env, billing);
+  }
   const license = licenseStatus(billing, session.playerId, nowSec(), billingConfig(env));
-  return json({ ok: true, license });
+  return json(withPaymentSync({
+    ok: true,
+    license,
+    totalXanax: license.totalXanax || 0,
+    expiresAt: license.expiresAt,
+    daysLeft: license.daysLeft,
+    hoursLeft: license.hoursLeft,
+  }, billing, !!license.owner));
 }
 
 function adminAuth(request, env) {
@@ -768,6 +831,8 @@ export default {
     const url = new URL(request.url);
     if (request.method === 'GET' && url.pathname === '/health') {
       const state = await loadState(env);
+      const billing = await loadBilling(env);
+      const pay = paymentSyncStatus(billing, { includeError: true });
       return json({
         ok: true,
         service: 'barracuda',
@@ -779,6 +844,9 @@ export default {
         },
         feedItems: Array.isArray(state.alertFeed) ? state.alertFeed.length : 0,
         feedToken: !!(env.FEED_TOKEN || env.ADMIN_TOKEN),
+        paymentSyncOk: pay.paymentSyncOk,
+        lastPaymentOkAt: pay.lastPaymentOkAt,
+        paymentSyncError: pay.paymentSyncError,
       });
     }
     if (request.method === 'GET' && url.pathname === '/feed') {
@@ -795,6 +863,9 @@ export default {
     }
     if (request.method === 'GET' && url.pathname === '/license') {
       return handleLicense(request, env);
+    }
+    if (request.method === 'GET' && (url.pathname === '/auth/status' || url.pathname === '/billing/status')) {
+      return handleAuthStatus(request, env);
     }
     if (request.method === 'GET' && url.pathname === '/admin/subscribers') {
       return handleAdminSubscribers(request, env);

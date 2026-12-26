@@ -4,10 +4,25 @@ import { createRequire } from 'node:module';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import {
+  emptyBillingState,
+  hydrateBillingState,
+  recordPaymentSyncError,
+  recordPaymentSyncOk,
+  shouldSendPaymentAlert,
+  markPaymentAlertSent,
+  formatPaymentSyncError,
+  paymentSyncStatus,
+  licenseStatus,
+  grantSubscription,
+  PAYMENT_ERROR_16,
+  PAYMENT_ALERT_INTERVAL_SEC,
+} from '../radar-worker/src/core.js';
 
 const require = createRequire(import.meta.url);
 const Core = require('../mug-desk.user.js');
 const source = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'mug-desk.user.js'), 'utf8');
+const workerSource = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'radar-worker', 'src', 'index.js'), 'utf8');
 
 function mockSeatEl(opts) {
   const href = opts.href || '';
@@ -41,14 +56,13 @@ function seat(partial) {
   }, partial);
 }
 
-test('Barracuda 1.5.5 stays DOM-only on RR and Hold\'em pages', () => {
-  assert.equal(Core.VERSION, '1.5.5');
-  assert.match(source, /@version\s+1\.5\.5/);
-  assert.match(source, /VERSION = '1\.5\.5'/);
-  assert.match(source, /with the message /);
+test('Barracuda 1.5.6 stays DOM-only on RR and Hold\'em pages', () => {
+  assert.equal(Core.VERSION, '1.5.6');
+  assert.match(source, /@version\s+1\.5\.6/);
+  assert.match(source, /VERSION = '1\.5\.6'/);
   assert.match(source, /Barracuda/);
   assert.match(source, /2 Xanax = 30 days/);
-  assert.match(source, /~2 minutes/);
+  assert.match(source, /1 Xanax = 15 days/);
   assert.match(source, /@match\s+https:\/\/www\.torn\.com\/\*/);
   assert.match(source, /sid=holdem/);
   assert.match(source, /requestAnimationFrame/);
@@ -387,4 +401,132 @@ test('a two-tick table swap with brand-new seats is treated as a room switch', (
   assert.deepEqual(Core.detectTableExits(highRoom, lowRoom, Object.assign({}, opts, { now: 1400 })), []);
   assert.deepEqual(Core.detectTableExits(lowRoom, lowRoom, Object.assign({}, opts, { now: 1800 })), []);
   assert.deepEqual(opts.tracker.exits, []);
+});
+
+test('Barracuda subscribe UI shows numbered activation steps and a degraded-sync notice', () => {
+  assert.match(source, /Save your Torn API key in Barracuda \(Public or Limited access is enough\)/);
+  assert.match(source, /1 Xanax = 15 days/);
+  assert.match(source, /common typos of "Barracuda" also count/);
+  assert.match(source, /https:\/\/www\.torn\.com\/profiles\.php\?XID=2133812/);
+  assert.match(source, /https:\/\/www\.torn\.com\/item\.php#drugs-items/);
+  assert.match(source, /Wait ~1–2 minutes and tap /);
+  assert.match(source, /Check Payment/);
+  assert.match(source, /within 5 minutes, message /);
+  assert.match(source, /https:\/\/www\.torn\.com\/messages\.php#\/p=compose&XID=2133812/);
+  assert.match(source, /subscribe-steps/);
+  assert.match(source, /paymentSyncOk/);
+  assert.match(source, /Auto-credit sync is temporarily offline/);
+  assert.match(source, /subscribe-sync-warn/);
+  assert.match(source, /\/health/);
+});
+
+test('Settings subscription balance shows status, remaining time, expiry, and totalXanax', () => {
+  assert.match(source, /Subscription balance/);
+  assert.match(source, /Refresh \/ Check Payment/);
+  assert.match(source, /Xanax credited/);
+  assert.match(source, /with message "Barracuda" for \+15 days/);
+  assert.match(source, /licenseBalanceView/);
+  assert.match(source, /\/auth\/status/);
+  assert.match(workerSource, /\/auth\/status/);
+  assert.match(workerSource, /\/billing\/status/);
+  assert.match(workerSource, /totalXanax: license\.totalXanax/);
+
+  const now = 1_700_000_000;
+  const active = Core.licenseBalanceView({
+    active: true,
+    owner: false,
+    expiresAt: now + (2 * 86400) + (5 * 3600),
+    totalXanax: 3,
+  }, now);
+  assert.equal(active.status, 'Active');
+  assert.equal(active.daysLeft, 2);
+  assert.equal(active.hoursLeft, 5);
+  assert.equal(active.remainingText, '2d 5h');
+  assert.equal(active.totalXanax, 3);
+  assert.equal(active.expiresText, Core.formatLicenseExpiry(now + (2 * 86400) + (5 * 3600)));
+  assert.match(active.expiresText, /TCT$/);
+
+  const owner = Core.licenseBalanceView({ owner: true, active: true }, now);
+  assert.equal(owner.status, 'Owner');
+  assert.equal(owner.remainingText, 'No expiry');
+
+  const expired = Core.licenseBalanceView({
+    active: false,
+    expiresAt: now - 3600,
+    totalXanax: 1,
+  }, now);
+  assert.equal(expired.status, 'Expired');
+  assert.equal(expired.remainingText, '0d 0h');
+  assert.equal(expired.totalXanax, 1);
+});
+
+test('billing state hydrates payment error and alert fields', () => {
+  const empty = emptyBillingState();
+  assert.equal(empty.lastPaymentOkAt, 0);
+  assert.equal(empty.lastPaymentError, '');
+  assert.equal(empty.lastPaymentErrorAt, 0);
+  assert.equal(empty.lastPaymentAlertAt, 0);
+
+  const hydrated = hydrateBillingState({
+    lastPaymentOkAt: 1700000100,
+    lastPaymentError: 'Torn error 16: Full Access API key required for user logs',
+    lastPaymentErrorAt: 1700000200,
+    lastPaymentAlertAt: 1700000300,
+  });
+  assert.equal(hydrated.lastPaymentOkAt, 1700000100);
+  assert.equal(hydrated.lastPaymentError, PAYMENT_ERROR_16);
+  assert.equal(hydrated.lastPaymentErrorAt, 1700000200);
+  assert.equal(hydrated.lastPaymentAlertAt, 1700000300);
+
+  const healthy = hydrateBillingState({
+    lastPaymentError: '',
+    lastPaymentErrorAt: 99,
+    lastPaymentAlertAt: 88,
+  });
+  assert.equal(healthy.lastPaymentError, '');
+  assert.equal(healthy.lastPaymentErrorAt, 0);
+  assert.equal(healthy.lastPaymentAlertAt, 0);
+});
+
+test('payment sync records errors, recovers, and rate-limits Discord alerts', () => {
+  const now = 1_700_000_000;
+  assert.equal(
+    formatPaymentSyncError({ tornCode: 16, tornError: { code: 16, error: 'Access level too low' } }),
+    PAYMENT_ERROR_16,
+  );
+
+  let state = recordPaymentSyncError(emptyBillingState(), PAYMENT_ERROR_16, now);
+  assert.equal(state.lastPaymentError, PAYMENT_ERROR_16);
+  assert.equal(state.lastPaymentErrorAt, now);
+  assert.equal(state.lastPaymentOkAt, 0);
+  assert.equal(paymentSyncStatus(state).paymentSyncOk, false);
+  assert.equal(shouldSendPaymentAlert(state, now), true);
+
+  state = markPaymentAlertSent(state, now);
+  assert.equal(state.lastPaymentAlertAt, now);
+  assert.equal(shouldSendPaymentAlert(state, now + 60), false);
+  assert.equal(shouldSendPaymentAlert(state, now + PAYMENT_ALERT_INTERVAL_SEC), true);
+
+  state = recordPaymentSyncOk(state, now + 120);
+  assert.equal(state.lastPaymentOkAt, now + 120);
+  assert.equal(state.lastPaymentError, '');
+  assert.equal(state.lastPaymentErrorAt, 0);
+  assert.equal(state.lastPaymentAlertAt, 0);
+  assert.equal(paymentSyncStatus(state).paymentSyncOk, true);
+  assert.equal(shouldSendPaymentAlert(state, now + 180), false);
+});
+
+test('license status returns totalXanax with expiresAt and daysLeft', () => {
+  const now = 1_700_000_000;
+  const paid = grantSubscription(emptyBillingState(), '555', 15, now, '');
+  paid.subscribers['555'].totalXanax = 4;
+  const license = licenseStatus(paid, '555', now, {
+    ownerId: '2133812',
+    ownerName: 'OGChigs',
+    priceXanax: 1,
+    periodDays: 15,
+  });
+  assert.equal(license.totalXanax, 4);
+  assert.equal(license.expiresAt, now + 15 * 86400);
+  assert.equal(license.daysLeft, 15);
 });
