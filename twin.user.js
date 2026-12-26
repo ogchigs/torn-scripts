@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         TWIN
+// @name         Angler — Torn Warrants & Arrests
 // @namespace    twin
-// @version      1.8.1
-// @description  Torn Detective Agency wanted-reward estimator with Advanced Search range slider, auto-Deep-Check, Crimes 1.0 estimates, Auto-scan, Feedback, Copy Diagnostics, and optional arrest telemetry.
+// @version      1.9.0
+// @description  Deepwater Services warrant and arrest helper for Torn: Detective Agency wanted-reward estimates, Advanced Search range slider, auto-Deep-Check, Crimes 1.0 estimates, Auto-scan, Feedback, Copy Diagnostics, and optional arrest telemetry.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/ogchigs/torn-scripts/main/twin.user.js
 // @downloadURL  https://raw.githubusercontent.com/ogchigs/torn-scripts/main/twin.user.js
@@ -31,7 +31,7 @@
   // CORE: pure model, skill tiebreakers, filtering & sorting (Node-tested)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.8.1';
+    const VERSION = '1.9.0';
     const CAT_KEYS = [
       'vandalism',
       'theft',
@@ -1681,7 +1681,7 @@
           const src = entry && typeof entry === 'object' ? entry : { message: String(entry || '') };
           const clean = {
             time: src.time ? String(src.time) : new Date().toISOString(),
-            source: sanitizeDiagnosticsText(String(src.source || 'twin'), apiKey),
+            source: sanitizeDiagnosticsText(String(src.source || 'angler'), apiKey),
             code: src.code == null || src.code === '' ? '' : sanitizeDiagnosticsText(String(src.code), apiKey),
             message: sanitizeDiagnosticsText(String(src.message || ''), apiKey),
           };
@@ -1721,7 +1721,7 @@
       const minRaw = rangeIn.minWarrant != null ? rangeIn.minWarrant : setIn.minWarrant;
 
       return {
-        script: 'TWIN',
+        script: 'Angler',
         version: VERSION,
         timestamp: i.timestamp || new Date().toISOString(),
         env: {
@@ -2224,7 +2224,7 @@
   // =====================================================================
   // BROWSER RUNTIME: Storage, HTTP, Rate-Limited Queue, Cache
   // =====================================================================
-  const TAG = '[TWIN]';
+  const TAG = '[Angler]';
   const LS_PREFIX = 'twin:';
   const hasGM = typeof GM_getValue === 'function' && typeof GM_setValue === 'function';
   const gmXhr = (typeof GM_xmlhttpRequest === 'function')
@@ -2278,7 +2278,8 @@
     },
   };
 
-  // Storage migration: v1.x stored settings/cache/key under tnic_* / dawe_*; copy them once into twin_*.
+  // Storage keys stay twin_* so existing TWIN installs keep their API key, settings, cache, and saved targets.
+  // Older v1.x builds stored the same data under tnic_* / dawe_*; copy those once into twin_* if needed.
   function migrateLegacy(newKey, oldKey, midKey) {
     const cur = store.get(newKey, undefined);
     if (cur !== undefined && cur !== null && cur !== '') return cur;
@@ -2386,7 +2387,7 @@
   function recordDiagEvent(source, code, message) {
     diagRing.push({
       time: new Date().toISOString(),
-      source: source || 'twin',
+      source: source || 'angler',
       code: code == null ? '' : code,
       message: message == null ? '' : String(message),
     }, getApiKey());
@@ -2574,7 +2575,7 @@
           await this.acquireSlot();
           try {
             const sep = pathWithQuery.indexOf('?') >= 0 ? '&' : '?';
-            const comment = 'comment=TWIN';
+            const comment = 'comment=Angler';
             let url = 'https://api.torn.com' + pathWithQuery + sep + comment;
             let headers = { Accept: 'application/json' };
             if (!headerAuthRejected) {
@@ -3554,7 +3555,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
 
     backdrop.innerHTML = `
       <div class="twin-modal">
-        <h3>TWIN — Torn Warrant Information Network · Settings</h3>
+        <h3>Angler — Torn Warrants &amp; Arrests · Settings</h3>
         <div class="twin-field">
           <label for="twin-key-in">Torn API Key (Public)</label>
           <input id="twin-key-in" class="twin-input" type="password" autocomplete="off" placeholder="16-character Torn API key" value="${escapeHtml(savedKey)}" />
@@ -3589,7 +3590,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
             Share anonymous arrest calibration data (off by default)
           </label>
           <span class="twin-sub">Data shared: only anonymized arrest calibration payloads (<code>target_id</code>, <code>arrest_ts</code>, <code>actual_payout</code>, <code>pre_arrest_crime_deltas</code>, <code>days_since_jail</code>, <code>skills</code>, <code>crime_version</code>, <code>script_version</code>). Never your API key, username, or private logs.</span>
-          <span class="twin-sub">Data storage &amp; purpose: used solely to calibrate TWIN warrant accuracy. Nothing is sent unless this is on and a collector URL is set.</span>
+          <span class="twin-sub">Data storage &amp; purpose: used solely to calibrate Angler warrant accuracy. Nothing is sent unless this is on and a collector URL is set.</span>
           <label for="twin-telemetry-endpoint">Telemetry collector URL (optional, https)</label>
           <input id="twin-telemetry-endpoint" class="twin-input" type="url" autocomplete="off" placeholder="https://your-worker.example.workers.dev/v1/arrests" value="${escapeHtml(settings.telemetryEndpoint || '')}" />
         </div>
@@ -3597,7 +3598,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
           <caption>API Terms of Service (required when a key is stored)</caption>
           <tr><th>Data Storage</th><td>Local by default (browser/Torn PDA storage for cache &amp; saved targets). If you opt in and set a collector URL, anonymized arrest calibration payloads are stored on that collector.</td></tr>
           <tr><th>Data Sharing</th><td>Nobody by default. Optional anonymous arrest telemetry only if you turn sharing on.</td></tr>
-          <tr><th>Purpose</th><td>Personal use — estimating Detective Agency warrant rewards. Optional telemetry is used solely to calibrate TWIN warrant accuracy. May automatically scan the visible User List; you can turn Auto-scan off.</td></tr>
+          <tr><th>Purpose</th><td>Personal use — estimating Detective Agency warrant rewards. Optional telemetry is used solely to calibrate Angler warrant accuracy. May automatically scan the visible User List; you can turn Auto-scan off.</td></tr>
           <tr><th>Key Storage</th><td>Stored locally only; sent only to api.torn.com</td></tr>
           <tr><th>Key Access Level</th><td>Public</td></tr>
         </table>
@@ -3925,8 +3926,8 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
   }
 
   if (typeof GM_registerMenuCommand === 'function') {
-    GM_registerMenuCommand('TWIN: Settings', () => openSettingsModal());
-    GM_registerMenuCommand('TWIN: Clear Cache', () => clearCache());
+    GM_registerMenuCommand('Angler: Settings', () => openSettingsModal());
+    GM_registerMenuCommand('Angler: Clear Cache', () => clearCache());
   }
 
   // =====================================================================
@@ -4436,7 +4437,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
       bar.innerHTML = `
         <div class="twin-header">
           <div class="twin-title">
-            <span>TWIN</span> <span class="twin-sub">Torn Warrant Information Network</span>
+            <span>Angler</span> <span class="twin-sub">Torn Warrants &amp; Arrests · Deepwater Services</span>
             <span class="twin-sub" id="twin-progress">Ready</span>
           </div>
           <div class="twin-row" style="gap:6px;">
@@ -4494,7 +4495,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
                 <label class="twin-check">
                   <input type="checkbox" id="twin-hide-v1" ${settings.hideV1 ? 'checked' : ''} /> Hide Crimes 1.0
                 </label>
-                <label class="twin-check" title="Hide players you arrested on this device recently. TWIN remembers Arrest taps on the attack page. It cannot see arrests made elsewhere.">
+                <label class="twin-check" title="Hide players you arrested on this device recently. Angler remembers Arrest taps on the attack page. It cannot see arrests made elsewhere.">
                   <input type="checkbox" id="twin-hide-recent-arrests" ${settings.hideRecentArrests !== false ? 'checked' : ''} /> Hide Recently Arrested
                 </label>
                 <div class="twin-filters-field">
@@ -5558,7 +5559,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
       card.innerHTML = `
         <div class="twin-header">
           <div class="twin-title">
-            <span>TWIN</span> <span class="twin-sub">Torn Warrant Information Network</span>
+            <span>Angler</span> <span class="twin-sub">Torn Warrants &amp; Arrests · Deepwater Services</span>
             <span id="twin-prof-tier"></span>
           </div>
           <div class="twin-row" style="gap:6px;">
@@ -5754,7 +5755,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
       const banner = document.createElement('div');
       banner.id = 'twin-attack-banner';
       banner.className = 'twin-attack-banner';
-      banner.innerHTML = '<span class="twin-sub">TWIN: loading…</span>';
+      banner.innerHTML = '<span class="twin-sub">Angler: loading…</span>';
       host.insertBefore(banner, host.firstChild);
 
       loadAttackData(false);
@@ -5766,7 +5767,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
       if (!banner) return;
 
       if (!getApiKey()) {
-        banner.innerHTML = tierBadgeHtml('unscanned', 'TWIN') +
+        banner.innerHTML = tierBadgeHtml('unscanned', 'Angler') +
           '<span class="twin-sub">Set Torn API key in ⚙ Settings</span>' +
           supportButtonsHtml() +
           '<button type="button" class="twin-btn twin-btn-sm" id="twin-atk-settings" style="margin-left:auto;">⚙</button>';
@@ -5807,7 +5808,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
       } catch (err) {
         const msg = err && err.message ? err.message : 'Error';
         recordDiagEvent('attack', err && err.code, msg);
-        banner.innerHTML = tierBadgeHtml('reset', 'TWIN Error') +
+        banner.innerHTML = tierBadgeHtml('reset', 'Angler Error') +
           '<span class="twin-sub">' + escapeHtml(msg) + '</span>' +
           supportButtonsHtml() +
           '<button type="button" class="twin-btn twin-btn-sm" id="twin-atk-settings" style="margin-left:auto;">⚙</button>';
@@ -5831,7 +5832,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
   // =====================================================================
   // ROUTER
   // The script matches every torn.com page so Tampermonkey can still inject
-  // when query-string @match rules fail, and so SPA navigations can start TWIN.
+  // when query-string @match rules fail, and so SPA navigations can start Angler.
   // Outside User List / profile / attack pages it stays inert: no UI, no API.
   // =====================================================================
   function teardownTwinSurface() {
@@ -5883,6 +5884,6 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
   if (typeof window.addEventListener === 'function') {
     window.addEventListener('urlchange', onTwinUrlMaybeChanged);
   }
-  // Cheap href check only. No DOM observers or API calls off TWIN pages.
+  // Cheap href check only. No DOM observers or API calls off Angler pages.
   setInterval(onTwinUrlMaybeChanged, 1000);
 })();

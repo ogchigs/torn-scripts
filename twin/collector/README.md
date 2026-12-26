@@ -1,8 +1,8 @@
-# TWIN arrest telemetry collector
+# Angler arrest telemetry collector
 
-Optional Cloudflare Worker + D1 collector for TWIN v1.7.0 anonymous arrest calibration payloads.
+Optional Cloudflare Worker + D1 collector for Angler v1.7.0 anonymous arrest calibration payloads.
 
-TWIN ships with telemetry **off**. Nothing is sent until a user turns on **Share anonymous arrest calibration data** and pastes this collector's URL in TWIN Settings.
+Angler ships with telemetry **off**. Nothing is sent until a user turns on **Share anonymous arrest calibration data** and pastes this collector's URL in Angler Settings.
 
 ## What is stored
 
@@ -46,7 +46,7 @@ The worker rejects API keys, usernames, private logs, and any extra field. Clien
 
    `https://twin-arrest-telemetry.<your-subdomain>.workers.dev/v1/arrests`
 
-8. In TWIN Settings, paste that URL, turn on anonymous arrest sharing, and save.
+8. In Angler Settings, paste that URL, turn on anonymous arrest sharing, and save.
 
 ## Local check
 
@@ -60,5 +60,5 @@ Then POST a sample payload to `http://127.0.0.1:8787/v1/arrests`.
 ## Notes
 
 - Keep `wrangler.toml` out of git if it contains account-specific ids. The example file is the template.
-- The collector does not receive Torn API keys. TWIN never sends the key, username, or diagnostics logs.
-- Data is used solely to calibrate TWIN warrant accuracy.
+- The collector does not receive Torn API keys. Angler never sends the key, username, or diagnostics logs.
+- Data is used solely to calibrate Angler warrant accuracy.
