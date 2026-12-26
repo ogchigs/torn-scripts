@@ -56,10 +56,10 @@ function seat(partial) {
   }, partial);
 }
 
-test('Barracuda 1.5.6 stays DOM-only on RR and Hold\'em pages', () => {
-  assert.equal(Core.VERSION, '1.5.6');
-  assert.match(source, /@version\s+1\.5\.6/);
-  assert.match(source, /VERSION = '1\.5\.6'/);
+test('Barracuda 1.5.7 stays DOM-only on RR and Hold\'em pages', () => {
+  assert.equal(Core.VERSION, '1.5.7');
+  assert.match(source, /@version\s+1\.5\.7/);
+  assert.match(source, /VERSION = '1\.5\.7'/);
   assert.match(source, /Barracuda/);
   assert.match(source, /2 Xanax = 30 days/);
   assert.match(source, /1 Xanax = 15 days/);
@@ -421,10 +421,10 @@ test('Barracuda subscribe UI shows numbered activation steps and a degraded-sync
 });
 
 test('Settings subscription balance shows status, remaining time, expiry, and totalXanax', () => {
-  assert.match(source, /Subscription balance/);
-  assert.match(source, /Refresh \/ Check Payment/);
+  assert.match(source, /Subscription \/ Balance/);
+  assert.match(source, /Check Payment/);
   assert.match(source, /Xanax credited/);
-  assert.match(source, /with message "Barracuda" for \+15 days/);
+  assert.match(source, /with message barracuda/);
   assert.match(source, /licenseBalanceView/);
   assert.match(source, /\/auth\/status/);
   assert.match(workerSource, /\/auth\/status/);
@@ -529,4 +529,74 @@ test('license status returns totalXanax with expiresAt and daysLeft', () => {
   assert.equal(license.totalXanax, 4);
   assert.equal(license.expiresAt, now + 15 * 86400);
   assert.equal(license.daysLeft, 15);
+});
+
+function settingsPaneSource() {
+  const start = source.indexOf('panes.settings = h(\'div\', null,');
+  const end = source.indexOf('function feedStatusText()');
+  assert.ok(start >= 0 && end > start, 'Settings pane source should be present');
+  return source.slice(start, end);
+}
+
+test('Settings puts balance and Radar feed first and keeps Advanced collapsed', () => {
+  const pane = settingsPaneSource();
+  const balanceAt = pane.indexOf('settingsBalance');
+  const feedAt = pane.indexOf('24/7 Radar Feed');
+  const alertsAt = pane.indexOf('h(\'h3\', null, \'Alerts\')');
+  const advancedAt = pane.indexOf('h(\'details\', { class: \'advanced\' }');
+  assert.ok(balanceAt >= 0 && balanceAt < feedAt);
+  assert.ok(feedAt < alertsAt);
+  assert.ok(alertsAt < advancedAt);
+  assert.doesNotMatch(pane, /settingsSubscribe/);
+  assert.match(pane, /h\('summary', null, 'Advanced'\)/);
+  assert.doesNotMatch(pane, /h\('details', \{ class: 'advanced', open:/);
+  assert.doesNotMatch(source, /<details[^>]*\sopen/);
+
+  const advanced = pane.slice(advancedAt);
+  const everyday = pane.slice(0, advancedAt);
+  assert.match(advanced, /Custom feed URL/);
+  assert.match(advanced, /Custom access token/);
+  assert.doesNotMatch(everyday, /Custom feed URL/);
+  assert.doesNotMatch(everyday, /Custom access token/);
+  assert.doesNotMatch(everyday, /Worker feed URL/);
+  assert.doesNotMatch(everyday, /Worker token/);
+  assert.doesNotMatch(everyday, /Bearer/);
+  assert.doesNotMatch(everyday, /polls the Worker/);
+});
+
+test('Settings, balance, and Radar feed use plain-English copy', () => {
+  assert.match(source, /Subscription \/ Balance/);
+  assert.match(source, /To renew, send 1 Xanax to /);
+  assert.match(source, /with message barracuda/);
+  assert.match(source, /24\/7 Radar Feed/);
+  assert.match(source, /On while Torn is open/);
+  assert.match(source, /Not subscribed/);
+  assert.match(source, /Connected · updated /);
+  assert.match(source, /Waiting for the first update/);
+  assert.match(source, /Radar feed is off/);
+  assert.match(source, /Subscribe on the Radar tab to use this feed/);
+  assert.match(source, /Sound and vibration/);
+  assert.match(source, /Status change alerts/);
+  assert.match(source, /Leave blank to use Check Payment/);
+  assert.doesNotMatch(source, /Optional Bearer token/);
+  assert.doesNotMatch(source, /Worker feed URL/);
+  assert.doesNotMatch(source, /Worker token \(optional\)/);
+  assert.doesNotMatch(source, /polls the Worker/);
+  assert.doesNotMatch(source, /Refresh \/ Check Payment/);
+  assert.match(source, /useWorkerFeed: true/);
+  assert.match(source, /workerFeedUrl: 'https:\/\/mug-radar-worker\.grassyknoll\.workers\.dev\/feed'/);
+  assert.match(source, /workerToken: ''/);
+});
+
+test('Barracuda UI stays isolated and keeps every main tab', () => {
+  assert.match(source, /\['targets', 'Targets'\], \['radar', 'Radar'\], \['calc', 'Calculator'\], \['log', 'Mug log'\], \['settings', 'Settings'\]/);
+  assert.match(source, /Watch RR/);
+  assert.match(source, /pokerExitMin/);
+  assert.match(source, /rrAutoWatchMin/);
+  assert.match(source, /Check Payment/);
+  assert.doesNotMatch(source, /Orca/);
+  assert.doesNotMatch(source, /orca/);
+  assert.match(source, /min-height: 40px/);
+  assert.match(source, /@media \(max-width: 420px\)/);
+  assert.match(source, /overflow-x: hidden/);
 });
