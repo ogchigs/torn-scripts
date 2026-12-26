@@ -56,10 +56,10 @@ function seat(partial) {
   }, partial);
 }
 
-test('Barracuda 1.5.7 stays DOM-only on RR and Hold\'em pages', () => {
-  assert.equal(Core.VERSION, '1.5.7');
-  assert.match(source, /@version\s+1\.5\.7/);
-  assert.match(source, /VERSION = '1\.5\.7'/);
+test('Barracuda 1.5.8 stays DOM-only on RR and Hold\'em pages', () => {
+  assert.equal(Core.VERSION, '1.5.8');
+  assert.match(source, /@version\s+1\.5\.8/);
+  assert.match(source, /VERSION = '1\.5\.8'/);
   assert.match(source, /Barracuda/);
   assert.match(source, /2 Xanax = 30 days/);
   assert.match(source, /1 Xanax = 15 days/);
@@ -404,7 +404,8 @@ test('a two-tick table swap with brand-new seats is treated as a room switch', (
 });
 
 test('Barracuda subscribe UI shows numbered activation steps and a degraded-sync notice', () => {
-  assert.match(source, /Save your Torn API key in Barracuda \(Public or Limited access is enough\)/);
+  assert.match(source, /Save a Limited Access Torn API key in Barracuda/);
+  assert.match(source, /Create a Limited Access key/);
   assert.match(source, /1 Xanax = 15 days/);
   assert.match(source, /common typos of "Barracuda" also count/);
   assert.match(source, /https:\/\/www\.torn\.com\/profiles\.php\?XID=2133812/);
@@ -538,30 +539,29 @@ function settingsPaneSource() {
   return source.slice(start, end);
 }
 
-test('Settings puts balance and Radar feed first and keeps Advanced collapsed', () => {
+test('Settings puts balance and Radar feed first and has no Advanced section', () => {
   const pane = settingsPaneSource();
   const balanceAt = pane.indexOf('settingsBalance');
   const feedAt = pane.indexOf('24/7 Radar Feed');
   const alertsAt = pane.indexOf('h(\'h3\', null, \'Alerts\')');
-  const advancedAt = pane.indexOf('h(\'details\', { class: \'advanced\' }');
   assert.ok(balanceAt >= 0 && balanceAt < feedAt);
   assert.ok(feedAt < alertsAt);
-  assert.ok(alertsAt < advancedAt);
   assert.doesNotMatch(pane, /settingsSubscribe/);
-  assert.match(pane, /h\('summary', null, 'Advanced'\)/);
-  assert.doesNotMatch(pane, /h\('details', \{ class: 'advanced', open:/);
+  assert.doesNotMatch(source, /h\('summary', null, 'Advanced'\)/);
+  assert.doesNotMatch(source, /class: 'advanced'/);
   assert.doesNotMatch(source, /<details[^>]*\sopen/);
-
-  const advanced = pane.slice(advancedAt);
-  const everyday = pane.slice(0, advancedAt);
-  assert.match(advanced, /Custom feed URL/);
-  assert.match(advanced, /Custom access token/);
-  assert.doesNotMatch(everyday, /Custom feed URL/);
-  assert.doesNotMatch(everyday, /Custom access token/);
-  assert.doesNotMatch(everyday, /Worker feed URL/);
-  assert.doesNotMatch(everyday, /Worker token/);
-  assert.doesNotMatch(everyday, /Bearer/);
-  assert.doesNotMatch(everyday, /polls the Worker/);
+  assert.doesNotMatch(pane, /Custom feed URL/);
+  assert.doesNotMatch(pane, /Custom access token/);
+  assert.doesNotMatch(pane, /FFScouter API key/);
+  assert.doesNotMatch(pane, /Save FFScouter key/);
+  assert.doesNotMatch(pane, /Remove FFScouter key/);
+  assert.doesNotMatch(pane, /Change these only if you were given a custom feed/);
+  assert.doesNotMatch(pane, /Worker feed URL/);
+  assert.doesNotMatch(pane, /Worker token/);
+  assert.doesNotMatch(pane, /Bearer/);
+  assert.doesNotMatch(pane, /polls the Worker/);
+  assert.match(source, /url: DEFAULTS\.workerFeedUrl/);
+  assert.match(source, /workerFeedUrl: 'https:\/\/mug-radar-worker\.grassyknoll\.workers\.dev\/feed'/);
 });
 
 test('Settings, balance, and Radar feed use plain-English copy', () => {
@@ -577,7 +577,7 @@ test('Settings, balance, and Radar feed use plain-English copy', () => {
   assert.match(source, /Subscribe on the Radar tab to use this feed/);
   assert.match(source, /Sound and vibration/);
   assert.match(source, /Status change alerts/);
-  assert.match(source, /Leave blank to use Check Payment/);
+  assert.doesNotMatch(source, /Leave blank to use Check Payment/);
   assert.doesNotMatch(source, /Optional Bearer token/);
   assert.doesNotMatch(source, /Worker feed URL/);
   assert.doesNotMatch(source, /Worker token \(optional\)/);
@@ -589,7 +589,7 @@ test('Settings, balance, and Radar feed use plain-English copy', () => {
 });
 
 test('Barracuda UI stays isolated and keeps every main tab', () => {
-  assert.match(source, /\['targets', 'Targets'\], \['radar', 'Radar'\], \['calc', 'Calculator'\], \['log', 'Mug log'\], \['settings', 'Settings'\]/);
+  assert.match(source, /\['targets', 'Targets'\], \['radar', 'Radar'\], \['log', 'Mug log'\], \['settings', 'Settings'\]/);
   assert.match(source, /Watch RR/);
   assert.match(source, /pokerExitMin/);
   assert.match(source, /rrAutoWatchMin/);
@@ -599,4 +599,71 @@ test('Barracuda UI stays isolated and keeps every main tab', () => {
   assert.match(source, /min-height: 40px/);
   assert.match(source, /@media \(max-width: 420px\)/);
   assert.match(source, /overflow-x: hidden/);
+});
+
+test('Calculator tab and calculator-only UI are removed', () => {
+  assert.doesNotMatch(source, /\['calc', 'Calculator'\]/);
+  assert.doesNotMatch(source, /panes\.calc/);
+  assert.doesNotMatch(source, /renderCalc/);
+  assert.doesNotMatch(source, /fillBuyMug/);
+  assert.doesNotMatch(source, /inspectListing/);
+  assert.doesNotMatch(source, /Mug math/);
+  assert.doesNotMatch(source, /Buy then mug/);
+  assert.doesNotMatch(source, /mug yield calculator/);
+  assert.match(source, /mugEstimate/);
+  assert.match(source, /buyMugMath/);
+});
+
+test('Targets rows have a Delete button that removes the saved target', () => {
+  assert.match(source, /class: 'delete'/);
+  assert.match(source, /}, 'Delete'\)/);
+  assert.match(source, /e\.stopPropagation\(\); removeTarget\(t\.id\)/);
+  assert.match(source, /store\.set\('targets', Core\.dropTarget\(targets, id\)\)/);
+  assert.match(source, /renderTargets\(\)/);
+  assert.match(source, /\.target \.acts \.delete/);
+  const kept = Core.dropTarget([
+    { id: '111', note: 'keep' },
+    { id: '222', note: 'gone' },
+    { id: '333', note: 'keep too' },
+  ], '222');
+  assert.deepEqual(kept.map((t) => t.id), ['111', '333']);
+  assert.deepEqual(Core.dropTarget(kept, '999').map((t) => t.id), ['111', '333']);
+  assert.deepEqual(Core.dropTarget(null, '111'), []);
+});
+
+test('Limited Access API key is required and Public Only keys are rejected', () => {
+  assert.equal(Core.LIMITED_ACCESS_LEVEL, 3);
+  assert.match(Core.LIMITED_KEY_CREATE_URL, /type=3/);
+  assert.match(source, /Limited Access Torn API key/);
+  assert.match(source, /\/key\/info/);
+  assert.match(source, /###PDA-APIKEY###/);
+  assert.match(source, /Your saved key was left as it was/);
+  assert.doesNotMatch(source, /Public is enough/);
+  assert.doesNotMatch(source, /Public or Limited access is enough/);
+  assert.doesNotMatch(source, /create a Public key/);
+
+  const publicOnly = Core.keyAccessDecision({ info: { access_level: 1, access_type: 'Public Only' } });
+  assert.equal(publicOnly.ok, false);
+  assert.equal(publicOnly.retry, false);
+  assert.equal(publicOnly.accessLevel, 1);
+  assert.match(publicOnly.message, /Limited Access/);
+
+  const minimal = Core.keyAccessDecision({ access_level: 2, access_type: 'Minimal Access' });
+  assert.equal(minimal.ok, false);
+  assert.match(minimal.message, /Limited Access/);
+
+  const limited = Core.keyAccessDecision({ info: { access_level: 3, access_type: 'Limited Access' } });
+  assert.equal(limited.ok, true);
+  assert.equal(limited.limited, true);
+  assert.equal(limited.accessLevel, 3);
+
+  const full = Core.keyAccessDecision({ access: { level: 4, type: 'Full Access' } });
+  assert.equal(full.ok, true);
+  assert.equal(full.accessLevel, 4);
+
+  const unknown = Core.keyAccessDecision({});
+  assert.equal(unknown.ok, false);
+  assert.equal(unknown.retry, true);
+
+  assert.equal(Core.parseKeyInfo({ info: { access_level: 3, access_type: 'Limited Access' } }).accessLevel, 3);
 });
