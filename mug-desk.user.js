@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Barracuda
 // @namespace    mug-desk
-// @version      1.5.5
+// @version      1.5.6
 // @description  Personal mugging helper for Torn: a small target watchlist with hospital countdowns, an Item Market highlighter, a mug yield calculator, a profit log, Russian Roulette and Hold'em exit alerts, and the 24/7 Barracuda Radar feed. Uses only your own API key. Never attacks or clicks for you.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/ogchigs/torn-scripts/main/mug-desk.user.js
@@ -51,7 +51,7 @@
   // CORE: pure logic, no browser access (tested in Node)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.5.5';
+    const VERSION = '1.5.6';
     const LIMITS = {
       callsPerMinute: 40,
       windowMs: 60000,
@@ -1771,6 +1771,39 @@
       return Math.min(180, 15 * Math.pow(2, n - 1));
     }
 
+    function pad2(n) {
+      return String(n).padStart(2, '0');
+    }
+
+    function formatLicenseExpiry(expiresAt) {
+      const t = Math.floor(Number(expiresAt) || 0);
+      if (t <= 0) return '';
+      const d = new Date(t * 1000);
+      return d.getUTCFullYear() + '-' + pad2(d.getUTCMonth() + 1) + '-' + pad2(d.getUTCDate())
+        + ' ' + pad2(d.getUTCHours()) + ':' + pad2(d.getUTCMinutes()) + ' TCT';
+    }
+
+    function licenseBalanceView(license, now) {
+      const row = license && typeof license === 'object' ? license : {};
+      const t = Math.max(0, Math.floor(Number(now) || 0));
+      const expiresAt = Math.max(0, Math.floor(Number(row.expiresAt) || 0));
+      let status = 'Subscribe';
+      if (row.owner) status = 'Owner';
+      else if (row.active && (!expiresAt || expiresAt > t)) status = 'Active';
+      else if (expiresAt) status = 'Expired';
+      const left = row.owner ? null : Math.max(0, expiresAt - t);
+      const days = left == null ? null : Math.floor(left / 86400);
+      const hours = left == null ? null : Math.floor((left % 86400) / 3600);
+      return {
+        status,
+        daysLeft: days,
+        hoursLeft: hours,
+        remainingText: row.owner ? 'No expiry' : (days + 'd ' + hours + 'h'),
+        expiresText: row.owner ? 'Owner access does not expire' : (expiresAt ? formatLicenseExpiry(expiresAt) : 'None'),
+        totalXanax: Math.max(0, Number(row.totalXanax) || 0),
+      };
+    }
+
     return {
       VERSION, LIMITS, SOURCES, INTERVALS, MUG, RADAR, BLOCKED_STATES, clamp, parseMoney, formatMoney, formatShort, parseTargetId,
       attackUrl, profileUrl, cleanText, toSnapshot, isTimed, secondsLeft, formatCountdown, formatAgo, statusLabel,
@@ -1791,6 +1824,7 @@
       isOwnFaction, radarSkipReason, radarRejectReason, isPeoplePage, sortPeopleByFf,
       REJECT_TTL, DEFAULT_SKIP_FACTION, MARKET_FEE, LIKELY_WEIGHT,
       normalizeWorkerAlerts, newWorkerPings, compactSeenWorkerIds, workerPingKey,
+      formatLicenseExpiry, licenseBalanceView,
     };
   })();
 
@@ -2852,22 +2886,90 @@
   }
 
   let licenseBusy = false;
+  let paymentSyncOk = null;
+  let paymentSyncBusy = false;
+  let paymentSyncCheckedAt = 0;
+
+  function notePaymentSync(payload) {
+    if (!payload || typeof payload !== 'object') return;
+    const flag = payload.paymentSyncOk != null
+      ? payload.paymentSyncOk
+      : (payload.license && payload.license.paymentSyncOk);
+    if (flag === false) paymentSyncOk = false;
+    else if (flag === true) paymentSyncOk = true;
+  }
+
+  function paymentSyncDegraded() {
+    if (paymentSyncOk === false) return true;
+    return getLicense().paymentSyncOk === false;
+  }
+
+  function applyLicensePayload(token, data) {
+    if (!data || typeof data !== 'object') return {};
+    notePaymentSync(data);
+    const license = data.license && typeof data.license === 'object' ? Object.assign({}, data.license) : {};
+    if (data.totalXanax != null && license.totalXanax == null) license.totalXanax = data.totalXanax;
+    if (data.expiresAt != null && license.expiresAt == null) license.expiresAt = data.expiresAt;
+    if (data.daysLeft != null && license.daysLeft == null) license.daysLeft = data.daysLeft;
+    if (data.paymentSyncOk != null && license.paymentSyncOk == null) license.paymentSyncOk = data.paymentSyncOk;
+    saveLicense(token, license);
+    return license;
+  }
+
+  async function refreshPaymentSyncStatus(force) {
+    const now = localSec();
+    if (paymentSyncBusy) return;
+    if (!force && paymentSyncCheckedAt && now - paymentSyncCheckedAt < 60) return;
+    paymentSyncBusy = true;
+    paymentSyncCheckedAt = now;
+    try {
+      const res = await workerRequest('GET', workerOrigin() + '/health', workerHeaders('', false));
+      let data = null;
+      try { data = JSON.parse(res.text); } catch (e) { data = null; }
+      notePaymentSync(data);
+    } catch (e) { /* subscribe card still works without health */ }
+    paymentSyncBusy = false;
+    renderLicenseUi();
+  }
+
   async function refreshLicense() {
     const token = getSessionToken();
     if (!token) return { ok: false };
     try {
-      const res = await workerRequest('GET', workerOrigin() + '/license', workerHeaders(token, false));
+      let res = await workerRequest('GET', workerOrigin() + '/auth/status', workerHeaders(token, false));
+      if (res.status === 404) {
+        res = await workerRequest('GET', workerOrigin() + '/license', workerHeaders(token, false));
+      }
       let data = null;
       try { data = JSON.parse(res.text); } catch (e) { data = null; }
       if (res.status === 401 || !data || !data.ok) {
         store.del('barracudaSessionToken');
         return { ok: false };
       }
-      saveLicense(token, data.license || {});
-      return { ok: true, license: data.license };
+      const license = applyLicensePayload(token, data);
+      return { ok: true, license };
     } catch (e) {
       return { ok: false };
     }
+  }
+
+  async function refreshBarracudaBalance() {
+    const verified = await verifyBarracuda(true);
+    if (getSessionToken()) {
+      try {
+        const res = await workerRequest(
+          'GET',
+          workerOrigin() + '/auth/status?refresh=1',
+          workerHeaders(getSessionToken(), false),
+        );
+        let data = null;
+        try { data = JSON.parse(res.text); } catch (e) { data = null; }
+        if (data && data.ok) applyLicensePayload(getSessionToken(), data);
+      } catch (e) { /* verify already stored the latest license */ }
+    }
+    await pollWorkerFeed(true);
+    renderLicenseUi();
+    return verified;
   }
 
   async function verifyBarracuda(force) {
@@ -2889,7 +2991,7 @@
         radar.workerNote = 'Could not verify Barracuda access.';
         return { ok: false };
       }
-      saveLicense(data.token, data.license || {});
+      applyLicensePayload(data.token, data);
       radar.workerNote = data.license && data.license.active ? '' : radar.workerNote;
       return { ok: true, license: data.license };
     } catch (e) {
@@ -2932,6 +3034,7 @@
       let data = null;
       try { data = JSON.parse(res.text); } catch (e) { data = null; }
       if (res.status === 402) {
+        notePaymentSync(data);
         saveLicense(getSessionToken(), Object.assign({}, getLicense(), data && data.license ? data.license : { active: false, owner: false }));
         radar.workerNote = 'Subscribe to Barracuda to use the 24/7 Radar feed.';
         renderLicenseUi();
@@ -3794,9 +3897,17 @@
   .toast span { flex: 1 1 auto; min-width: 0; max-height: 2.6em; font-size: 13px; line-height: 1.25; overflow: hidden; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
   .panel-head { flex: none; padding: 10px 12px 8px; font-weight: 700; letter-spacing: .02em; border-bottom: 1px solid var(--line); }
   .license-pill { display: inline-flex; align-items: center; min-height: 28px; margin: 0 0 8px; padding: 0 10px; border: 1px solid var(--line); border-radius: 999px; color: var(--mint); font-size: 13px; }
-  .subscribe-card { margin: 0 0 12px; padding: 12px; border: 1px solid var(--brass); border-radius: 8px; background: var(--raised); }
-  .subscribe-card p { margin: 0 0 8px; }
-  .subscribe-card .acts { margin-top: 8px; }
+  .subscribe-card, .balance-card { margin: 0 0 12px; padding: 12px; border: 1px solid var(--brass); border-radius: 8px; background: var(--raised); }
+  .subscribe-card p, .balance-card p { margin: 0 0 8px; }
+  .subscribe-card .acts, .balance-card .acts { margin-top: 8px; }
+  .subscribe-card a, .balance-card a { color: var(--brass); text-decoration: underline; }
+  .subscribe-steps { margin: 0 0 8px; padding: 0 0 0 1.25em; }
+  .subscribe-steps li { margin: 0 0 6px; overflow-wrap: anywhere; }
+  .subscribe-support { color: var(--quiet); font-size: 13px; }
+  .subscribe-sync-warn { margin: 0 0 8px; padding: 8px; border: 1px solid var(--brass); border-radius: 6px; background: #4a3b12; color: #f6d98a; font-size: 13px; }
+  .balance-card dl { display: grid; grid-template-columns: minmax(0, 7.5em) minmax(0, 1fr); gap: 4px 8px; margin: 0 0 8px; }
+  .balance-card dt { color: var(--quiet); font-size: 13px; }
+  .balance-card dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
   .toast:not(.settling) a, .toast:not(.settling) button { pointer-events: auto; }
   .toast.settling a, .toast.settling button { pointer-events: none; }
   .notices.passive .toast a, .notices.passive .toast button { display: none; }
@@ -4307,14 +4418,55 @@
   const radarState = h('p', { class: 'note', role: 'status' });
   const radarEmpty = h('p', { class: 'note' }, 'No Radar hits yet. Turn Radar on, or press Scan Now. The first scan lists hot Weav3r listings and active Torn Exchange traders, then Torn status checks start.');
   const radarList = h('ul');
+  const OWNER_PROFILE_URL = 'https://www.torn.com/profiles.php?XID=2133812';
+  const OWNER_MESSAGE_URL = 'https://www.torn.com/messages.php#/p=compose&XID=2133812';
+  const ITEM_SEND_URL = 'https://www.torn.com/item.php#drugs-items';
+
+  function subscribeSyncNotice() {
+    return h('p', { class: 'subscribe-sync-warn', role: 'status', hidden: true },
+      'Auto-credit sync is temporarily offline. If you already sent Xanax, message ',
+      h('a', { href: OWNER_MESSAGE_URL }, 'OGChigs [2133812]'),
+      ' in Torn.');
+  }
+
+  function subscribeSteps() {
+    return h('ol', { class: 'subscribe-steps' },
+      h('li', null, 'Save your Torn API key in Barracuda (Public or Limited access is enough).'),
+      h('li', null,
+        'Send ', h('b', null, '1 Xanax'), ' to ',
+        h('a', { href: OWNER_PROFILE_URL }, 'OGChigs [2133812]'),
+        ' with ', h('b', null, 'Barracuda'), ' in the message (',
+        h('b', null, '1 Xanax = 15 days'),
+        '; sending multiple Xanax stacks, and common typos of "Barracuda" also count). ',
+        h('a', { href: ITEM_SEND_URL }, 'Open items to send Xanax'), '.'),
+      h('li', null, 'Wait ~1–2 minutes and tap ', h('b', null, 'Check Payment'), ' to unlock.'));
+  }
+
+  function subscribeSupport() {
+    return h('p', { class: 'subscribe-support' },
+      'If it hasn\'t unlocked within 5 minutes, message ',
+      h('a', { href: OWNER_MESSAGE_URL }, 'OGChigs [2133812]'),
+      ' in Torn.');
+  }
+
+  function buildSubscribeCard() {
+    const notice = subscribeSyncNotice();
+    const card = h('div', { class: 'subscribe-card' },
+      h('p', null, 'Barracuda Radar costs ', h('b', null, '1 Xanax per 15 days'), ' (2 Xanax = 30 days).'),
+      notice,
+      subscribeSteps(),
+      subscribeSupport(),
+      h('div', { class: 'acts' },
+        h('a', { class: 'btn', href: OWNER_PROFILE_URL }, 'OGChigs [2133812] Profile'),
+        h('a', { class: 'btn', href: ITEM_SEND_URL }, 'Your Items (Drugs)'),
+        h('button', { type: 'button', class: 'strong', onclick: () => { refreshBarracudaBalance(); } }, 'Check Payment')));
+    return { card, notice };
+  }
+
   const radarLicensePill = h('p', { class: 'license-pill', role: 'status' }, 'Barracuda · Subscribe');
-  const radarSubscribe = h('div', { class: 'subscribe-card' },
-    h('p', null, 'Barracuda Radar costs ', h('b', null, '1 Xanax per 15 days'), ' (2 Xanax = 30 days).'),
-    h('p', null, 'Send ', h('b', null, '1 Xanax'), ' to ', h('b', null, 'OGChigs [2133812]'), ' with the message ', h('b', null, 'Barracuda'), ' for 15 days of access. Credits automatically within ~2 minutes or immediately when clicking ', h('b', null, 'Check Payment'), '.'),
-    h('div', { class: 'acts' },
-      h('a', { class: 'btn', href: 'https://www.torn.com/profiles.php?XID=2133812' }, 'OGChigs [2133812] Profile'),
-      h('a', { class: 'btn', href: 'https://www.torn.com/item.php#drugs-items' }, 'Your Items (Drugs)'),
-      h('button', { type: 'button', class: 'strong', onclick: () => { verifyBarracuda(true).then(() => pollWorkerFeed(true)); } }, 'Check Payment')));
+  const radarSubscribeUi = buildSubscribeCard();
+  const radarSubscribe = radarSubscribeUi.card;
+  const radarSyncNotice = radarSubscribeUi.notice;
   panes.radar = h('div', null,
     radarLicensePill, radarSubscribe,
     h('label', { class: 'check' }, radarOn, 'Radar On'),
@@ -4453,13 +4605,28 @@
   }
 
   const settingsLicensePill = h('p', { class: 'license-pill', role: 'status' }, 'Barracuda · Subscribe');
-  const settingsSubscribe = h('div', { class: 'subscribe-card' },
-    h('p', null, 'Barracuda Radar costs ', h('b', null, '1 Xanax per 15 days'), ' (2 Xanax = 30 days).'),
-    h('p', null, 'Send ', h('b', null, '1 Xanax'), ' to ', h('b', null, 'OGChigs [2133812]'), ' with the message ', h('b', null, 'Barracuda'), ' for 15 days of access. Credits automatically within ~2 minutes or immediately when clicking ', h('b', null, 'Check Payment'), '.'),
+  const settingsSubscribeUi = buildSubscribeCard();
+  const settingsSubscribe = settingsSubscribeUi.card;
+  const settingsSyncNotice = settingsSubscribeUi.notice;
+  const settingsBalanceStatus = h('dd');
+  const settingsBalanceRemain = h('dd');
+  const settingsBalanceExpiry = h('dd');
+  const settingsBalanceXanax = h('dd');
+  const settingsBalanceSync = subscribeSyncNotice();
+  const settingsBalance = h('div', { class: 'balance-card' },
+    h('p', null, h('b', null, 'Subscription balance')),
+    settingsBalanceSync,
+    h('dl', null,
+      h('dt', null, 'Status'), settingsBalanceStatus,
+      h('dt', null, 'Remaining'), settingsBalanceRemain,
+      h('dt', null, 'Expires'), settingsBalanceExpiry,
+      h('dt', null, 'Xanax credited'), settingsBalanceXanax),
     h('div', { class: 'acts' },
-      h('a', { class: 'btn', href: 'https://www.torn.com/profiles.php?XID=2133812' }, 'OGChigs [2133812] Profile'),
-      h('a', { class: 'btn', href: 'https://www.torn.com/item.php#drugs-items' }, 'Your Items (Drugs)'),
-      h('button', { type: 'button', class: 'strong', onclick: () => { verifyBarracuda(true).then(() => pollWorkerFeed(true)); } }, 'Check Payment')));
+      h('button', { type: 'button', class: 'strong', onclick: () => { refreshBarracudaBalance(); } }, 'Refresh / Check Payment')),
+    h('p', { class: 'subscribe-support' },
+      'Send 1 Xanax to ',
+      h('a', { href: OWNER_PROFILE_URL }, 'OGChigs [2133812]'),
+      ' with message "Barracuda" for +15 days.'));
   const licenseNote = h('p', { class: 'note' }, 'Your Torn API key is verified once to confirm your Torn ID and is never stored on the server.');
 
   function renderLicenseUi() {
@@ -4469,6 +4636,16 @@
     const showCard = !licenseActive() && !workerSettings().token;
     radarSubscribe.hidden = !showCard;
     settingsSubscribe.hidden = !showCard;
+    const degraded = paymentSyncDegraded();
+    radarSyncNotice.hidden = !degraded;
+    settingsSyncNotice.hidden = !degraded;
+    settingsBalanceSync.hidden = !degraded;
+    const view = Core.licenseBalanceView(getLicense(), tornNow());
+    setText(settingsBalanceStatus, view.status);
+    setText(settingsBalanceRemain, view.remainingText);
+    setText(settingsBalanceExpiry, view.expiresText);
+    setText(settingsBalanceXanax, String(view.totalXanax));
+    if (showCard || !drawer.hidden && currentTab === 'settings') refreshPaymentSyncStatus(false);
   }
 
   function fillFlags(node, id, snap, extra, now) {
@@ -5065,7 +5242,7 @@
         const result = (text, problem) => { if (apiKey() === key) { say(text, problem); renderSettings(); } };
         syncClock(true).then(() => {
           result('Key saved and working.');
-          verifyBarracuda(true).then(() => pollWorkerFeed(true));
+          refreshBarracudaBalance();
         }, (err) => result(err.message, true));
         renderSettings();
       },
@@ -5106,7 +5283,7 @@
     h('button', { type: 'button', onclick: () => { retryNow(); syncMyMugs(); } }, 'Sync My Mugs'),
     h('p', { class: 'note' }, 'FFScouter is optional. The key is stored on this device and sent only to ffscouter.com. Import Muggers and Sync My Mugs need a Limited Torn key. Skip Faction ID defaults to 14821 (Grassy Knoll). Radar remembers Clothing Store, over-cap and blacklisted players for 24 hours.'),
     h('h3', null, '24/7 Barracuda Radar'),
-    settingsLicensePill, settingsSubscribe, licenseNote,
+    settingsLicensePill, settingsBalance, settingsSubscribe, licenseNote,
     h('label', { class: 'check' }, workerFeedOn, 'Use 24/7 Barracuda Radar feed'),
     h('label', { class: 'field wide' }, 'Worker feed URL', workerFeedUrl),
     h('label', { class: 'field wide' }, 'Worker token (optional)', workerToken),

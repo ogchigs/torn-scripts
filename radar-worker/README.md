@@ -79,9 +79,9 @@ Cloudflare Workers Builds: set the root directory to `radar-worker`, leave the b
 
 After deploy:
 
-- `GET /health` reports `service: "barracuda"` plus whether the Torn key, Discord webhook, KV binding, and FFScouter key are present, plus `feedItems` and `feedToken`.
-- `POST /auth/verify` with `{ "tornKey": "..." }` returns a session token and license status.
-- `GET /license` reads `Authorization: Bearer <token>` or `?token=` and returns the current license.
+- `GET /health` reports `service: "barracuda"` plus whether the Torn key, Discord webhook, KV binding, and FFScouter key are present, plus `feedItems`, `feedToken`, `paymentSyncOk`, `lastPaymentOkAt`, and a safe `paymentSyncError`.
+- `POST /auth/verify` with `{ "tornKey": "..." }` returns a session token and license status, including `totalXanax`, `expiresAt`, `daysLeft`, and `paymentSyncOk`.
+- `GET /license`, `GET /auth/status`, and `GET /billing/status` read `Authorization: Bearer <token>` or `?token=` and return the current license. `?refresh=1` forces a Xanax payment check.
 - `GET /feed` returns the live alert list Barracuda polls for in-game pings. Optional `?since=<unixSec>` keeps only newer rows. When `REQUIRE_SUBSCRIPTION=true`, send a valid session token, `FEED_TOKEN`, or `ADMIN_TOKEN`. Unpaid callers get HTTP 402.
 - `POST /sync` accepts `{ ignoreId?, muggedId?, muggedAt? }` so Discord skips a player who was ignored (24h) or just mugged (12h). Same auth as `/feed`.
 - `POST /test` with `Authorization: Bearer <ADMIN_TOKEN>` sends a sample Barracuda embed.
@@ -121,4 +121,4 @@ node --test test/core.test.js
 - Barracuda can `POST /sync` an ignore or mug so the Worker stops alerting on that player.
 - Mug 2.0 range uses `MUG_MERITS` and `PLUNDER_PCT`. Clothing Store cuts the estimate to 25%.
 - Barracuda Radar costs `PRICE_XANAX` Xanax every `PERIOD_DAYS` days, paid to `OWNER_NAME` [`OWNER_ID`]. Send the Xanax with the message `Barracuda` (common misspellings also credit). Blank messages, unrelated gifts, and other product names are ignored. Owner `2133812` is always licensed.
-- Payment sync reads Torn v2 item-receive logs (`/v2/user/log?log=4103`). If the owner Torn key cannot read those logs, payment sync is skipped and Radar keeps running.
+- Payment sync reads Torn v2 item-receive logs (`/v2/user/log?log=4103`). If that check fails, the Worker records the error, exposes `paymentSyncOk: false`, and sends a Discord alert at most once every 6 hours. Radar keeps running. Torn error 16 means `TORN_API_KEY` on `mug-radar-worker` needs a Full Access key.

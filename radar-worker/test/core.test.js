@@ -24,6 +24,13 @@ import {
   licenseStatus,
   subscriptionRequiredPayload,
   emptyBillingState,
+  hydrateBillingState,
+  recordPaymentSyncError,
+  recordPaymentSyncOk,
+  shouldSendPaymentAlert,
+  formatPaymentSyncError,
+  paymentSyncStatus,
+  PAYMENT_ERROR_16,
   COLOR_HIGH,
   COLOR_MID,
 } from '../src/core.js';
@@ -716,8 +723,12 @@ describe('licenseStatus', () => {
       playerId: '2133812',
       expiresAt: null,
       daysLeft: null,
-      instructions: 'Send 1 Xanax to OGChigs [2133812] with the message Barracuda for 15 days of access (2 Xanax = 30 days). Credits automatically within ~2 minutes or immediately when clicking Verify.',
+      hoursLeft: null,
+      totalXanax: 0,
+      instructions: license.instructions,
     });
+    assert.match(license.instructions, /Save your Torn API key/);
+    assert.match(license.instructions, /Check Payment/);
   });
 
   it('reports an active subscriber with days left and pay-to details', () => {
@@ -728,11 +739,13 @@ describe('licenseStatus', () => {
     assert.equal(license.playerId, '555');
     assert.equal(license.expiresAt, now + 15 * 86400);
     assert.equal(license.daysLeft, 15);
+    assert.equal(license.hoursLeft, 15 * 24);
+    assert.equal(license.totalXanax, 0);
     assert.equal(license.payToId, '2133812');
     assert.equal(license.payToName, 'OGChigs');
     assert.equal(license.priceXanax, 1);
     assert.equal(license.periodDays, 15);
-    assert.match(license.instructions, /message Barracuda/);
+    assert.match(license.instructions, /Barracuda/);
     assert.match(license.instructions, /2 Xanax = 30 days/);
   });
 
@@ -740,9 +753,9 @@ describe('licenseStatus', () => {
     const payload = subscriptionRequiredPayload(config);
     assert.equal(payload.error, 'subscription_required');
     assert.equal(payload.payToId, 2133812);
-    assert.match(payload.instructions, /Send 1 Xanax to OGChigs \[2133812\] with the message Barracuda/);
+    assert.match(payload.instructions, /Send 1 Xanax to OGChigs \[2133812\] with Barracuda in the message/);
     assert.match(payload.instructions, /2 Xanax = 30 days/);
-    assert.match(payload.instructions, /~2 minutes/);
+    assert.match(payload.instructions, /~1-2 minutes/);
   });
 
   it('reports an expired subscriber as inactive', () => {
@@ -751,5 +764,44 @@ describe('licenseStatus', () => {
     assert.equal(license.active, false);
     assert.equal(license.daysLeft, 0);
     assert.equal(license.owner, false);
+  });
+
+  it('returns totalXanax with expiresAt and daysLeft', () => {
+    const state = grantSubscription(emptyBillingState(), '555', 15, now, '');
+    state.subscribers['555'].totalXanax = 2;
+    const license = licenseStatus(state, '555', now, config);
+    assert.equal(license.totalXanax, 2);
+    assert.equal(license.expiresAt, now + 15 * 86400);
+    assert.equal(license.daysLeft, 15);
+  });
+});
+
+describe('payment sync health fields', () => {
+  const now = 1_700_000_000;
+
+  it('hydrates error and alert timestamps and clears them when healthy', () => {
+    const hydrated = hydrateBillingState({
+      lastPaymentOkAt: now - 10,
+      lastPaymentError: PAYMENT_ERROR_16,
+      lastPaymentErrorAt: now,
+      lastPaymentAlertAt: now,
+    });
+    assert.equal(hydrated.lastPaymentError, PAYMENT_ERROR_16);
+    assert.equal(hydrated.lastPaymentAlertAt, now);
+    const healthy = hydrateBillingState({ lastPaymentError: '', lastPaymentErrorAt: 5, lastPaymentAlertAt: 6 });
+    assert.equal(healthy.lastPaymentErrorAt, 0);
+    assert.equal(healthy.lastPaymentAlertAt, 0);
+  });
+
+  it('records a Torn error 16 failure without advancing lastPaymentOkAt', () => {
+    const failed = recordPaymentSyncError(emptyBillingState(), formatPaymentSyncError({ tornCode: 16 }), now);
+    assert.equal(failed.lastPaymentError, PAYMENT_ERROR_16);
+    assert.equal(failed.lastPaymentOkAt, 0);
+    assert.equal(paymentSyncStatus(failed, { includeError: true }).paymentSyncOk, false);
+    assert.equal(shouldSendPaymentAlert(failed, now), true);
+    const recovered = recordPaymentSyncOk(failed, now + 30);
+    assert.equal(recovered.lastPaymentError, '');
+    assert.equal(recovered.lastPaymentOkAt, now + 30);
+    assert.equal(shouldSendPaymentAlert(recovered, now + 40), false);
   });
 });

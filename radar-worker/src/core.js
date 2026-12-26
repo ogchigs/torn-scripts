@@ -662,6 +662,9 @@ export const BILLING_LOG_CAP = 500;
 export const SESSION_TTL_SEC = 30 * 86400;
 export const SESSION_CAP = 300;
 export const DAY_SEC = 86400;
+export const PAYMENT_ERROR_MAX = 140;
+export const PAYMENT_ALERT_INTERVAL_SEC = 6 * 3600;
+export const PAYMENT_ERROR_16 = 'Torn error 16: Full Access API key required for user logs';
 
 export function emptyBillingState() {
   return {
@@ -669,6 +672,10 @@ export function emptyBillingState() {
     processedLogs: [],
     sessions: {},
     lastPaymentCheckAt: 0,
+    lastPaymentOkAt: 0,
+    lastPaymentError: '',
+    lastPaymentErrorAt: 0,
+    lastPaymentAlertAt: 0,
   };
 }
 
@@ -696,7 +703,105 @@ export function hydrateBillingState(raw) {
     ? raw.sessions
     : {};
   base.lastPaymentCheckAt = Math.max(0, Math.floor(Number(raw.lastPaymentCheckAt) || 0));
+  base.lastPaymentOkAt = Math.max(0, Math.floor(Number(raw.lastPaymentOkAt) || 0));
+  base.lastPaymentError = cleanText(raw.lastPaymentError, PAYMENT_ERROR_MAX);
+  if (base.lastPaymentError) {
+    base.lastPaymentErrorAt = Math.max(0, Math.floor(Number(raw.lastPaymentErrorAt) || 0));
+    base.lastPaymentAlertAt = Math.max(0, Math.floor(Number(raw.lastPaymentAlertAt) || 0));
+  } else {
+    base.lastPaymentError = '';
+    base.lastPaymentErrorAt = 0;
+    base.lastPaymentAlertAt = 0;
+  }
   return base;
+}
+
+function tornErrorMessage(info) {
+  const src = info && typeof info === 'object' ? info : {};
+  if (typeof src.tornError === 'string') return src.tornError;
+  if (src.tornError && typeof src.tornError === 'object') {
+    if (typeof src.tornError.error === 'string') return src.tornError.error;
+    if (typeof src.tornError.message === 'string') return src.tornError.message;
+  }
+  if (typeof src.message === 'string') return src.message;
+  return '';
+}
+
+/**
+ * Short, secret-free payment-sync error. Error 16 always uses the Full Access wording.
+ */
+export function formatPaymentSyncError(info) {
+  const src = info && typeof info === 'object' ? info : { message: info };
+  const code = src.tornCode != null ? Number(src.tornCode) : NaN;
+  if (code === 16) return PAYMENT_ERROR_16;
+  if (Number.isFinite(code)) {
+    const detail = cleanText(tornErrorMessage(src), 80);
+    return cleanText('Torn error ' + code + (detail ? ': ' + detail : ''), PAYMENT_ERROR_MAX);
+  }
+  if (src.missingKey) return 'TORN_API_KEY is not set on mug-radar-worker';
+  if (src.httpStatus) {
+    return cleanText('Torn log request failed (HTTP ' + src.httpStatus + ')', PAYMENT_ERROR_MAX);
+  }
+  if (src.network) return 'Could not reach Torn logs';
+  return cleanText(src.message || 'Payment sync failed', PAYMENT_ERROR_MAX) || 'Payment sync failed';
+}
+
+export function recordPaymentSyncError(billingState, errorMessage, now) {
+  const state = hydrateBillingState(billingState);
+  const t = Math.max(0, Math.floor(Number(now) || 0));
+  state.lastPaymentError = cleanText(errorMessage, PAYMENT_ERROR_MAX) || 'Payment sync failed';
+  state.lastPaymentErrorAt = t;
+  return state;
+}
+
+export function recordPaymentSyncOk(billingState, now) {
+  const state = hydrateBillingState(billingState);
+  state.lastPaymentOkAt = Math.max(0, Math.floor(Number(now) || 0));
+  state.lastPaymentError = '';
+  state.lastPaymentErrorAt = 0;
+  state.lastPaymentAlertAt = 0;
+  return state;
+}
+
+export function shouldSendPaymentAlert(billingState, now, intervalSec = PAYMENT_ALERT_INTERVAL_SEC) {
+  const state = hydrateBillingState(billingState);
+  if (!state.lastPaymentError) return false;
+  const t = Math.max(0, Math.floor(Number(now) || 0));
+  const interval = Math.max(0, Number(intervalSec) || PAYMENT_ALERT_INTERVAL_SEC);
+  if (!state.lastPaymentAlertAt) return true;
+  return t - state.lastPaymentAlertAt >= interval;
+}
+
+export function markPaymentAlertSent(billingState, now) {
+  const state = hydrateBillingState(billingState);
+  state.lastPaymentAlertAt = Math.max(0, Math.floor(Number(now) || 0));
+  return state;
+}
+
+export function paymentSyncStatus(billingState, opts) {
+  const state = hydrateBillingState(billingState);
+  const status = {
+    paymentSyncOk: !state.lastPaymentError,
+    lastPaymentOkAt: state.lastPaymentOkAt,
+  };
+  if (opts && opts.includeError) status.paymentSyncError = state.lastPaymentError;
+  return status;
+}
+
+export function buildPaymentSyncAlertPayload(errorMessage) {
+  const error = cleanText(errorMessage, PAYMENT_ERROR_MAX) || 'Payment sync failed';
+  const fix = error === PAYMENT_ERROR_16 || /Torn error 16/.test(error)
+    ? 'Update TORN_API_KEY on mug-radar-worker to a Full Access Torn key.'
+    : 'Check TORN_API_KEY on mug-radar-worker and confirm the Worker can read Torn user logs (log=4103).';
+  return {
+    username: 'Barracuda',
+    embeds: [{
+      title: 'Barracuda Xanax payment sync is failing',
+      color: COLOR_MID,
+      description: error + '\n\n' + fix,
+      footer: { text: 'Barracuda' },
+    }],
+  };
 }
 
 function logEntries(logPayload) {
@@ -915,9 +1020,12 @@ export function subscriptionInstructions(config) {
   const days = Number(cfg.periodDays) || 15;
   const name = cfg.ownerName || cfg.payToName || 'OGChigs';
   const id = Number(cfg.ownerId || cfg.payToId) || 2133812;
-  return 'Send ' + price + ' Xanax to ' + name + ' [' + id + '] with the message Barracuda for '
-    + days + ' days of access (' + (price * 2) + ' Xanax = ' + (days * 2)
-    + ' days). Credits automatically within ~2 minutes or immediately when clicking Verify.';
+  return '1. Save your Torn API key in Barracuda (Public or Limited access is enough). '
+    + '2. Send ' + price + ' Xanax to ' + name + ' [' + id + '] with Barracuda in the message ('
+    + price + ' Xanax = ' + days + ' days; ' + (price * 2) + ' Xanax = ' + (days * 2)
+    + ' days). Multiple Xanax stacks and common typos of Barracuda also count. '
+    + '3. Wait ~1-2 minutes and tap Check Payment to unlock. '
+    + '4. If it has not unlocked within 5 minutes, message ' + name + ' [' + id + '] in Torn.';
 }
 
 export function licenseStatus(billingState, playerId, now, config) {
@@ -926,17 +1034,29 @@ export function licenseStatus(billingState, playerId, now, config) {
   const t = Math.max(0, Math.floor(Number(now) || 0));
   const instructions = subscriptionInstructions(cfg);
   if (String(id) === String(cfg.ownerId || '')) {
-    return { active: true, owner: true, playerId: id, expiresAt: null, daysLeft: null, instructions };
+    return {
+      active: true,
+      owner: true,
+      playerId: id,
+      expiresAt: null,
+      daysLeft: null,
+      hoursLeft: null,
+      totalXanax: 0,
+      instructions,
+    };
   }
   const state = hydrateBillingState(billingState);
   const row = state.subscribers[id];
   const expiresAt = row ? Math.max(0, Math.floor(Number(row.expiresAt) || 0)) : 0;
+  const remaining = Math.max(0, expiresAt - t);
   return {
     active: expiresAt > t,
     owner: false,
     playerId: id,
     expiresAt: expiresAt || null,
-    daysLeft: Math.max(0, Math.ceil((expiresAt - t) / DAY_SEC)),
+    daysLeft: Math.max(0, Math.ceil(remaining / DAY_SEC)),
+    hoursLeft: Math.max(0, Math.floor(remaining / 3600)),
+    totalXanax: row ? Math.max(0, Number(row.totalXanax) || 0) : 0,
     payToId: cfg.ownerId,
     payToName: cfg.ownerName,
     priceXanax: cfg.priceXanax,
