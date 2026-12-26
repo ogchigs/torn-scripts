@@ -174,7 +174,7 @@ function tornErrorCode(data) {
 }
 
 async function fetchItemReceiveLogs(apiKey) {
-  const url = 'https://api.torn.com/v2/user/log?cat=88&limit=50';
+  const url = 'https://api.torn.com/v2/user/log?log=4103&limit=50';
   try {
     const res = await fetch(url, {
       headers: {
