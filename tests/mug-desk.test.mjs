@@ -56,10 +56,10 @@ function seat(partial) {
   }, partial);
 }
 
-test('Barracuda 1.5.11 stays DOM-only on RR and Hold\'em pages', () => {
-  assert.equal(Core.VERSION, '1.5.11');
-  assert.match(source, /@version\s+1\.5\.11/);
-  assert.match(source, /VERSION = '1\.5\.11'/);
+test('Barracuda 1.5.12 stays DOM-only on RR and Hold\'em pages', () => {
+  assert.equal(Core.VERSION, '1.5.12');
+  assert.match(source, /@version\s+1\.5\.12/);
+  assert.match(source, /VERSION = '1\.5\.12'/);
   assert.match(source, /Barracuda/);
   assert.match(source, /2 Xanax = 30 days/);
   assert.match(source, /1 Xanax = 15 days/);

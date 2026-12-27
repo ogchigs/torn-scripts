@@ -6,12 +6,14 @@ on:
     paths:
       - 'poker-hud.user.js'
       - 'tests/poker-hud.test.mjs'
+      - 'tests/bug-report.test.mjs'
       - '.github/workflows/poker-hud.yml'
   push:
     branches: [main]
     paths:
       - 'poker-hud.user.js'
       - 'tests/poker-hud.test.mjs'
+      - 'tests/bug-report.test.mjs'
       - '.github/workflows/poker-hud.yml'
 
 permissions:
@@ -29,4 +31,4 @@ jobs:
       - name: Syntax check and unit tests
         run: |
           node --check poker-hud.user.js
-          node --test tests/poker-hud.test.mjs
+          node --test tests/poker-hud.test.mjs tests/bug-report.test.mjs

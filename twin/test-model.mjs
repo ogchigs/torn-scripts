@@ -306,8 +306,8 @@ test('Slider scale includes $500k, $750k, $1M, $2M and labels read correctly', (
 
 
 // ---------- TWIN v1.2.0 ----------
-test('Angler version is 1.9.1', () => {
-  assert.equal(Core.VERSION, '1.9.1');
+test('Angler version is 1.9.2', () => {
+  assert.equal(Core.VERSION, '1.9.2');
 });
 test('mergeSettings defaults autoScan on and keeps an explicit off', () => {
   assert.equal(Core.mergeSettings(null).autoScan, true);
@@ -1060,17 +1060,18 @@ test('Turning Auto-scan off stops an auto-started scan and starts nothing new', 
 
 // ---------- TWIN v1.6.0: Feedback mail & Copy Diagnostics ----------
 test('Feedback opens Torn mail compose to OGChigs [2133812]', () => {
-  assert.equal(Core.VERSION, '1.9.1');
+  assert.equal(Core.VERSION, '1.9.2');
   assert.equal(Core.FEEDBACK_XID, '2133812');
   assert.equal(Core.FEEDBACK_URL, 'https://www.torn.com/messages.php#/p=compose&XID=2133812');
+  assert.equal(Core.BUG_REPORT_MAIL_URL, 'https://www.torn.com/messages.php#/p=compose&XID=2133812');
 
   const src = fs.readFileSync(new URL('../twin.user.js', import.meta.url), 'utf8');
-  assert.match(src, /@version\s+1\.9\.1/);
+  assert.match(src, /@version\s+1\.9\.2/);
   assert.match(src, /@updateURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/twin\.user\.js/);
   assert.match(src, /@downloadURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/twin\.user\.js/);
-  assert.match(src, /class="twin-btn twin-btn-sm twin-feedback"/);
-  assert.match(src, /href="' \+ Core\.FEEDBACK_URL \+ '" target="_blank" rel="noopener noreferrer"/);
-  assert.match(src, /Diag copied!/);
+  assert.match(src, /class="twin-btn twin-btn-sm twin-report-bug"/);
+  assert.match(src, /Report a bug/);
+  assert.match(src, /Open Torn Mail to OGChigs/);
   assert.match(src, /id="twin-filters-btn"/);
   assert.match(src, /Hide Traveling \/ Abroad/);
   assert.match(src, /Time since last jail/);
@@ -1079,7 +1080,7 @@ test('Feedback opens Torn mail compose to OGChigs [2133812]', () => {
 });
 
 test('Diagnostics JSON includes the required structure and fields', () => {
-  assert.equal(Core.VERSION, '1.9.1');
+  assert.equal(Core.VERSION, '1.9.2');
   assert.equal(Core.FEEDBACK_URL, 'https://www.torn.com/messages.php#/p=compose&XID=2133812');
 
   const json = Core.formatDiagnosticsJson({
@@ -1131,7 +1132,7 @@ test('Diagnostics JSON includes the required structure and fields', () => {
 
   const obj = JSON.parse(json);
   assert.equal(obj.script, 'Angler');
-  assert.equal(obj.version, '1.9.1');
+  assert.equal(obj.version, '1.9.2');
   assert.equal(obj.timestamp, '2026-12-22T18:00:00.000Z');
   assert.equal(obj.env.page, '/page.php?sid=UserList&sid=UserList');
   assert.equal(obj.env.viewport, '390x844');
@@ -1515,7 +1516,7 @@ test('Angler branding keeps twin.user.js update URLs and twin_* storage keys', (
   const src = fs.readFileSync(new URL('../twin.user.js', import.meta.url), 'utf8');
   assert.match(src, /@name\s+Angler — Torn Warrants & Arrests/);
   assert.match(src, /@namespace\s+twin/);
-  assert.match(src, /@version\s+1\.9\.1/);
+  assert.match(src, /@version\s+1\.9\.2/);
   assert.match(src, /@updateURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/twin\.user\.js/);
   assert.match(src, /@downloadURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/twin\.user\.js/);
   assert.match(src, /<span>Angler<\/span>/);
