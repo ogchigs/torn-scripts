@@ -401,7 +401,7 @@ function ffLine(alert) {
 }
 
 export function attackUrl(id) {
-  return 'https://www.torn.com/loader.php?sid=attack&user2ID=' + encodeURIComponent(id);
+  return 'https://www.torn.com/page.php?sid=attack&user2ID=' + encodeURIComponent(id);
 }
 export function bazaarUrl(id) {
   return 'https://www.torn.com/bazaar.php?userID=' + encodeURIComponent(id) + '#/';
