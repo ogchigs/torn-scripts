@@ -329,7 +329,7 @@ describe('buildDiscordPayload', () => {
     assert.equal(embed.fields[3].value, '$937,500 – $1,875,000');
     assert.equal(
       embed.fields[4].value,
-      '[Attack](https://www.torn.com/loader.php?sid=attack&user2ID=12345) · [Bazaar](https://www.torn.com/bazaar.php?userID=12345#/) · [Profile](https://www.torn.com/profiles.php?XID=12345)',
+      '[Attack](https://www.torn.com/page.php?sid=attack&user2ID=12345) · [Bazaar](https://www.torn.com/bazaar.php?userID=12345#/) · [Profile](https://www.torn.com/profiles.php?XID=12345)',
     );
   });
 

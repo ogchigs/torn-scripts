@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Barracuda
 // @namespace    mug-desk
-// @version      1.5.10
+// @version      1.5.11
 // @description  Personal mugging helper for Torn: a small target watchlist with hospital countdowns, an Item Market highlighter, a profit log, Russian Roulette and Hold'em exit alerts, and the 24/7 Barracuda Radar feed. Uses only your own Limited Access API key. Never attacks or clicks for you.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/ogchigs/torn-scripts/main/mug-desk.user.js
@@ -53,7 +53,7 @@
   // CORE: pure logic, no browser access (tested in Node)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.5.10';
+    const VERSION = '1.5.11';
     const LIMITS = {
       callsPerMinute: 40,
       windowMs: 60000,
@@ -131,7 +131,7 @@
       return n > 0 && n <= 2147483647 ? String(n) : null;
     }
 
-    function attackUrl(id) { return 'https://www.torn.com/loader.php?sid=attack&user2ID=' + encodeURIComponent(id); }
+    function attackUrl(id) { return 'https://www.torn.com/page.php?sid=attack&user2ID=' + encodeURIComponent(id); }
     function profileUrl(id) { return 'https://www.torn.com/profiles.php?XID=' + encodeURIComponent(id); }
 
     function cleanText(v, max) {
@@ -337,6 +337,33 @@
       }
     }
 
+    // Torn game pages and some JSON replies use { error: "..." } instead of { error: { code } }.
+    function tornErrorText(error) {
+      if (error == null || error === '') return '';
+      if (typeof error === 'string' || typeof error === 'number') return cleanText(error, 160);
+      if (typeof error === 'object') {
+        const nested = error.error || error.message || error.msg || '';
+        if (nested) return tornErrorText(nested);
+      }
+      return '';
+    }
+
+    function describeTornJsonError(data) {
+      const raw = data && typeof data === 'object' ? data.error : data;
+      const text = tornErrorText(raw);
+      if (/no longer available/i.test(text) && /page\.php/i.test(text)) {
+        return {
+          action: 'wait',
+          waitSec: 30,
+          message: 'Torn retired that page address. Open Attack from Barracuda again so it uses page.php. Checks resume shortly.',
+        };
+      }
+      const code = raw && typeof raw === 'object' ? Number(raw.code) : NaN;
+      if (Number.isFinite(code)) return describeApiError(code);
+      if (text) return { action: 'wait', waitSec: 30, message: 'Torn said: ' + text };
+      return { action: 'wait', waitSec: 30, message: 'Torn sent a reply this script could not read. Checks resume shortly.' };
+    }
+
     // Mug 2.0: minPct = 0.05 * (1 + 0.05 * merits + plunderBonus), maxPct = 0.10 * (...).
     // Clothing Store Secret Pockets multiplies both by 0.25. `other` is an extra additive bonus
     // kept for mug math; Radar payouts pass other = 0.
@@ -436,7 +463,7 @@
     function parseFfStats(data) {
       if (!data) return { ok: false, error: 'empty', byId: {} };
       if (!Array.isArray(data)) {
-        const err = data.error || data.message || 'FFScouter error';
+        const err = tornErrorText(data.error) || tornErrorText(data.message) || 'FFScouter error';
         return { ok: false, error: cleanText(err, 80), byId: {} };
       }
       const byId = {};
@@ -1866,7 +1893,7 @@
     return {
       VERSION, LIMITS, SOURCES, INTERVALS, MUG, RADAR, BLOCKED_STATES, clamp, parseMoney, formatMoney, formatShort, parseTargetId,
       attackUrl, profileUrl, cleanText, toSnapshot, isTimed, secondsLeft, formatCountdown, formatAgo, statusLabel,
-      statusLine, exitAlert, releaseText, byMoment, statusChange, dueTargets, rollingWindow, describeApiError, mugEstimate, dayStart, weekStart,
+      statusLine, exitAlert, releaseText, byMoment, statusChange, dueTargets, rollingWindow, describeApiError, tornErrorText, describeTornJsonError, mugEstimate, dayStart, weekStart,
       summarize, groupByDay, makeLogEntry, firstPrice, firstCount, itemNameFromHash,
       parseItemIds, itemLabel, parseWeav3r, diffBazaar, parseActiveTraders, diffTraders, mugScore, radarAlertWorthy,
       looksLikeChallenge, radarBackoffSec, compactListing, expandListing, compactListings, serializeRadarState,
@@ -2225,9 +2252,9 @@
         let data = null;
         try { data = JSON.parse(res.text); } catch (e) { /* handled below */ }
         if (data && data.error) {
-          const code = Number(data.error.code);
+          const code = Number(data.error && typeof data.error === 'object' ? data.error.code : NaN);
           if (code === 1 && !keyInUrl) { keyInUrl = true; continue; } // the header was dropped on the way
-          info = Core.describeApiError(code);
+          info = Core.describeTornJsonError(data);
           if (options.soft && (code === 16 || info.action === 'stop')) {
             throw new ApiProblem({ action: 'soft', waitSec: 0, message: options.softMessage || info.message });
           }

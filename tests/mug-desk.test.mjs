@@ -56,10 +56,10 @@ function seat(partial) {
   }, partial);
 }
 
-test('Barracuda 1.5.10 stays DOM-only on RR and Hold\'em pages', () => {
-  assert.equal(Core.VERSION, '1.5.10');
-  assert.match(source, /@version\s+1\.5\.10/);
-  assert.match(source, /VERSION = '1\.5\.10'/);
+test('Barracuda 1.5.11 stays DOM-only on RR and Hold\'em pages', () => {
+  assert.equal(Core.VERSION, '1.5.11');
+  assert.match(source, /@version\s+1\.5\.11/);
+  assert.match(source, /VERSION = '1\.5\.11'/);
   assert.match(source, /Barracuda/);
   assert.match(source, /2 Xanax = 30 days/);
   assert.match(source, /1 Xanax = 15 days/);
@@ -71,7 +71,8 @@ test('Barracuda 1.5.10 stays DOM-only on RR and Hold\'em pages', () => {
   assert.match(source, /mugdesk-rr-attack/);
   assert.match(source, /rrAutoWatchMin/);
   assert.match(source, /pokerExitMin/);
-  assert.match(source, /loader\.php\?sid=attack&user2ID=/);
+  assert.match(source, /page\.php\?sid=attack&user2ID=/);
+  assert.doesNotMatch(source, /loader\.php\?sid=attack/);
   assert.doesNotMatch(source, /\.innerHTML\s*=/);
   assert.doesNotMatch(source, /fetch\s*\(\s*['"]https:\/\/www\.torn\.com/);
   assert.match(source, /mugdesk-stat-pill/);
@@ -85,6 +86,34 @@ test('Barracuda 1.5.10 stays DOM-only on RR and Hold\'em pages', () => {
   assert.match(source, /pokerState\.roomKey/);
   assert.match(source, /pokerState\.tracker = Core\.emptyExitTracker\(\)/);
   assert.doesNotMatch(source, /\.click\s*\(/);
+});
+
+test('Attack links use Torn page.php and JSON errors stay readable', () => {
+  assert.equal(Core.attackUrl('2133812'), 'https://www.torn.com/page.php?sid=attack&user2ID=2133812');
+  assert.equal(Core.profileUrl('2133812'), 'https://www.torn.com/profiles.php?XID=2133812');
+  assert.doesNotMatch(source, /loader\.php/);
+  assert.doesNotMatch(source, /imarket\.php|userlist\.php|hospitalview\.php|russianRouletteData\.php|casino\.php/);
+
+  const retired = Core.describeTornJsonError({
+    error: 'This endpoint is no longer available. Please use the new endpoints instead (page.php).',
+  });
+  assert.equal(retired.action, 'wait');
+  assert.match(retired.message, /page\.php/);
+  assert.doesNotMatch(retired.message, /\{/);
+  assert.doesNotMatch(retired.message, /"error"/);
+
+  const spaced = Core.describeTornJsonError({
+    error: 'This endpoint is no longer available. Please use the new endpoints instead (page.php).',
+  });
+  assert.doesNotMatch(JSON.stringify(spaced), /This endpoint is no longer available/);
+
+  const keyed = Core.describeTornJsonError({ error: { code: 2, error: 'Incorrect key' } });
+  assert.equal(keyed.action, 'stop');
+  assert.match(keyed.message, /API key/);
+
+  const plain = Core.describeTornJsonError({ error: 'Player is in hospital' });
+  assert.equal(plain.message, 'Torn said: Player is in hospital');
+  assert.equal(Core.tornErrorText({ error: 'nested' }), 'nested');
 });
 
 test('formatBsEstimate prefers the human string and falls back to compact K/M/B/T', () => {
@@ -187,7 +216,7 @@ test('detectTableExits waits two missing ticks, computes mug range and attack UR
   assert.equal(fired[0].stack, 12000000);
   assert.equal(fired[0].mugMin, Math.round(12000000 * 0.05));
   assert.equal(fired[0].mugMax, Math.round(12000000 * 0.10));
-  assert.equal(fired[0].attackUrl, 'https://www.torn.com/loader.php?sid=attack&user2ID=2133812');
+  assert.equal(fired[0].attackUrl, 'https://www.torn.com/page.php?sid=attack&user2ID=2133812');
   assert.equal(fired[0].profileUrl, 'https://www.torn.com/profiles.php?XID=2133812');
 
   const heroLeave = Core.emptyExitTracker();
@@ -264,7 +293,7 @@ test('spectating tables still detect high-stakes poker exits', () => {
   const fired = Core.detectTableExits(remaining, remaining, Object.assign({}, opts, { now: 1800 }));
   assert.equal(fired.length, 1);
   assert.equal(fired[0].name, 'Charlie');
-  assert.equal(fired[0].attackUrl, 'https://www.torn.com/loader.php?sid=attack&user2ID=200003');
+  assert.equal(fired[0].attackUrl, 'https://www.torn.com/page.php?sid=attack&user2ID=200003');
 });
 
 test('pokerRoomKey combines href, hash, and table title text', () => {
@@ -378,7 +407,7 @@ test('a genuine high-stakes leave still fires after two missing ticks when other
   assert.equal(fired[0].name, 'Der_Alex');
   assert.equal(fired[0].userId, '310001');
   assert.equal(fired[0].stack, 135000000);
-  assert.equal(fired[0].attackUrl, 'https://www.torn.com/loader.php?sid=attack&user2ID=310001');
+  assert.equal(fired[0].attackUrl, 'https://www.torn.com/page.php?sid=attack&user2ID=310001');
 });
 
 test('a two-tick table swap with brand-new seats is treated as a room switch', () => {
