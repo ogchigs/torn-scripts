@@ -165,25 +165,54 @@ test('protectedShares is zero without a usable requirement', () => {
   assert.equal(Core.protectedShares(5000, undefined, false), 0);
 });
 
-test('lotPlan sells the cheapest purchases first and nets the 0.1% fee', () => {
+test('lotPlan sells the newest purchases first, as Torn does, and nets the 0.1% fee', () => {
   const plan = Core.lotPlan([
-    { shares: 100, price: 90, timestamp: 2 },
     { shares: 100, price: 80, timestamp: 1 },
+    { shares: 100, price: 90, timestamp: 2 },
   ], 100, 150);
   assert.equal(plan.shares, 150);
   near(plan.proceeds, 150 * 99.9, 1e-6);
-  near(plan.profit, 100 * (99.9 - 80) + 50 * (99.9 - 90), 1e-6);
-  assert.deepEqual(plan.lots.map((l) => [l.shares, l.price]), [[100, 80], [50, 90]]);
+  near(plan.profit, 100 * (99.9 - 90) + 50 * (99.9 - 80), 1e-6);
+  assert.deepEqual(plan.lots.map((l) => [l.shares, l.price]), [[100, 90], [50, 80]]);
 });
 
-test('lotPlan never includes a purchase that would sell at a loss', () => {
+test('lotPlan stops before an older purchase that would sell at a loss', () => {
   const plan = Core.lotPlan([
     { shares: 100, price: 120, timestamp: 1 },
-    { shares: 100, price: 99.95, timestamp: 2 },
     { shares: 40, price: 70, timestamp: 3 },
   ], 100, 1000);
   assert.equal(plan.shares, 40);
   assert.equal(plan.lots.length, 1);
+});
+
+test('lotPlan sells through a small newer loss when the whole sale still profits', () => {
+  const plan = Core.lotPlan([
+    { shares: 1000, price: 70, timestamp: 1 },
+    { shares: 100, price: 120, timestamp: 3 },
+  ], 100, 2000);
+  assert.equal(plan.shares, 1100);
+  near(plan.profit, 100 * (99.9 - 120) + 1000 * (99.9 - 70), 1e-6);
+  assert.ok(plan.lots[0].profit < 0 && plan.lots[1].profit > 0);
+});
+
+test('lotPlan never proposes a sale that loses money overall', () => {
+  // The newest purchase must go first; with only 150 shares free the sale cannot reach enough profit.
+  const capped = Core.lotPlan([
+    { shares: 1000, price: 70, timestamp: 1 },
+    { shares: 100, price: 120, timestamp: 3 },
+  ], 100, 150);
+  assert.equal(capped.shares, 0);
+  assert.equal(capped.profit, 0);
+  const allLosing = Core.lotPlan([{ shares: 100, price: 120, timestamp: 1 }, { shares: 100, price: 99.95, timestamp: 2 }], 100, 1000);
+  assert.equal(allLosing.shares, 0);
+});
+
+test('lotPlan breaks timestamp ties by taking later-listed purchases first', () => {
+  const plan = Core.lotPlan([
+    { shares: 10, price: 50, timestamp: 5 },
+    { shares: 10, price: 60, timestamp: 5 },
+  ], 100, 10);
+  assert.deepEqual(plan.lots.map((l) => l.price), [60]);
 });
 
 test('lotPlan returns nothing when no shares may be sold', () => {

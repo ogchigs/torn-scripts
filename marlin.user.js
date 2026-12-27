@@ -223,25 +223,35 @@
       return total;
     }
 
-    // Which purchases to sell: cheapest first, never one that would sell at a loss, at most maxShares.
+    // Which purchases a sale would use up. Torn sells the newest purchase first, so the plan walks
+    // newest to oldest, up to maxShares, and keeps the stretch with the highest total profit.
+    // A sale that would lose money overall is never proposed.
     function lotPlan(transactions, price, maxShares) {
       const net = num(price) * (1 - SELL_FEE);
-      const plan = { shares: 0, profit: 0, proceeds: 0, lots: [] };
+      const empty = { shares: 0, profit: 0, proceeds: 0, lots: [] };
       let left = Math.floor(num(maxShares));
-      if (!(left > 0) || !(net > 0) || !Array.isArray(transactions)) return plan;
-      const lots = transactions.filter(function (t) {
-        return t && num(t.shares) > 0 && num(t.price) > 0 && num(t.price) < net;
-      }).map(function (t) {
-        return { shares: Math.floor(num(t.shares)), price: num(t.price), timestamp: num(t.timestamp) };
-      }).sort(function (a, b) { return a.price - b.price; });
+      if (!(left > 0) || !(net > 0) || !Array.isArray(transactions)) return empty;
+      const lots = [];
+      transactions.forEach(function (t, i) {
+        if (!t || !(num(t.shares) > 0) || !(num(t.price) > 0)) return;
+        lots.push({ shares: Math.floor(num(t.shares)), price: num(t.price), timestamp: num(t.timestamp) || 0, order: i });
+      });
+      lots.sort(function (a, b) { return b.timestamp - a.timestamp || b.order - a.order; });
+      const taken = [];
+      let total = 0;
+      let best = 0;
+      let bestLen = 0;
       for (let i = 0; i < lots.length && left > 0; i++) {
         const take = Math.min(lots[i].shares, left);
         const profit = take * (net - lots[i].price);
-        plan.lots.push({ shares: take, price: lots[i].price, timestamp: lots[i].timestamp, profit: profit });
-        plan.shares += take;
-        plan.profit += profit;
+        taken.push({ shares: take, price: lots[i].price, timestamp: lots[i].timestamp, profit: profit });
+        total += profit;
         left -= take;
+        if (total > best) { best = total; bestLen = taken.length; }
       }
+      if (!bestLen) return empty;
+      const plan = { shares: 0, profit: best, proceeds: 0, lots: taken.slice(0, bestLen) };
+      plan.lots.forEach(function (l) { plan.shares += l.shares; });
       plan.proceeds = plan.shares * net;
       return plan;
     }
@@ -1545,11 +1555,626 @@
     }, 60);
   }
 
-  // ---- UI (placeholder until the panel lands) ----
-  function stockRows() { return []; }
-  function buildUi() {}
-  function render() {}
-  function openPanel() {}
+  // =====================================================================
+  // UI: launcher and panel in a shadow root, a strip above each stock row
+  // =====================================================================
+  const ARROW_UP = '\u25b2';
+  const ARROW_DOWN = '\u25bc';
+  const TIMES = '\u00d7';
+  let host = null;
+  let root = null;
+  let launcherEl = null;
+  let countEl = null;
+  let panelEl = null;
+  let bodyEl = null;
+  let statusEl = null;
+  let bodySig = '';
+  let bodyTab = '';
+  let rowObserver = null;
+  let observedRoot = null;
+  let rowTimer = null;
+  const openIds = {};
+
+  function h(tag, attrs, children) {
+    const el = document.createElement(tag);
+    if (attrs) {
+      Object.keys(attrs).forEach(function (k) {
+        const v = attrs[k];
+        if (v == null || v === false) return;
+        if (k === 'class') el.className = v;
+        else if (k === 'text') el.textContent = v;
+        else if (k.slice(0, 2) === 'on' && typeof v === 'function') el.addEventListener(k.slice(2), v);
+        else el.setAttribute(k, v === true ? '' : String(v));
+      });
+    }
+    (Array.isArray(children) ? children : (children != null ? [children] : [])).forEach(function (c) {
+      if (c == null || c === false) return;
+      el.appendChild(typeof c === 'string' ? document.createTextNode(c) : c);
+    });
+    return el;
+  }
+
+  const PANEL_CSS = [
+    ':host { all: initial; }',
+    '* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }',
+    '.launcher { position: fixed; z-index: 2147483000; right: 10px; bottom: 96px; display: flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 12px;',
+    '  background: #10171d; color: #e8eef2; border: 1px solid #2bb3a3; border-radius: 18px; font: 600 13px/1 system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;',
+    '  cursor: pointer; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; box-shadow: 0 2px 10px rgba(0,0,0,.45); }',
+    '.launcher .count { min-width: 20px; height: 20px; padding: 0 6px; border-radius: 10px; background: #29c48a; color: #06231a; font-size: 12px; line-height: 20px; text-align: center; }',
+    '.launcher .count[data-zero] { display: none; }',
+    '.launcher[data-open] { display: none; }',
+    '.panel { position: fixed; z-index: 2147483001; right: 12px; bottom: 12px; width: 410px; max-width: calc(100vw - 24px); max-height: min(82vh, 760px); display: flex; flex-direction: column;',
+    '  background: #10171d; color: #e8eef2; border: 1px solid #2b3a47; border-radius: 12px; font: 13px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; box-shadow: 0 10px 40px rgba(0,0,0,.6); overflow: hidden; }',
+    '.panel[hidden] { display: none; }',
+    'header { display: flex; align-items: center; gap: 8px; padding: 10px 12px 8px; }',
+    'header .title { font-size: 15px; font-weight: 700; letter-spacing: .01em; }',
+    'header .title span { color: #2bb3a3; }',
+    'header .status { flex: 1; min-width: 0; color: #93a4b1; font-size: 11px; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }',
+    'button { font: inherit; color: inherit; }',
+    '.close { flex: none; width: 34px; height: 34px; border: 0; border-radius: 8px; background: transparent; color: #b9c6d0; font-size: 20px; line-height: 1; cursor: pointer; }',
+    '.close:hover { background: #1c2832; }',
+    'nav { display: flex; gap: 4px; padding: 0 10px; border-bottom: 1px solid #2b3a47; }',
+    'nav button { flex: 1; min-height: 38px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: #93a4b1; font-weight: 600; cursor: pointer; }',
+    'nav button[aria-selected="true"] { color: #e8eef2; border-bottom-color: #2bb3a3; }',
+    '.body { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 12px 14px; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; }',
+    '.notice { margin: 0 0 10px; padding: 9px 10px; border-radius: 8px; background: #18222b; border: 1px solid #2b3a47; color: #cfd9e0; }',
+    '.notice.warn { border-color: #8a6a2a; background: #241e12; color: #f1d9a6; }',
+    '.summary { margin: 0 0 10px; color: #93a4b1; }',
+    '.summary b { color: #e8eef2; }',
+    '.card { margin: 0 0 10px; padding: 10px 12px; border-radius: 10px; background: #18222b; border: 1px solid #2b3a47; border-left: 4px solid #44525e; }',
+    '.card[data-verdict="SELL"] { border-left-color: #29c48a; background: #13261f; }',
+    '.card[data-verdict="WATCH"] { border-left-color: #e0a83a; }',
+    '.top { display: flex; align-items: baseline; gap: 8px; }',
+    '.acr { font-weight: 700; font-size: 14px; }',
+    '.nm { flex: 1; min-width: 0; color: #93a4b1; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }',
+    '.px { font-variant-numeric: tabular-nums; }',
+    '.lv { flex: none; align-self: center; padding: 1px 7px; border-radius: 9px; border: 1px solid #44525e; color: #b9c6d0; font-size: 10px; font-weight: 700; letter-spacing: .04em; white-space: nowrap; }',
+    '.lv[data-level="HIGH"] { color: #f0b24a; border-color: #8a6a2a; }',
+    '.lv[data-level="LOW"] { color: #7fb0ea; border-color: #3f5f86; }',
+    '.act { margin-top: 6px; font-size: 17px; font-weight: 700; color: #29c48a; }',
+    '.card[data-verdict="WATCH"] .act { color: #e0a83a; font-size: 15px; }',
+    '.money { margin-top: 2px; font-size: 14px; }',
+    '.money b { color: #29c48a; }',
+    '.why { margin-top: 4px; color: #b9c6d0; }',
+    '.lots { margin-top: 6px; padding-top: 6px; border-top: 1px solid #2b3a47; color: #93a4b1; font-size: 12px; font-variant-numeric: tabular-nums; }',
+    '.lots div { display: flex; justify-content: space-between; gap: 8px; }',
+    '.flag { margin-top: 6px; color: #f1d9a6; font-weight: 600; }',
+    'h3 { margin: 14px 0 6px; font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: #93a4b1; }',
+    '.rest-row { display: flex; align-items: center; gap: 8px; padding: 7px 0; border-bottom: 1px solid #1f2b35; }',
+    '.rest-row .acr { flex: none; width: 44px; font-size: 13px; }',
+    '.rest-row .tx { flex: 1; min-width: 0; color: #cfd9e0; }',
+    '.rest-row .val { flex: none; color: #93a4b1; font-variant-numeric: tabular-nums; }',
+    '.foot { margin: 14px 0 0; color: #7d8d99; font-size: 11px; }',
+    'details.stock { border-bottom: 1px solid #1f2b35; }',
+    'details.stock summary { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 4px 0; cursor: pointer; list-style: none; }',
+    'details.stock summary::-webkit-details-marker { display: none; }',
+    'details.stock .acr { flex: none; width: 48px; font-size: 13px; }',
+    'details.stock .acr[data-held]::after { content: ""; display: inline-block; width: 6px; height: 6px; margin-left: 4px; border-radius: 50%; background: #2bb3a3; vertical-align: middle; }',
+    'details.stock .px { flex: none; width: 84px; text-align: right; }',
+    'details.stock .odds { flex: 1; min-width: 0; text-align: right; color: #b9c6d0; white-space: nowrap; }',
+    'details.stock .lv { width: 78px; text-align: center; }',
+    '.detail { padding: 2px 0 12px; color: #cfd9e0; }',
+    'table { width: 100%; border-collapse: collapse; margin: 2px 0 8px; font-variant-numeric: tabular-nums; }',
+    'th, td { padding: 4px 6px 4px 0; text-align: right; font-weight: 400; }',
+    'th { color: #93a4b1; font-size: 11px; }',
+    'th:first-child, td:first-child { text-align: left; }',
+    '.detail p { margin: 4px 0; }',
+    '.muted { color: #93a4b1; }',
+    'label.row { display: flex; align-items: flex-start; gap: 8px; margin: 10px 0; cursor: pointer; }',
+    'label.row input { margin-top: 2px; width: 18px; height: 18px; flex: none; accent-color: #2bb3a3; }',
+    '.field { margin: 10px 0; }',
+    '.field > span { display: block; margin-bottom: 4px; font-weight: 600; }',
+    'input[type="password"], input[type="text"], select { width: 100%; min-height: 38px; padding: 0 10px; border-radius: 8px; border: 1px solid #3a4b59; background: #0b1116; color: #e8eef2; font: inherit; }',
+    '.btns { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }',
+    '.btn, .bugwrap button { min-height: 36px; padding: 0 14px; border-radius: 8px; border: 1px solid #3a4b59; background: #18222b; color: #e8eef2; font-weight: 600; cursor: pointer; }',
+    '.btn.primary { background: #2bb3a3; border-color: #2bb3a3; color: #06231a; }',
+    '.err { margin-top: 6px; color: #f3a6a0; }',
+    '.help { margin: 4px 0 0; color: #93a4b1; font-size: 12px; }',
+    '@media (max-width: 600px) {',
+    '  .panel { left: 0; right: 0; bottom: 0; width: auto; max-width: none; max-height: 82vh; border-radius: 14px 14px 0 0; border-left: 0; border-right: 0; border-bottom: 0; }',
+    '  .body { padding-bottom: calc(14px + env(safe-area-inset-bottom, 0px)); }',
+    '}',
+  ].join('\n');
+
+  const STRIP_CSS = [
+    '.marlin-strip { display: flex; align-items: center; gap: 8px; min-height: 24px; padding: 4px 10px; box-sizing: border-box; background: #141d25; color: #dfe7ec;',
+    '  border-left: 3px solid #44525e; font: 12px/1.3 Arial, Helvetica, sans-serif; cursor: pointer; text-align: left; }',
+    '.marlin-strip[data-verdict="SELL"] { border-left-color: #29c48a; background: #12261f; }',
+    '.marlin-strip[data-verdict="WATCH"] { border-left-color: #e0a83a; }',
+    '.marlin-strip[data-verdict="WAIT"] { border-left-color: #6f9bd1; }',
+    '.marlin-strip[data-verdict="NONE"], .marlin-strip[data-verdict="NODATA"] { color: #a9b6c0; }',
+    '.marlin-strip .marlin-lv { flex: none; padding: 1px 6px; border-radius: 9px; border: 1px solid #44525e; color: #b9c6d0; font-size: 10px; font-weight: 700; letter-spacing: .04em; white-space: nowrap; }',
+    '.marlin-strip .marlin-lv[data-level="HIGH"] { color: #f0b24a; border-color: #8a6a2a; }',
+    '.marlin-strip .marlin-lv[data-level="LOW"] { color: #7fb0ea; border-color: #3f5f86; }',
+    '.marlin-strip .marlin-tx { flex: 1; min-width: 0; }',
+    '.marlin-strip .marlin-tx b { color: #e8eef2; }',
+    '.marlin-strip[data-verdict="SELL"] .marlin-tx b { color: #29c48a; }',
+    '.marlin-strip[data-verdict="WATCH"] .marlin-tx b { color: #e0a83a; }',
+  ].join('\n');
+
+  function levelLabel(a, withZ) {
+    if (a.level === 'NA') return '...';
+    const z = withZ && a.z != null ? ' ' + (a.z >= 0 ? '+' : '') + a.z.toFixed(1) : '';
+    if (a.level === 'HIGH') return 'HIGH ' + ARROW_UP + z;
+    if (a.level === 'LOW') return 'LOW ' + ARROW_DOWN + z;
+    return 'MID' + z;
+  }
+
+  function saveUi() {
+    store.set('marlin_ui', { open: !!state.ui.open, tab: state.ui.tab, x: state.ui.x, y: state.ui.y });
+  }
+
+  function placeLauncher() {
+    if (!launcherEl) return;
+    if (typeof state.ui.x !== 'number' || typeof state.ui.y !== 'number') {
+      launcherEl.style.left = '';
+      launcherEl.style.top = '';
+      return;
+    }
+    const w = launcherEl.offsetWidth || 90;
+    const hgt = launcherEl.offsetHeight || 36;
+    const x = Math.max(4, Math.min(window.innerWidth - w - 4, state.ui.x));
+    const y = Math.max(4, Math.min(window.innerHeight - hgt - 4, state.ui.y));
+    launcherEl.style.left = x + 'px';
+    launcherEl.style.top = y + 'px';
+    launcherEl.style.right = 'auto';
+    launcherEl.style.bottom = 'auto';
+  }
+
+  function wireLauncherDrag() {
+    let startX = 0;
+    let startY = 0;
+    let origX = 0;
+    let origY = 0;
+    let active = false;
+    let dragged = false;
+    launcherEl.addEventListener('pointerdown', function (ev) {
+      const r = launcherEl.getBoundingClientRect();
+      active = true;
+      dragged = false;
+      startX = ev.clientX;
+      startY = ev.clientY;
+      origX = r.left;
+      origY = r.top;
+      try { launcherEl.setPointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
+    });
+    launcherEl.addEventListener('pointermove', function (ev) {
+      if (!active) return;
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      if (!dragged && Math.abs(dx) + Math.abs(dy) < 10) return;
+      dragged = true;
+      state.ui.x = origX + dx;
+      state.ui.y = origY + dy;
+      placeLauncher();
+    });
+    const end = function () {
+      if (!active) return;
+      active = false;
+      if (dragged) saveUi();
+    };
+    launcherEl.addEventListener('pointerup', end);
+    launcherEl.addEventListener('pointercancel', end);
+    launcherEl.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      if (dragged) { dragged = false; return; }
+      if (state.ui.open) closePanel(); else openPanel(state.ui.tab || 'sell');
+    });
+  }
+
+  function buildUi() {
+    if (host) return;
+    host = document.createElement('div');
+    host.id = 'marlin-host';
+    try { root = host.attachShadow({ mode: 'open' }); } catch (e) { root = host; }
+    root.appendChild(h('style', { text: PANEL_CSS }));
+
+    countEl = h('span', { class: 'count', 'data-zero': true, text: '0' });
+    launcherEl = h('button', { class: 'launcher', type: 'button', 'aria-label': 'Open Marlin stock desk' }, [h('span', { text: 'Marlin' }), countEl]);
+    wireLauncherDrag();
+
+    statusEl = h('span', { class: 'status' });
+    bodyEl = h('div', { class: 'body' });
+    const tab = function (id, label) {
+      return h('button', { type: 'button', 'data-tab': id, role: 'tab', onclick: function () { openPanel(id); } }, label);
+    };
+    panelEl = h('div', { class: 'panel', role: 'dialog', 'aria-label': 'Marlin stock desk', hidden: true }, [
+      h('header', null, [
+        h('span', { class: 'title' }, [h('span', { text: 'Marlin' }), ' Stock Desk']),
+        statusEl,
+        h('button', { class: 'close', type: 'button', 'aria-label': 'Close', onclick: function () { closePanel(); } }, TIMES),
+      ]),
+      h('nav', { role: 'tablist' }, [tab('sell', 'Sell list'), tab('all', 'All stocks'), tab('settings', 'Settings')]),
+      bodyEl,
+    ]);
+    root.appendChild(launcherEl);
+    root.appendChild(panelEl);
+    (document.body || document.documentElement).appendChild(host);
+
+    if (!document.getElementById('marlin-strip-style')) {
+      (document.head || document.documentElement).appendChild(h('style', { id: 'marlin-strip-style', text: STRIP_CSS }));
+    }
+    placeLauncher();
+    window.addEventListener('resize', placeLauncher);
+    setInterval(watchRows, 1000);
+    if (state.ui.open) openPanel(state.ui.tab || 'sell');
+  }
+
+  function openPanel(tabId, focusId) {
+    if (!panelEl) return;
+    state.ui.open = true;
+    state.ui.tab = tabId === 'all' || tabId === 'settings' ? tabId : 'sell';
+    if (focusId != null) { state.focusId = focusId; openIds[focusId] = true; }
+    panelEl.hidden = false;
+    launcherEl.setAttribute('data-open', '');
+    saveUi();
+    bodySig = '';
+    renderPanel(true);
+    tick();
+  }
+
+  function closePanel() {
+    if (!panelEl) return;
+    state.ui.open = false;
+    panelEl.hidden = true;
+    launcherEl.removeAttribute('data-open');
+    saveUi();
+  }
+
+  function statusText() {
+    if (!getApiKey()) return 'No API key';
+    if (!state.tornAt) return state.lastError ? 'Waiting for Torn' : 'Loading prices';
+    const d = new Date(state.tornAt);
+    const pad = function (n) { return (n < 10 ? '0' : '') + n; };
+    let ready = 0;
+    state.all.forEach(function (a) { if (a.z != null) ready++; });
+    const hist = ready < state.all.length ? ' ' + Core.DOT.trim() + ' history ' + ready + '/' + state.all.length : '';
+    return 'Prices ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()) + hist;
+  }
+
+  function levelChip(a, withZ) {
+    return h('span', { class: 'lv', 'data-level': a.level, text: levelLabel(a, withZ) });
+  }
+
+  function forecastLine(a) {
+    const f = a.forecasts && a.forecasts[7];
+    if (!f) return '';
+    const target = a.price * (1 + f.expReturn);
+    return Core.oddsText(f) + Core.DOT + 'expected move ' + (f.expReturn >= 0 ? '+' : '') + Core.fmtPct(f.expReturn, 2) + ' (to ' + Core.fmtPrice(target) + ')';
+  }
+
+  function lotRows(a) {
+    if (!a.lots || !a.lots.length) return null;
+    const rows = a.lots.slice(0, 4).map(function (l) {
+      return h('div', null, [
+        h('span', { text: Core.fmtShares(l.shares) + ' bought at ' + Core.fmtPrice(l.price) }),
+        h('span', { text: (l.profit >= 0 ? '+' : '') + Core.fmtMoney(l.profit) }),
+      ]);
+    });
+    if (a.lots.length > 4) rows.push(h('div', null, [h('span', { text: '+ ' + (a.lots.length - 4) + ' more purchases' })]));
+    return h('div', { class: 'lots' }, rows);
+  }
+
+  function sellCard(a) {
+    const isSell = a.verdict === 'SELL';
+    const profit = a.profit == null ? 'profit unknown (no purchase records)' : null;
+    return h('div', { class: 'card', 'data-stock': a.id, 'data-verdict': a.verdict }, [
+      h('div', { class: 'top' }, [
+        h('span', { class: 'acr', text: a.acronym }),
+        h('span', { class: 'nm', text: a.name }),
+        h('span', { class: 'px', text: Core.fmtPrice(a.price) }),
+        levelChip(a, false),
+      ]),
+      h('div', { class: 'act', text: isSell ? 'SELL ' + Core.fmtShares(a.shares) + ' shares' : 'WATCH' + Core.DOT + 'nearly at your sell level' }),
+      h('div', { class: 'money' }, isSell
+        ? [profit ? profit : h('b', { text: '+' + Core.fmtMoney(a.profit) + ' profit' }), Core.DOT + Core.fmtMoney(a.proceeds) + ' after fee']
+        : ['If it gets there: ' + Core.fmtShares(a.shares) + ' shares' + (a.profit == null ? '' : ', about +' + Core.fmtMoney(a.profit) + ' profit')]),
+      h('div', { class: 'why', text: forecastLine(a) }),
+      a.breaksBlock ? h('div', { class: 'flag', text: 'This sale breaks a benefit block.' }) : null,
+      isSell ? lotRows(a) : null,
+    ]);
+  }
+
+  function restRow(a) {
+    return h('div', { class: 'rest-row', 'data-stock': a.id, 'data-verdict': a.verdict }, [
+      h('span', { class: 'acr', text: a.acronym }),
+      levelChip(a, false),
+      h('span', { class: 'tx', text: a.text }),
+      h('span', { class: 'val', text: Core.fmtMoney(a.value) }),
+    ]);
+  }
+
+  function renderSell() {
+    const out = [];
+    if (state.keyNote) out.push(h('div', { class: 'notice warn', text: state.keyNote }));
+    if (!getApiKey()) {
+      out.push(h('div', { class: 'notice' }, [
+        'Add your Torn API key to see what to sell. ',
+        h('div', { class: 'btns' }, [h('button', { class: 'btn primary', type: 'button', onclick: function () { openPanel('settings'); } }, 'Open Settings')]),
+      ]));
+      return out;
+    }
+    if (state.userErr) out.push(h('div', { class: 'notice warn', text: state.userErr + ' Forecasts under All stocks still work.' }));
+    if (!state.tornAt) {
+      out.push(h('div', { class: 'notice', text: state.lastError ? 'Could not reach the Torn API yet. Retrying.' : 'Loading prices...' }));
+      return out;
+    }
+    const sells = state.held.filter(function (a) { return a.verdict === 'SELL'; });
+    const watches = state.held.filter(function (a) { return a.verdict === 'WATCH'; });
+    const rest = state.held.filter(function (a) { return a.verdict !== 'SELL' && a.verdict !== 'WATCH'; });
+    let total = 0;
+    let profit = 0;
+    state.held.forEach(function (a) { total += a.value; });
+    sells.forEach(function (a) { profit += a.profit || 0; });
+    if (state.held.length) {
+      out.push(h('p', { class: 'summary' }, [
+        'Holdings ', h('b', { text: Core.fmtMoney(total) }), Core.DOT,
+        h('b', { text: String(sells.length) }), ' to sell',
+        sells.length ? Core.DOT : null,
+        sells.length ? h('b', { text: '+' + Core.fmtMoney(profit) }) : null,
+        sells.length ? ' profit on the table' : null,
+      ]));
+    } else if (state.userAt && !state.userErr) {
+      out.push(h('div', { class: 'notice', text: 'You hold no stocks right now. All stocks shows where every price stands.' }));
+    } else if (!state.userErr) {
+      out.push(h('div', { class: 'notice', text: 'Loading your holdings...' }));
+    }
+    sells.forEach(function (a) { out.push(sellCard(a)); });
+    watches.forEach(function (a) { out.push(sellCard(a)); });
+    if (state.held.length && !sells.length && !watches.length) {
+      out.push(h('div', { class: 'notice', text: 'Nothing to sell right now. Marlin flags a stock when its price runs well above its 30-day average.' }));
+    }
+    if (rest.length) {
+      out.push(h('h3', { text: sells.length || watches.length ? 'Other holdings' : 'Your holdings' }));
+      rest.forEach(function (a) { out.push(restRow(a)); });
+    }
+    out.push(h('p', { class: 'foot', text: 'Advice only: you place every trade yourself. The odds come from how Torn stocks have moved around their 30-day average. They are right more often than not, not every time.' }));
+    return out;
+  }
+
+  function stockDetail(a) {
+    const kids = [];
+    if (a.z == null) {
+      kids.push(h('p', { text: 'Building price history: ' + a.days + ' of ' + Core.MIN_DAYS + ' days so far.' }));
+    } else {
+      const rows = Core.HORIZONS.map(function (hz) {
+        const f = a.forecasts[hz];
+        return h('tr', null, [
+          h('td', { text: hz + ' days' }),
+          h('td', { text: Core.fmtPct(f.pDown) }),
+          h('td', { text: (f.expReturn >= 0 ? '+' : '') + Core.fmtPct(f.expReturn, 2) }),
+          h('td', { text: Core.fmtPrice(a.price * (1 + f.expReturn)) }),
+        ]);
+      });
+      kids.push(h('table', null, [
+        h('thead', null, h('tr', null, [h('th', { text: 'In' }), h('th', { text: 'Chance lower' }), h('th', { text: 'Expected move' }), h('th', { text: 'Expected price' })])),
+        h('tbody', null, rows),
+      ]));
+      const off = a.mean > 0 ? (a.price - a.mean) / a.mean : 0;
+      kids.push(h('p', { text: '30-day average ' + Core.fmtPrice(a.mean) + Core.DOT + 'price is ' + Core.fmtPct(Math.abs(off), 1) + (off >= 0 ? ' above' : ' below') }));
+      const rec = a.record || { hits: 0, n: 0 };
+      kids.push(h('p', { class: 'muted', text: rec.n > 0
+        ? 'Track record: at your sell level, this stock was lower 7 days later ' + rec.hits + ' of ' + rec.n + ' times (' + Core.fmtPct(rec.hits / rec.n) + '). Small samples swing a lot; the odds above use every stock over four years.'
+        : 'Track record: this stock has not reached your sell level in the stored history yet.' }));
+    }
+    if (a.requirement > 0) {
+      kids.push(h('p', { class: 'muted', text: 'Benefit block: ' + Core.fmtShares(a.requirement) + ' shares' + (a.passive ? ' (passive)' : '') + (a.benefit ? Core.DOT + a.benefit : '') }));
+    }
+    if (a.held > 0) {
+      kids.push(h('p', { text: 'You hold ' + Core.fmtShares(a.held) + Core.DOT + Core.fmtShares(a.protectedShares) + ' protected' + Core.DOT + Core.fmtShares(a.sellable) + ' free to sell' }));
+      kids.push(h('p', { text: a.text }));
+    }
+    return h('div', { class: 'detail' }, kids);
+  }
+
+  function renderAll() {
+    const out = [];
+    if (state.keyNote) out.push(h('div', { class: 'notice warn', text: state.keyNote }));
+    if (!state.all.length) {
+      out.push(h('div', { class: 'notice', text: getApiKey() ? 'Loading prices...' : 'Add your Torn API key in Settings to load prices.' }));
+      return out;
+    }
+    out.push(h('p', { class: 'summary', text: 'Furthest above its 30-day average first. A dot marks stocks you hold.' }));
+    state.all.forEach(function (a) {
+      const f = a.forecasts && a.forecasts[7];
+      const odds = f ? (f.pDown >= 0.5 ? Core.fmtPct(f.pDown) + ' lower 7d' : Core.fmtPct(1 - f.pDown) + ' higher 7d') : 'loading';
+      const d = h('details', { class: 'stock', 'data-stock': a.id, open: !!openIds[a.id] }, [
+        h('summary', null, [
+          h('span', { class: 'acr', 'data-held': a.held > 0, text: a.acronym }),
+          levelChip(a, true),
+          h('span', { class: 'odds', text: odds }),
+          h('span', { class: 'px', text: Core.fmtPrice(a.price) }),
+        ]),
+        stockDetail(a),
+      ]);
+      d.addEventListener('toggle', function () { if (d.open) openIds[a.id] = true; else delete openIds[a.id]; });
+      out.push(d);
+    });
+    return out;
+  }
+
+  function applySettings(patch) {
+    state.settings = Core.mergeSettings(Object.assign({}, state.settings, patch));
+    store.set('marlin_settings', state.settings);
+    recompute();
+    scheduleRender();
+  }
+
+  function renderSettings() {
+    const src = keySource();
+    const keyInput = h('input', { type: 'password', name: 'apikey', autocomplete: 'off', spellcheck: 'false', placeholder: 'Torn API key (Limited Access)' });
+    const keyErr = h('div', { class: 'err', role: 'alert' });
+    const keyState = h('p', { class: 'help', text: src === 'manual' ? 'Using your saved key.'
+      : (src === 'pda' ? 'Using the key from Torn PDA. Enter one here only if you want a different key.' : 'No key yet.') });
+    const sens = h('select', { name: 'sensitivity' }, [
+      h('option', { value: 'aggressive', text: 'Aggressive: sell sooner, more often' }),
+      h('option', { value: 'balanced', text: 'Balanced' }),
+      h('option', { value: 'patient', text: 'Patient: wait for bigger spikes' }),
+    ]);
+    sens.value = state.settings.sensitivity;
+    sens.addEventListener('change', function () { applySettings({ sensitivity: sens.value }); });
+    const protect = h('input', { type: 'checkbox', name: 'protect' });
+    protect.checked = state.settings.protectBlocks;
+    protect.addEventListener('change', function () { applySettings({ protectBlocks: protect.checked }); });
+    const badges = h('input', { type: 'checkbox', name: 'badges' });
+    badges.checked = state.settings.rowBadges;
+    badges.addEventListener('change', function () { applySettings({ rowBadges: badges.checked }); });
+
+    const save = function () {
+      keyErr.textContent = '';
+      const v = String(keyInput.value || '').trim();
+      if (!Core.keyLooksValid(v)) { keyErr.textContent = 'That does not look like a Torn API key (16 letters and digits).'; return; }
+      setManualKey(v);
+      keyInput.value = '';
+      bodySig = '';
+      renderPanel(true);
+    };
+    const clear = function () {
+      setManualKey('');
+      bodySig = '';
+      renderPanel(true);
+    };
+    const bugWrap = h('div', { class: 'bugwrap btns' });
+    try { bugWrap.appendChild(bugReporter.makeButton()); } catch (e) { /* ignore */ }
+
+    return [
+      state.keyNote ? h('div', { class: 'notice warn', text: state.keyNote }) : null,
+      h('div', { class: 'field' }, [
+        h('span', { text: 'Torn API key' }),
+        keyInput,
+        keyState,
+        keyErr,
+        h('div', { class: 'btns' }, [
+          h('button', { class: 'btn primary', type: 'button', 'data-act': 'savekey', onclick: save }, 'Save key'),
+          src === 'manual' ? h('button', { class: 'btn', type: 'button', 'data-act': 'clearkey', onclick: clear }, 'Remove key') : null,
+        ]),
+        h('p', { class: 'help', text: 'Limited Access is needed to read your stocks and what you paid. The key stays on this device and is only ever sent to api.torn.com.' }),
+      ]),
+      h('div', { class: 'field' }, [
+        h('span', { text: 'When to say SELL' }),
+        sens,
+        h('p', { class: 'help', text: 'How far above its 30-day average a price must run before Marlin says SELL.' }),
+      ]),
+      h('label', { class: 'row' }, [protect, h('span', { text: 'Protect benefit blocks: never suggest selling shares a block needs.' })]),
+      h('label', { class: 'row' }, [badges, h('span', { text: 'Show a badge above each stock on the stock market page.' })]),
+      h('h3', { text: 'How it works' }),
+      h('p', { class: 'help', text: 'Torn stocks tend to drift back toward their 30-day average. Marlin measures how far each price sits above or below that average and turns it into odds, fitted on about four years of daily prices for every stock.' }),
+      h('p', { class: 'help', text: 'It only advises. It never clicks, fills in a box or trades for you.' }),
+      bugWrap,
+      h('p', { class: 'help', text: 'Marlin v' + Core.VERSION }),
+    ];
+  }
+
+  function panelSignature() {
+    const t = state.ui.tab;
+    if (t === 'settings') return 'settings|' + keySource() + '|' + state.keyNote;
+    if (t === 'all') {
+      return 'all|' + state.keyNote + '|' + state.all.map(function (a) {
+        return a.id + ':' + a.price + ':' + (a.z == null ? 'x' + a.days : a.z.toFixed(2)) + ':' + a.held + ':' + a.verdict + ':' + a.record.hits + '/' + a.record.n;
+      }).join(',');
+    }
+    return 'sell|' + keySource() + '|' + state.keyNote + '|' + state.userErr + '|' + state.tornAt + '|' + state.userAt + '|' + state.held.map(function (a) {
+      return a.id + ':' + a.text + ':' + a.shares + ':' + Math.round(a.profit || 0) + ':' + Math.round(a.value);
+    }).join(',');
+  }
+
+  function renderPanel(force) {
+    if (!panelEl || !state.ui.open) return;
+    statusEl.textContent = statusText();
+    Array.prototype.forEach.call(panelEl.querySelectorAll('nav button'), function (b) {
+      b.setAttribute('aria-selected', b.getAttribute('data-tab') === state.ui.tab ? 'true' : 'false');
+    });
+    const sig = panelSignature();
+    if (!force && sig === bodySig) return;
+    // Never rebuild the settings form under the player's fingers.
+    if (!force && state.ui.tab === 'settings' && bodySig.indexOf('settings|') === 0 && root.activeElement && bodyEl.contains(root.activeElement)) return;
+    bodySig = sig;
+    const scroll = bodyTab === state.ui.tab ? bodyEl.scrollTop : 0;
+    bodyTab = state.ui.tab;
+    const kids = state.ui.tab === 'settings' ? renderSettings() : (state.ui.tab === 'all' ? renderAll() : renderSell());
+    while (bodyEl.firstChild) bodyEl.removeChild(bodyEl.firstChild);
+    kids.forEach(function (k) { if (k) bodyEl.appendChild(k); });
+    bodyEl.scrollTop = scroll;
+    if (state.focusId != null && state.ui.tab === 'all') {
+      const target = bodyEl.querySelector('details.stock[data-stock="' + state.focusId + '"]');
+      state.focusId = null;
+      if (target && typeof target.scrollIntoView === 'function') target.scrollIntoView({ block: 'start' });
+    }
+  }
+
+  // ---- strips above the rows of the stock market page ----
+  function stockRows() {
+    if (!onStocksPage()) return [];
+    const el = document.getElementById('stockmarketroot');
+    if (!el) return [];
+    return Array.prototype.slice.call(el.querySelectorAll("ul[class*='stock___']"));
+  }
+
+  function paintStrip(strip, a) {
+    const sig = a.verdict + '|' + a.level + '|' + a.text;
+    if (strip.getAttribute('data-sig') === sig) return;
+    strip.setAttribute('data-sig', sig);
+    strip.setAttribute('data-verdict', a.verdict);
+    strip.setAttribute('data-level', a.level);
+    while (strip.firstChild) strip.removeChild(strip.firstChild);
+    const text = String(a.text || '');
+    const m = /^(SELL [\d,]+|WATCH|WAIT|HOLD)(.*)$/.exec(text);
+    strip.appendChild(h('span', { class: 'marlin-lv', 'data-level': a.level, text: levelLabel(a, false) }));
+    strip.appendChild(h('span', { class: 'marlin-tx' }, m ? [h('b', { text: m[1] }), m[2]] : [text]));
+  }
+
+  function syncRows() {
+    const rows = state.settings.rowBadges ? stockRows() : [];
+    const acr = {};
+    Object.keys(state.torn).forEach(function (id) { acr[String(state.torn[id].acronym).toUpperCase()] = Number(id); });
+    const keep = [];
+    rows.forEach(function (row) {
+      const id = Core.rowStockId(row, acr);
+      const a = id != null ? state.byId[id] : null;
+      if (!a || !row.parentNode) return;
+      let strip = row.previousElementSibling;
+      if (!(strip && strip.className === 'marlin-strip' && strip.getAttribute('data-marlin-stock') === String(id))) {
+        strip = h('div', { class: 'marlin-strip', 'data-marlin-stock': id, title: 'Open in Marlin' });
+        strip.addEventListener('click', function () { openPanel('all', id); });
+        row.parentNode.insertBefore(strip, row);
+      }
+      paintStrip(strip, a);
+      keep.push(strip);
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('.marlin-strip'), function (s) {
+      if (keep.indexOf(s) === -1 && s.parentNode) s.parentNode.removeChild(s);
+    });
+  }
+
+  function queueRowSync() {
+    if (rowTimer) return;
+    rowTimer = setTimeout(function () {
+      rowTimer = null;
+      try { syncRows(); } catch (e) { noteError('rows', e); }
+    }, 300);
+  }
+
+  // Torn builds the stock list after page load and re-renders it; watch the list root once it exists.
+  function watchRows() {
+    const el = onStocksPage() ? document.getElementById('stockmarketroot') : null;
+    if (el === observedRoot) return;
+    if (rowObserver) { try { rowObserver.disconnect(); } catch (e) { /* ignore */ } rowObserver = null; }
+    observedRoot = el;
+    if (el && typeof MutationObserver === 'function') {
+      rowObserver = new MutationObserver(queueRowSync);
+      rowObserver.observe(el, { childList: true, subtree: true });
+    }
+    queueRowSync();
+  }
+
+  function render() {
+    if (countEl) {
+      countEl.textContent = String(state.sellCount);
+      if (state.sellCount > 0) countEl.removeAttribute('data-zero'); else countEl.setAttribute('data-zero', '');
+    }
+    renderPanel(false);
+    syncRows();
+  }
 
   function start() {
     loadCache();

@@ -55,9 +55,9 @@ plays out over days, not minutes.
 - Level: HIGH when `z >= 1`, LOW when `z <= -1`, otherwise MID. Fewer than 20 daily closes in the last 30 days means no signal yet.
 - Sensitivity sets the sell threshold: Aggressive 1.0, Balanced 1.5 (default), Patient 2.0.
 - Benefit blocks: with protection on (default), the shares needed for the increments currently held are never offered for sale. Active stocks need `R * (2^n - 1)` shares for n increments; passive stocks have one block of `R`.
-- Profit is measured per purchase (API transactions), after Torn's 0.1% sell fee, cheapest purchases first. Purchases that would sell at a loss are never included.
+- Profit is measured per purchase (API transactions), after Torn's 0.1% sell fee. Torn sells the newest purchase first (Torn wiki patch note), so Marlin walks purchases newest to oldest and proposes the stretch with the highest total profit. A sale that would lose money overall is never proposed. (Changed during the build: the first draft assumed cheapest first.)
 - Verdicts for a held stock: SELL (at or over the threshold with profitable sellable shares), WATCH (within 0.5 of the threshold), WAIT (below the buy price, or LOW), HOLD (everything else, including block-only holdings).
-- Each stock also shows how often "HIGH at the threshold, lower 7 days later" was true for that stock in its own stored history.
+- Each stock also shows how often "HIGH at the threshold, lower 7 days later" was true for that stock in its own stored history. Tested during the build: this per-stock record does not predict the next signal (58-61% in every bucket), so it is shown as context with a small-sample note and does not change the odds.
 
 ## Data and limits
 
