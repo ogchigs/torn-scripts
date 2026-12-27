@@ -188,6 +188,24 @@ test('Today ranks urgent items first and names buyers oldest-first for deliverie
   assert.ok(plan.items.some(i => /Zed: -6 effectiveness from addiction/.test(i.title)));
 });
 
+test('bug report helpers redact secrets and point at OGChigs mail', () => {
+  const t = load();
+  assert.equal(t.BUG_REPORT_MAIL_URL, 'https://www.torn.com/messages.php#/p=compose&XID=2133812');
+  const key = 'AbCdEfGhIjKlMnOp';
+  const report = t.formatBugReport({
+    script: 'Grassy Knoll Company Desk',
+    version: '4.7.1',
+    url: 'https://www.torn.com/companies.php?key=' + key,
+    key_configured: true,
+    state: { tab: 'Today' },
+  }, [key]);
+  assert.match(report, /\[BUG REPORT\] Grassy Knoll Company Desk v4\.7\.1/);
+  assert.equal(report.includes(key), false);
+  const ring = t.createBugRing();
+  for (let i = 0; i < 28; i++) ring.push({ message: 'e' + i });
+  assert.equal(ring.size(), 25);
+});
+
 test('diagnostics never include names, IDs or money', () => {
   const t = candle();
   const m = { c: { name: 'Secret Shop', rating: 5, director: 777, employees_hired: 1, daily_income: 123456, weekly_income: 999999 },

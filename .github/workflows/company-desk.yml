@@ -6,6 +6,7 @@ on:
     paths:
       - 'gk-company-desk.user.js'
       - 'company-desk/**'
+      - 'tests/bug-report.test.mjs'
       - '.github/workflows/company-desk.yml'
 
 permissions:
@@ -22,4 +23,6 @@ jobs:
           node-version: 22
       - name: Unit and Torn PDA compatibility tests
         working-directory: company-desk
-        run: npm test
+        run: |
+          npm test
+          node --test ../tests/bug-report.test.mjs

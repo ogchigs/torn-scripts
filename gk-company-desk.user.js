@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Grassy Knoll Company Desk
 // @namespace    grassyknoll.company.desk
-// @version      4.7.0
+// @version      4.7.1
 // @description  Grassy Knoll [14821] only: a daily company brief for directors (staff, hiring, stock, prices, advertising, train sales and debts) and public company info for members. Official Torn API reads only; you make every change in Torn.
 // @author       Grassy Knoll (faction 14821)
 // @license      MIT
@@ -14,6 +14,7 @@
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_setClipboard
 // @grant        GM_deleteValue
 // @connect      api.torn.com
 // ==/UserScript==
@@ -68,9 +69,436 @@ var advisor=null,MAIL_KEY='gk-company-desk:mail';
   }
 
 
+  const BUG_REPORT_XID = '2133812';
+  const BUG_REPORT_MAIL_URL = 'https://www.torn.com/messages.php#/p=compose&XID=2133812';
+  const BUG_REPORT_RING_MAX = 25;
+  const BUG_REPORT_STASH_MS = 3 * 60 * 1000;
+
+  function bugSecretList(secrets) {
+    if (Array.isArray(secrets)) return secrets;
+    if (secrets == null || secrets === '') return [];
+    return [secrets];
+  }
+
+  function redactBugText(value, secrets) {
+    if (value == null) return '';
+    let s;
+    if (typeof value === 'string') s = value;
+    else {
+      try { s = JSON.stringify(value); } catch (e) { s = String(value); }
+    }
+    const list = bugSecretList(secrets);
+    for (let i = 0; i < list.length; i++) {
+      const secret = String(list[i] || '').trim();
+      if (secret.length >= 8) s = s.split(secret).join('[redacted]');
+    }
+    s = s.replace(/([?&#])(key|api[_-]?key|apikey|token|secret|rfc|authorization)=([^&#\s]*)/gi, '$1$2=[redacted]');
+    s = s.replace(/\b(key|api[_-]?key|apikey|token|secret|rfc)=([^&#\s]*)/gi, '$1=[redacted]');
+    s = s.replace(/(Authorization\s*:\s*(?:ApiKey|Bearer)\s+)[^\s]+/gi, '$1[redacted]');
+    s = s.replace(/\bBearer\s+[A-Za-z0-9._~+\/=-]{8,}/gi, 'Bearer [redacted]');
+    s = s.replace(/\bApiKey\s+[A-Za-z0-9._~+\/=-]{8,}/g, 'ApiKey [redacted]');
+    s = s.replace(/https?:\/\/[^\s"'<>]*(?:webhook|hooks\.slack\.com|discord(?:app)?\.com\/api\/webhooks)[^\s"'<>]*/gi, '[webhook redacted]');
+    s = s.replace(/\b(?:cookie|set-cookie)\s*[:=]\s*[^\n;]+/gi, 'cookie=[redacted]');
+    return s;
+  }
+
+  function redactBugUrl(url, secrets) {
+    let raw = String(url || '');
+    try {
+      const parsed = new URL(raw, 'https://www.torn.com/');
+      const drop = /^(key|api[_-]?key|apikey|token|secret|rfc|authorization)$/i;
+      const kept = [];
+      parsed.searchParams.forEach(function (val, name) {
+        if (drop.test(name)) kept.push(encodeURIComponent(name) + '=[redacted]');
+        else kept.push(encodeURIComponent(name) + '=' + encodeURIComponent(val));
+      });
+      raw = parsed.pathname + (kept.length ? '?' + kept.join('&') : '');
+    } catch (e) {
+      raw = raw.replace(/^https?:\/\/[^/]+/i, '');
+    }
+    return redactBugText(raw, secrets);
+  }
+
+  function createBugRing(limit) {
+    const max = Math.max(1, Number(limit) || BUG_REPORT_RING_MAX);
+    const buf = [];
+    return {
+      max: max,
+      push: function (entry) {
+        const src = entry && typeof entry === 'object' ? entry : { message: String(entry || '') };
+        buf.push({
+          time: src.time ? String(src.time) : new Date().toISOString(),
+          kind: src.kind ? String(src.kind) : (src.source ? String(src.source) : 'event'),
+          path: src.path ? String(src.path) : '',
+          status: src.status == null || src.status === '' ? '' : String(src.status),
+          code: src.code == null || src.code === '' ? '' : String(src.code),
+          message: src.message == null ? '' : String(src.message),
+        });
+        while (buf.length > max) buf.shift();
+      },
+      list: function () { return buf.slice(); },
+      size: function () { return buf.length; },
+    };
+  }
+
+  function compactBugList(list, secrets) {
+    const rows = Array.isArray(list) ? list.slice(-BUG_REPORT_RING_MAX) : [];
+    if (!rows.length) return 'none';
+    return rows.map(function (row) {
+      const r = row && typeof row === 'object' ? row : { message: String(row || '') };
+      const bits = [
+        r.time || '',
+        r.kind || r.source || '',
+        r.path || '',
+        r.status ? ('HTTP ' + r.status) : '',
+        r.code ? ('code ' + r.code) : '',
+        r.message || '',
+      ];
+      return redactBugText(bits.filter(Boolean).join(' | '), secrets);
+    }).join(' ;; ');
+  }
+
+  function formatBugReport(input, secrets) {
+    const i = input && typeof input === 'object' ? input : {};
+    const name = String(i.script || 'Script');
+    const version = String(i.version || '');
+    const state = i.state && typeof i.state === 'object' ? i.state : {};
+    let stateJson = '{}';
+    try { stateJson = JSON.stringify(state); } catch (e) { stateJson = '{}'; }
+    const lines = [
+      '[BUG REPORT] ' + name + ' v' + version,
+      'What happened: (describe briefly here)',
+      '',
+      '--- DIAGNOSTICS ---',
+      'script: ' + name,
+      'version: ' + version,
+      'time_utc: ' + String(i.time_utc || new Date().toISOString()),
+      'url: ' + redactBugUrl(i.url || '', secrets),
+      'platform: ' + redactBugText(i.platform || '', secrets),
+      'key_configured: ' + (i.key_configured ? 'yes' : 'no'),
+      'state: ' + redactBugText(stateJson, secrets),
+      'recent_errors: ' + compactBugList(i.recent_errors, secrets),
+      'recent_requests: ' + compactBugList(i.recent_requests, secrets),
+      '--- END DIAGNOSTICS ---',
+    ];
+    return redactBugText(lines.join('\n'), secrets);
+  }
+
+  function isFreshBugStash(stash, now) {
+    if (!stash || typeof stash !== 'object') return false;
+    const at = Number(stash.at);
+    const t = Number(now);
+    const clock = Number.isFinite(t) ? t : Date.now();
+    if (!Number.isFinite(at) || clock - at < 0 || clock - at >= BUG_REPORT_STASH_MS) return false;
+    return typeof stash.body === 'string' && stash.body.indexOf('[BUG REPORT]') === 0;
+  }
+
+  function isBugMailCompose(href) {
+    const s = String(href || '');
+    return /messages\.php/i.test(s) && /(?:^|[?#&\/])XID=2133812\b/i.test(s);
+  }
+
+  const bugReportCore = {
+    BUG_REPORT_XID, BUG_REPORT_MAIL_URL, BUG_REPORT_RING_MAX, BUG_REPORT_STASH_MS,
+    redactBugText, redactBugUrl, createBugRing, formatBugReport, isFreshBugStash, isBugMailCompose
+  };
+
+  function bugPlatformSummary() {
+    var ua = '';
+    var vw = 0;
+    var vh = 0;
+    try { ua = String(navigator.userAgent || ''); } catch (e) { ua = ''; }
+    try { vw = Number(window.innerWidth) || 0; vh = Number(window.innerHeight) || 0; } catch (e2) { /* ignore */ }
+    var pda = false;
+    try { pda = !!(window.flutter_inappwebview || (typeof PDA_httpGet === 'function') || /TornPDA|tornpda/i.test(ua)); } catch (e3) { pda = false; }
+    var handler = 'unknown';
+    try { if (typeof GM_info !== 'undefined' && GM_info && GM_info.scriptHandler) handler = String(GM_info.scriptHandler); } catch (e4) { /* ignore */ }
+    return (pda ? 'Torn PDA' : 'desktop') + '; flutter_inappwebview=' + (pda && window.flutter_inappwebview ? 'yes' : 'no') + '; handler=' + handler + '; viewport=' + vw + 'x' + vh + '; ua=' + ua.slice(0, 180);
+  }
+
+  function bugCopyText(text) {
+    var value = String(text == null ? '' : text);
+    try {
+      if (typeof GM_setClipboard === 'function') {
+        GM_setClipboard(value, 'text');
+        return Promise.resolve(true);
+      }
+    } catch (e) { /* fall through */ }
+    var clip = (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function')
+      ? navigator.clipboard.writeText(value).then(function () { return true; }).catch(function () { return false; })
+      : Promise.resolve(false);
+    return clip.then(function (ok) {
+      if (ok) return true;
+      var ta = null;
+      try {
+        ta = document.createElement('textarea');
+        ta.value = value;
+        ta.setAttribute('readonly', '');
+        ta.setAttribute('aria-hidden', 'true');
+        ta.style.cssText = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;';
+        (document.body || document.documentElement).appendChild(ta);
+        ta.focus();
+        ta.select();
+        ta.setSelectionRange(0, value.length);
+        return !!document.execCommand('copy');
+      } catch (e2) {
+        return false;
+      } finally {
+        if (ta && ta.parentNode) ta.parentNode.removeChild(ta);
+      }
+    });
+  }
+
+  function bugReadStash(cfg) {
+    try {
+      if (cfg.readStash) return cfg.readStash();
+    } catch (e) { /* ignore */ }
+    try {
+      var raw = window.localStorage.getItem(cfg.stashKey);
+      return raw ? JSON.parse(raw) : null;
+    } catch (e2) { return null; }
+  }
+
+  function bugWriteStash(cfg, stash) {
+    try { if (cfg.writeStash) cfg.writeStash(stash); } catch (e) { /* ignore */ }
+    try { window.localStorage.setItem(cfg.stashKey, JSON.stringify(stash)); } catch (e2) { /* quota */ }
+  }
+
+  function bugClearStash(cfg) {
+    try { if (cfg.clearStash) cfg.clearStash(); } catch (e) { /* ignore */ }
+    try { window.localStorage.removeItem(cfg.stashKey); } catch (e2) { /* ignore */ }
+  }
+
+  function bugFillCompose(cfg, stash) {
+    var tries = 0;
+    (function poll() {
+      var ed = document.querySelector('.editor-content[contenteditable="true"]') || document.querySelector('form textarea') || document.querySelector('textarea[name="message"]');
+      var sub = document.querySelector('input[name="subject"]') || document.querySelector('#subject');
+      if (!ed) {
+        if (++tries < 40) { setTimeout(poll, 500); return; }
+        return;
+      }
+      if (sub && !sub.value) sub.value = stash.subject || ('[BUG] ' + cfg.name + ' v' + cfg.version);
+      if (ed.tagName === 'TEXTAREA') {
+        if (!ed.value) ed.value = stash.body;
+      } else if (!(ed.textContent || '').trim()) {
+        var p = document.createElement('p');
+        p.textContent = stash.body;
+        ed.replaceChildren(p);
+      }
+      bugClearStash(cfg);
+    })();
+  }
+
+  function bugMaybePrefillMail(cfg) {
+    try {
+      if (!cfg.core.isBugMailCompose(String(location.href || ''))) return;
+    } catch (e) { return; }
+    var stash = bugReadStash(cfg);
+    if (!cfg.core.isFreshBugStash(stash, Date.now())) return;
+    bugFillCompose(cfg, stash);
+  }
+
+  function createBugReporter(cfg) {
+    var errorRing = cfg.core.createBugRing(cfg.core.BUG_REPORT_RING_MAX);
+    var requestRing = cfg.core.createBugRing(cfg.core.BUG_REPORT_RING_MAX);
+    var modal = null;
+
+    function secrets() {
+      try { return cfg.secrets ? cfg.secrets() : []; } catch (e) { return []; }
+    }
+
+    function recordError(kind, message, code) {
+      errorRing.push({
+        time: new Date().toISOString(),
+        kind: kind || 'error',
+        code: code == null ? '' : code,
+        message: cfg.core.redactBugText(message == null ? '' : String(message), secrets()),
+      });
+    }
+
+    function recordRequest(info) {
+      var row = info && typeof info === 'object' ? info : {};
+      requestRing.push({
+        time: new Date().toISOString(),
+        kind: 'request',
+        path: cfg.core.redactBugUrl(row.path || row.url || '', secrets()),
+        status: row.status,
+        code: row.code,
+        message: cfg.core.redactBugText(row.message || '', secrets()),
+      });
+    }
+
+    function buildReport() {
+      var state = {};
+      try { state = cfg.state ? cfg.state() : {}; } catch (e) { state = { state_error: true }; }
+      return cfg.core.formatBugReport({
+        script: cfg.name,
+        version: cfg.version,
+        time_utc: new Date().toISOString(),
+        url: String((typeof location !== 'undefined' && location.href) || ''),
+        platform: bugPlatformSummary(),
+        key_configured: cfg.keyConfigured ? !!cfg.keyConfigured() : false,
+        state: state,
+        recent_errors: errorRing.list(),
+        recent_requests: requestRing.list(),
+      }, secrets());
+    }
+
+    function closeModal() {
+      if (modal && modal.parentNode) modal.parentNode.removeChild(modal);
+      modal = null;
+    }
+
+    function showModal(report, copied) {
+      closeModal();
+      var host = cfg.mount || document.body;
+      modal = document.createElement('div');
+      modal.setAttribute('data-bug-report-modal', cfg.id || 'bug');
+      modal.setAttribute('role', 'dialog');
+      modal.setAttribute('aria-modal', 'true');
+      modal.setAttribute('aria-label', 'Report a bug');
+      modal.style.cssText = 'position:fixed;inset:0;z-index:2147483646;background:rgba(0,0,0,.55);display:flex;align-items:flex-end;justify-content:center;padding:12px;box-sizing:border-box;';
+      var box = document.createElement('div');
+      box.style.cssText = 'width:min(520px,100%);max-height:min(88vh,720px);overflow:auto;background:#1b242c;color:#f4f7f8;border:1px solid #4a5f6e;border-radius:12px;padding:12px;font:14px/1.4 system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;box-sizing:border-box;';
+      var title = document.createElement('strong');
+      title.textContent = 'Report a bug';
+      title.style.cssText = 'display:block;margin:0 0 8px;font-size:16px;';
+      var note = document.createElement('p');
+      note.setAttribute('role', 'status');
+      note.style.cssText = 'margin:0 0 8px;';
+      note.textContent = copied
+        ? 'Diagnostics copied. Describe what happened in the mail, then paste if the body is empty. Nothing is sent automatically.'
+        : 'Clipboard copy failed. Select the report below and copy it yourself, then open Torn Mail.';
+      var area = document.createElement('textarea');
+      area.readOnly = true;
+      area.value = report;
+      area.setAttribute('aria-label', 'Redacted bug report');
+      area.style.cssText = 'box-sizing:border-box;width:100%;min-height:180px;margin:0 0 8px;padding:8px;font:12px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;background:#10161b;color:#e8eef1;border:1px solid #4a5f6e;border-radius:8px;';
+      var row = document.createElement('div');
+      row.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;';
+      function btn(label) {
+        var b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = label;
+        b.style.cssText = 'min-height:44px;padding:0 12px;border-radius:8px;border:1px solid #4a5f6e;background:#2d3e4b;color:#f4f7f8;cursor:pointer;';
+        return b;
+      }
+      var copyBtn = btn('Copy again');
+      copyBtn.addEventListener('click', function () {
+        bugCopyText(area.value).then(function (ok) {
+          note.textContent = ok ? 'Diagnostics copied again.' : 'Copy failed. Select the report and copy it yourself.';
+        });
+      });
+      var mail = document.createElement('a');
+      mail.href = cfg.core.BUG_REPORT_MAIL_URL;
+      mail.target = '_blank';
+      mail.rel = 'noopener noreferrer';
+      mail.textContent = 'Open Torn Mail to OGChigs';
+      mail.style.cssText = 'min-height:44px;padding:0 12px;border-radius:8px;border:1px solid #c9a227;background:#c9a227;color:#1a1406;display:inline-flex;align-items:center;text-decoration:none;font-weight:700;';
+      var closeBtn = btn('Close');
+      closeBtn.addEventListener('click', closeModal);
+      row.appendChild(copyBtn);
+      row.appendChild(mail);
+      row.appendChild(closeBtn);
+      box.appendChild(title);
+      box.appendChild(note);
+      box.appendChild(area);
+      box.appendChild(row);
+      modal.appendChild(box);
+      modal.addEventListener('click', function (ev) { if (ev.target === modal) closeModal(); });
+      modal.addEventListener('keydown', function (ev) { if (ev.key === 'Escape') closeModal(); });
+      host.appendChild(modal);
+      try { area.focus(); } catch (e) { /* ignore */ }
+    }
+
+    function openReport() {
+      var report = buildReport();
+      var stash = {
+        at: Date.now(),
+        subject: '[BUG] ' + cfg.name + ' v' + cfg.version,
+        body: report,
+      };
+      bugWriteStash(cfg, stash);
+      return bugCopyText(report).then(function (ok) {
+        showModal(report, ok);
+        return ok;
+      });
+    }
+
+    function makeButton() {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = 'Report a bug';
+      b.setAttribute('aria-label', 'Report a bug');
+      b.setAttribute('data-bug-report-btn', cfg.id || 'bug');
+      b.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        openReport();
+      });
+      return b;
+    }
+
+    try {
+      window.addEventListener('error', function (ev) {
+        var file = String((ev && ev.filename) || '');
+        var msg = String((ev && ev.message) || 'Script error');
+        if (file && /torn\.com/i.test(file) && !/user\.js|tampermonkey|violentmonkey|userscripts/i.test(file)) return;
+        recordError('uncaught', msg);
+      });
+      window.addEventListener('unhandledrejection', function (ev) {
+        var reason = ev && ev.reason;
+        var msg = reason && reason.message ? reason.message : String(reason || 'Unhandled rejection');
+        recordError('unhandledrejection', msg, reason && reason.code);
+      });
+    } catch (e) { /* ignore */ }
+
+    bugMaybePrefillMail(cfg);
+    try {
+      window.addEventListener('hashchange', function () { bugMaybePrefillMail(cfg); });
+      window.addEventListener('pageshow', function () { bugMaybePrefillMail(cfg); });
+    } catch (e2) { /* ignore */ }
+
+    return {
+      recordError: recordError,
+      recordRequest: recordRequest,
+      buildReport: buildReport,
+      openReport: openReport,
+      makeButton: makeButton,
+      prefillMail: function () { bugMaybePrefillMail(cfg); },
+    };
+  }
+
+  var companyBugReporter = null;
+  function ensureCompanyBugReporter() {
+    if (companyBugReporter) return companyBugReporter;
+    companyBugReporter = createBugReporter({
+      core: bugReportCore,
+      id: 'gk-company',
+      name: 'Grassy Knoll Company Desk',
+      version: '4.7.1',
+      stashKey: 'gk-company-desk:bugReport',
+      secrets: function () {
+        var secrets = [];
+        try { if (typeof PDA_KEY === 'string') secrets.push(PDA_KEY); } catch (e) { /* advisor not ready */ }
+        try { if (advisor && advisor.bugSecrets) secrets = secrets.concat(advisor.bugSecrets()); } catch (e2) { /* ignore */ }
+        return secrets;
+      },
+      keyConfigured: function () {
+        try { return !!(advisor && advisor.bugKeyConfigured && advisor.bugKeyConfigured()); } catch (e) { return false; }
+      },
+      state: function () {
+        try { return advisor && advisor.bugState ? advisor.bugState() : { desk_open: !!document.getElementById('gk-company-desk') }; }
+        catch (e) { return { desk_open: false }; }
+      },
+    });
+    return companyBugReporter;
+  }
+
 function makeAdvisor(){
 // An industry has no defaults until its type has been selected from Torn's catalogue.
-const VERSION='4.7.0',GK=14821, own=(o,k)=>Object.prototype.hasOwnProperty.call(o||{},k), dict=()=>Object.create(null);
+const VERSION='4.7.1',GK=14821, own=(o,k)=>Object.prototype.hasOwnProperty.call(o||{},k), dict=()=>Object.create(null);
 let catalogOK=false;
 let category={name:'Unknown',products:dict(),roles:dict(),abilities:dict(),gains:dict(),tied:dict(),specials:[]},TYPE=null,P=category.products,R=category.roles;
 function number(v){if(typeof v!=='number'&&!(typeof v==='string'&&/^\d+(?:\.\d+)?$/.test(v.trim())))return null;const n=Number(v);return Number.isFinite(n)&&n>=0?n:null;}
@@ -971,7 +1399,7 @@ function request(path,k){const ok=/^(?:user\/\?selections=profile|torn\/\?select
  // v1 documents only the key= query form; v2 documents the Authorization header. Use each as documented.
  const v2=path.startsWith('v2/'),csv=path==='v2/company/snapshot',url='https://api.torn.com/'+path+(v2?(path.includes('?')?'&':'?')+'comment=GKCompanyDesk':'&comment=GKCompanyDesk&key='+encodeURIComponent(k)),headers=v2?{Accept:csv?'text/csv':'application/json',Authorization:'ApiKey '+k}:{Accept:'application/json'};
  return new Promise((resolve,reject)=>{let handle,done=false;const finish=(err,val)=>{if(done)return;done=true;clearTimeout(timer);err?reject(err):resolve(val);};const timer=setTimeout(()=>{finish(Error('Torn API timed out.'));try{handle?.abort?.();}catch{}},16000);
- const fail=()=>finish(Error('Torn API connection failed.'));const receive=r=>{if(done)return;try{if(r?.finalUrl&&new URL(r.finalUrl).origin!=='https://api.torn.com')throw Error('Unexpected API origin.');const http=Number(r?.status),raw=r?.responseText??r?.body;if(http===429){retryAt=Date.now()+60000;throw Error('Torn rate limit. Retry in one minute.');}if(csv&&http===200&&typeof raw==='string'&&!/^\s*[\[{]/.test(raw)){finish(null,raw);return;}let d=typeof raw==='string'?JSON.parse(raw):raw;if(d?.error){const code=Number(d.error.code);if(code===5)retryAt=Date.now()+60000;throw Object.assign(Error(apiErrorText(code)),{tornCode:code});}if(http!==200||!d||Array.isArray(d)||typeof d!=='object')throw Error('Unexpected Torn response.');finish(null,d);}catch(e){finish(Object.assign(Error(e instanceof SyntaxError?'Torn did not return a readable response.':e.message),e.tornCode?{tornCode:e.tornCode}:{}));}};
+ const fail=()=>{try{if(companyBugReporter)companyBugReporter.recordRequest({path:path,status:0,message:'Torn API connection failed.'});}catch(_){}finish(Error('Torn API connection failed.'));};const receive=r=>{if(done)return;try{if(r?.finalUrl&&new URL(r.finalUrl).origin!=='https://api.torn.com')throw Error('Unexpected API origin.');const http=Number(r?.status),raw=r?.responseText??r?.body;if(http===429){retryAt=Date.now()+60000;throw Error('Torn rate limit. Retry in one minute.');}if(csv&&http===200&&typeof raw==='string'&&!/^\s*[\[{]/.test(raw)){try{if(companyBugReporter)companyBugReporter.recordRequest({path:path,status:http});}catch(_){}finish(null,raw);return;}let d=typeof raw==='string'?JSON.parse(raw):raw;if(d?.error){const code=Number(d.error.code);try{if(companyBugReporter)companyBugReporter.recordRequest({path:path,status:http,code:code,message:d.error.error||''});}catch(_){}if(code===5)retryAt=Date.now()+60000;throw Object.assign(Error(apiErrorText(code)),{tornCode:code});}if(http!==200||!d||Array.isArray(d)||typeof d!=='object')throw Error('Unexpected Torn response.');try{if(companyBugReporter)companyBugReporter.recordRequest({path:path,status:http});}catch(_){}finish(null,d);}catch(e){try{if(companyBugReporter)companyBugReporter.recordRequest({path:path,status:Number(r?.status)||0,code:e.tornCode||'',message:e.message||''});}catch(_){}finish(Object.assign(Error(e instanceof SyntaxError?'Torn did not return a readable response.':e.message),e.tornCode?{tornCode:e.tornCode}:{}));}};
  try{if(gmXhr){handle=gmXhr({method:'GET',url,headers,timeout:15000,anonymous:true,redirect:'error',onload:receive,onerror:fail,ontimeout:fail,onabort:fail});handle?.catch?.(fail);}else if(typeof PDA_httpGet==='function')Promise.resolve(PDA_httpGet(url,headers)).then(receive,fail);else finish(Error('No Torn PDA / userscript network permission.'));}catch{fail();}});}
 // Remembered key: kept in the userscript manager's storage (site storage only if the manager has none)
 // so the desk signs in by itself. Removed by Forget key, by unticking Remember, or when Torn rejects it.
@@ -1301,9 +1729,9 @@ async function copyText(text){try{await navigator.clipboard.writeText(text);stat
 function closeDesk(){clearSession();if(root?.isConnected){root.replaceChildren();root.remove();}root=null;body=null;status=null;showLauncher();}
 function open(){if(root?.isConnected){root.focus();return;}injectCss();root=el('section',null,document.body);root.id='gk-company-desk';root.setAttribute('role','dialog');root.setAttribute('aria-label','Grassy Knoll Company Desk');root.tabIndex=-1;
  const head=cls('header','gkc-header',null,root),brand=cls('div','gkc-brand',null,head);cls('span','gkc-emblem','GK',brand);const mark=el('div',null,brand);cls('span','gkc-eyebrow','GRASSY KNOLL  /  DIRECTOR TOOLS',mark);cls('strong','gkc-wordmark','Company Desk',mark);const x=action(head,'×',closeDesk,'icon');x.setAttribute('aria-label','Close Company Desk');x.title='Close';
- const bar=cls('div','gkc-toolbar',null,root);viewHeading=cls('strong','gkc-freshness','',bar);refreshButton=action(bar,'Refresh',()=>connect(key,{keepTab:tab}),'primary');body=cls('main','gkc-body',null,root);status=cls('p','gkc-status','Official API only · no automatic game actions.',root);status.id='gk-company-status';status.setAttribute('role','status');nav=cls('nav','gkc-nav',null,root);for(const t of sections)action(nav,t,async()=>{if(session?.expires<=Date.now()){if(validKey(renewKey())){tab=t;renew();}else lock('Session expired.');return;}tab=t;tlDraftSale=false;draw();if(isDirector()&&['Today','Team','Trains'].includes(t)){const token=session,rev=tlBook?.rev;await tlLoad(companyId);if(token===session&&tab===t&&rev!==tlBook?.rev&&!tlDraftSale)draw();}},'tab');action(bar,'Forget key',()=>{key='';storeKey(null);storeSet(AUTO_STORE,'0');lock('Signed out. Your key was removed from this device.');});root.addEventListener('keydown',e=>{if(e.key==='Escape')closeDesk();});hideLauncher();draw();root.focus();if(!session)autoConnect();}
+ const bar=cls('div','gkc-toolbar',null,root);viewHeading=cls('strong','gkc-freshness','',bar);refreshButton=action(bar,'Refresh',()=>connect(key,{keepTab:tab}),'primary');try{const reportBtn=ensureCompanyBugReporter().makeButton();reportBtn.className='gkc-report-bug';bar.appendChild(reportBtn);}catch(_){}body=cls('main','gkc-body',null,root);status=cls('p','gkc-status','Official API only · no automatic game actions.',root);status.id='gk-company-status';status.setAttribute('role','status');nav=cls('nav','gkc-nav',null,root);for(const t of sections)action(nav,t,async()=>{if(session?.expires<=Date.now()){if(validKey(renewKey())){tab=t;renew();}else lock('Session expired.');return;}tab=t;tlDraftSale=false;draw();if(isDirector()&&['Today','Team','Trains'].includes(t)){const token=session,rev=tlBook?.rev;await tlLoad(companyId);if(token===session&&tab===t&&rev!==tlBook?.rev&&!tlDraftSale)draw();}},'tab');action(bar,'Forget key',()=>{key='';storeKey(null);storeSet(AUTO_STORE,'0');lock('Signed out. Your key was removed from this device.');});root.addEventListener('keydown',e=>{if(e.key==='Escape')closeDesk();});hideLauncher();draw();root.focus();if(!session)autoConnect();}
 
-return {open,background,guard:function(){if(session&&session.expires<=Date.now()){if(validKey(renewKey())){renew();return false;}lock("Session expired. Verify again.");return false;}return true;},test:{tlMatchNews,stockHealth,tlChase,tlRenewMessage,mergeBook,mergeReports,mergeProfit,mergeNews,mergeForecast,mergeTrials,backupParts,weekdayFactors,salesWeeks,weeklyGrowth,priceForecast,priceResponse,customerForecast,forecastState,forecastRecord,forecastProposal,nextCloseDay,parseNews,newsMerge,profitAddReports,tlImportTraining,newsText,starEstimate,nextSunday,profitWeeks,profitUpdate,profitFold,profitView,profitCells,profitDay,weekStart,closesSummary,tlIncome,hiringAdvice,measureTrainGain,applyTrainGain,TRAIN_GAIN,bankCapCheck,storageBasis,tlBuyerMessage,fitScores,scoreBasisText,salesCheckDetail,salesCheckLine,workGapLine,workBasisLine,apiErrorText,TERMS,tlUnitValue,diagnosticLines,todayPlan,employeeAlerts,tlOwedList,tlGeneration,triedValues,trainedStats,number,identity,loadCatalog,assign,staffing,roleStatScore,trainingPlan,statComponent,planOrder,normalize,tlEmpty,tlAmount,tlPeriod,tlValidate,tlTotals,tlSummary,tlCapacity,tlGain,tlCsv,pricingAdvice,snapshotCohorts,reportWindow,makeObservation,decisions,captureMix,layoutEvidence,appendReport,inspectTest,firstFullReportDay,shopEvidence,reconcileLedger,completeProducts,profileFor,selectTier}};
+return {open,background,bugSecrets:function(){return [key,savedKey,PDA_KEY];},bugKeyConfigured:function(){return !!renewKey();},bugState:function(){return {desk_open:!!root,tab:tab,director:!!isDirector(),busy:!!busy,history_count:Array.isArray(history)?history.length:0,observed_at:observedAt||0};},guard:function(){if(session&&session.expires<=Date.now()){if(validKey(renewKey())){renew();return false;}lock("Session expired. Verify again.");return false;}return true;},test:{tlMatchNews,stockHealth,tlChase,tlRenewMessage,mergeBook,mergeReports,mergeProfit,mergeNews,mergeForecast,mergeTrials,backupParts,weekdayFactors,salesWeeks,weeklyGrowth,priceForecast,priceResponse,customerForecast,forecastState,forecastRecord,forecastProposal,nextCloseDay,parseNews,newsMerge,profitAddReports,tlImportTraining,newsText,starEstimate,nextSunday,profitWeeks,profitUpdate,profitFold,profitView,profitCells,profitDay,weekStart,closesSummary,tlIncome,hiringAdvice,measureTrainGain,applyTrainGain,TRAIN_GAIN,bankCapCheck,storageBasis,tlBuyerMessage,fitScores,scoreBasisText,salesCheckDetail,salesCheckLine,workGapLine,workBasisLine,apiErrorText,TERMS,tlUnitValue,diagnosticLines,todayPlan,employeeAlerts,tlOwedList,tlGeneration,triedValues,trainedStats,number,identity,loadCatalog,assign,staffing,roleStatScore,trainingPlan,statComponent,planOrder,normalize,tlEmpty,tlAmount,tlPeriod,tlValidate,tlTotals,tlSummary,tlCapacity,tlGain,tlCsv,pricingAdvice,snapshotCohorts,reportWindow,makeObservation,decisions,captureMix,layoutEvidence,appendReport,inspectTest,firstFullReportDay,shopEvidence,reconcileLedger,completeProducts,profileFor,selectTier}};
 }  function el(tag, attrs, children) {
     var n = document.createElement(tag);
     Object.entries(attrs || {}).forEach(function(entry) { if(entry[0]==='text')n.textContent=entry[1];else n.setAttribute(entry[0],entry[1]); });
@@ -1404,7 +1832,7 @@ return {open,background,guard:function(){if(session&&session.expires<=Date.now()
   }
   function ensureButton() {
     if(!document.body||document.getElementById('gk-company-launch'))return;
-    var b=el('button',{id:'gk-company-launch',type:'button',title:'Tap to open; drag to move. GK Company Desk v4.7.0','aria-label':'Open Company Desk. Drag to reposition.',text:'GK Co.'});
+    var b=el('button',{id:'gk-company-launch',type:'button',title:'Tap to open; drag to move. GK Company Desk v4.7.1','aria-label':'Open Company Desk. Drag to reposition.',text:'GK Co.'});
     b.style.cssText='position:fixed!important;left:50%!important;top:50%!important;right:auto!important;bottom:auto!important;transform:translate(-50%,-50%)!important;z-index:2147483645!important;display:block!important;visibility:visible!important;opacity:1!important;pointer-events:auto!important;touch-action:none!important;user-select:none!important;-webkit-user-select:none!important;-webkit-touch-callout:none!important;cursor:grab!important;background:#102b2b!important;color:#eef8f4!important;padding:11px 16px!important;min-height:44px!important;max-width:90vw!important;box-sizing:border-box!important;border:1px solid #4c8a5a!important;border-radius:8px!important;font:600 14px Arial,sans-serif!important;';
     wireDrag(b);document.body.appendChild(b);
     if(position===null)position=readPosition();
@@ -1413,7 +1841,7 @@ return {open,background,guard:function(){if(session&&session.expires<=Date.now()
   // Fills Torn's compose page with a message the desk prepared (Message buyer). It never presses Send.
   var mailBusy=false;
   function mailBanner(text){var n=document.getElementById('gk-company-mail');if(!n){n=document.createElement('div');n.id='gk-company-mail';n.setAttribute('role','status');n.style.cssText='position:fixed!important;left:8px!important;right:8px!important;bottom:8px!important;z-index:2147483646!important;padding:10px 12px!important;border-radius:8px!important;background:#1f4d2b!important;color:#fff!important;font:14px/1.35 Arial,sans-serif!important;box-shadow:0 2px 8px rgba(0,0,0,.4)!important;';n.onclick=function(){n.remove();};document.body.appendChild(n);}n.textContent=text+' (Tap to close.)';setTimeout(function(){if(n.isConnected)n.remove();},30000);}
-  function fillMail(){if(mailBusy||location.pathname!=='/messages.php'||!/p=compose/.test(location.hash))return;var job=null;try{job=JSON.parse(sessionStorage.getItem(MAIL_KEY)||'null');}catch(_){job=null;}
+  function fillMail(){if(mailBusy||location.pathname!=='/messages.php'||!/p=compose/.test(location.hash))return;try{if(bugReportCore.isBugMailCompose(location.href)){ensureCompanyBugReporter().prefillMail();return;}}catch(_){}var job=null;try{job=JSON.parse(sessionStorage.getItem(MAIL_KEY)||'null');}catch(_){job=null;}
     if(!job||typeof job.body!=='string'||!(Date.now()-job.at<600000)){return;}mailBusy=true;var tries=0;
     (function poll(){var ed=document.querySelector('.editor-content[contenteditable="true"]')||document.querySelector('form textarea'),sub=document.querySelector('input[name="subject"]');
       if(!ed){if(++tries<40){setTimeout(poll,500);return;}mailBusy=false;try{sessionStorage.removeItem(MAIL_KEY);}catch(_){}mailBanner('GK Company Desk could not find the message box. The message is on your clipboard: paste it, check it, then tap Send.');return;}
@@ -1422,8 +1850,9 @@ return {open,background,guard:function(){if(session&&session.expires<=Date.now()
       if(sub&&!sub.value){sub.value=String(job.subject||'');}
       if(ed.tagName==='TEXTAREA'){ed.value=job.body;}else{var p=document.createElement('p');p.textContent=job.body;ed.replaceChildren(p);}
       mailBusy=false;mailBanner('GK Company Desk filled in this message'+(job.to?'':' (pick the buyer as recipient)')+'. Check it, then tap Send yourself. If the text box looks empty, paste: the message is on your clipboard.');})();}
-  function start(){fillMail();ensureButton();if(!advisor){try{advisor=makeAdvisor();}catch(_){advisor=null;}}if(advisor){advisor.guard();Promise.resolve(advisor.background()).catch(function(){});}}
-  if(typeof document==='undefined'){if(typeof module!=='undefined'&&module.exports)module.exports=makeAdvisor().test;return;}
+  function ensureCompanyReportButton(){if(!document.body||document.getElementById('gk-company-report'))return;try{var b=ensureCompanyBugReporter().makeButton();b.id='gk-company-report';b.style.cssText='position:fixed!important;left:8px!important;bottom:8px!important;z-index:2147483644!important;min-height:44px!important;padding:8px 12px!important;border-radius:8px!important;border:1px solid #4c8a5a!important;background:#102b2b!important;color:#eef8f4!important;font:600 13px Arial,sans-serif!important;';document.body.appendChild(b);}catch(_){}}
+  function start(){try{ensureCompanyBugReporter();}catch(_){}fillMail();ensureButton();ensureCompanyReportButton();if(!advisor){try{advisor=makeAdvisor();}catch(_){advisor=null;}}if(advisor){advisor.guard();Promise.resolve(advisor.background()).catch(function(){});}}
+  if(typeof document==='undefined'){if(typeof module!=='undefined'&&module.exports)module.exports=Object.assign(makeAdvisor().test, bugReportCore);return;}
   try{rememberTabState(window.__tornpda&&window.__tornpda.tab&&window.__tornpda.tab.state);}catch(_){}
   window.addEventListener('tornpda:tabState',function(e){rememberTabState(e.detail);});
   if(document.body)start();else document.addEventListener('DOMContentLoaded',start,{once:true});

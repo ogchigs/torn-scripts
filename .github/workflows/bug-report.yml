@@ -1,0 +1,38 @@
+name: Bug report tests
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '*.user.js'
+      - 'tests/bug-report.test.mjs'
+      - 'company-desk/tests/**'
+      - '.github/workflows/bug-report.yml'
+  push:
+    branches: [main]
+    paths:
+      - '*.user.js'
+      - 'tests/bug-report.test.mjs'
+      - '.github/workflows/bug-report.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Syntax check every userscript and run bug-report tests
+        run: |
+          node --check mug-desk.user.js
+          node --check poker-hud.user.js
+          node --check twin.user.js
+          node --check gk-company-desk.user.js
+          node --check gk-oc-assistant.user.js
+          node --check gk-war-targets.user.js
+          node --test tests/bug-report.test.mjs

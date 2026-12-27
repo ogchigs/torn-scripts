@@ -6,12 +6,14 @@ on:
     paths:
       - 'mug-desk.user.js'
       - 'tests/mug-desk.test.mjs'
+      - 'tests/bug-report.test.mjs'
       - '.github/workflows/mug-desk.yml'
   push:
     branches: [main]
     paths:
       - 'mug-desk.user.js'
       - 'tests/mug-desk.test.mjs'
+      - 'tests/bug-report.test.mjs'
       - '.github/workflows/mug-desk.yml'
 
 permissions:
@@ -29,4 +31,4 @@ jobs:
       - name: Syntax check and unit tests
         run: |
           node --check mug-desk.user.js
-          node --test tests/mug-desk.test.mjs
+          node --test tests/mug-desk.test.mjs tests/bug-report.test.mjs

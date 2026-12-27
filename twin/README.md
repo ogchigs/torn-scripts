@@ -107,9 +107,13 @@ Angler calls `api.torn.com` for Torn data. It does not click, attack, or submit 
 - Hide Recently Arrested only knows Arrest taps on this device after install. Real attack-page markup was not available to verify, so detection looks for a short **Arrest** label on the tapped control and ignores result text such as Arrested.
 - Graffiti and Search for Cash cannot be counted from Public data. The skill inference can miss a mixed record, and it can undervalue a high-reputation graffiti player. Crimes 1.0 records do not separate these crimes, so the Crimes 1.0 prior is unchanged.
 
-## Feedback and Copy Diagnostics
+## Report a bug and Copy Diagnostics
 
-**Feedback** copies a JSON diagnostics snapshot (version, page, viewport, settings, list counts, scan state, and the last 10 sanitized errors) to the clipboard, flashes **Diag copied!** for about 2 seconds, and opens Torn mail compose to `OGChigs [2133812]` at `https://www.torn.com/messages.php#/p=compose&XID=2133812` in a new tab. Paste the snapshot into the mail, add your note, and send it yourself. **Copy Diag** copies the same snapshot without opening mail. The snapshot stays hidden: there is no diagnostics text box. `hasApiKey` is a boolean only. The key value, `key=` query parameters, and `Authorization: ApiKey` tokens are stripped before copy.
+**Report a bug** copies a redacted plain-text diagnostics report, shows that report in a dialog, and offers **Open Torn Mail to OGChigs** at `https://www.torn.com/messages.php#/p=compose&XID=2133812`. If Torn Mail compose to that ID opens within 3 minutes, Angler fills the subject and body. You describe what happened and send the mail yourself. **Copy Diag** still copies the older JSON snapshot without opening mail. `hasApiKey` / `key_configured` are booleans only. The key value, `key=` query parameters, tokens, cookies, and webhook URLs are stripped before copy.
+
+## 1.9.2 changes
+
+- **Report a bug** replaces the old Feedback link. It copies redacted diagnostics, shows the report, and can prefill Torn Mail to OGChigs [2133812].
 
 ## 1.9.1 changes
 

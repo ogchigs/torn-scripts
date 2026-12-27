@@ -6,6 +6,7 @@ on:
     paths:
       - 'twin.user.js'
       - 'twin/**'
+      - 'tests/bug-report.test.mjs'
       - '.github/workflows/twin.yml'
 
 permissions:
@@ -24,3 +25,4 @@ jobs:
         run: |
           node --check twin.user.js
           node twin/test-model.mjs
+          node --test tests/bug-report.test.mjs
