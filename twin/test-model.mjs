@@ -306,8 +306,8 @@ test('Slider scale includes $500k, $750k, $1M, $2M and labels read correctly', (
 
 
 // ---------- TWIN v1.2.0 ----------
-test('Angler version is 1.9.2', () => {
-  assert.equal(Core.VERSION, '1.9.2');
+test('Angler version is 1.9.3', () => {
+  assert.equal(Core.VERSION, '1.9.3');
 });
 test('mergeSettings defaults autoScan on and keeps an explicit off', () => {
   assert.equal(Core.mergeSettings(null).autoScan, true);
@@ -1060,13 +1060,13 @@ test('Turning Auto-scan off stops an auto-started scan and starts nothing new', 
 
 // ---------- TWIN v1.6.0: Feedback mail & Copy Diagnostics ----------
 test('Feedback opens Torn mail compose to OGChigs [2133812]', () => {
-  assert.equal(Core.VERSION, '1.9.2');
+  assert.equal(Core.VERSION, '1.9.3');
   assert.equal(Core.FEEDBACK_XID, '2133812');
   assert.equal(Core.FEEDBACK_URL, 'https://www.torn.com/messages.php#/p=compose&XID=2133812');
   assert.equal(Core.BUG_REPORT_MAIL_URL, 'https://www.torn.com/messages.php#/p=compose&XID=2133812');
 
   const src = fs.readFileSync(new URL('../twin.user.js', import.meta.url), 'utf8');
-  assert.match(src, /@version\s+1\.9\.2/);
+  assert.match(src, /@version\s+1\.9\.3/);
   assert.match(src, /@updateURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/twin\.user\.js/);
   assert.match(src, /@downloadURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/twin\.user\.js/);
   assert.match(src, /class="twin-btn twin-btn-sm twin-report-bug"/);
@@ -1080,7 +1080,7 @@ test('Feedback opens Torn mail compose to OGChigs [2133812]', () => {
 });
 
 test('Diagnostics JSON includes the required structure and fields', () => {
-  assert.equal(Core.VERSION, '1.9.2');
+  assert.equal(Core.VERSION, '1.9.3');
   assert.equal(Core.FEEDBACK_URL, 'https://www.torn.com/messages.php#/p=compose&XID=2133812');
 
   const json = Core.formatDiagnosticsJson({
@@ -1132,7 +1132,7 @@ test('Diagnostics JSON includes the required structure and fields', () => {
 
   const obj = JSON.parse(json);
   assert.equal(obj.script, 'Angler');
-  assert.equal(obj.version, '1.9.2');
+  assert.equal(obj.version, '1.9.3');
   assert.equal(obj.timestamp, '2026-12-22T18:00:00.000Z');
   assert.equal(obj.env.page, '/page.php?sid=UserList&sid=UserList');
   assert.equal(obj.env.viewport, '390x844');
@@ -1516,7 +1516,7 @@ test('Angler branding keeps twin.user.js update URLs and twin_* storage keys', (
   const src = fs.readFileSync(new URL('../twin.user.js', import.meta.url), 'utf8');
   assert.match(src, /@name\s+Angler — Torn Warrants & Arrests/);
   assert.match(src, /@namespace\s+twin/);
-  assert.match(src, /@version\s+1\.9\.2/);
+  assert.match(src, /@version\s+1\.9\.3/);
   assert.match(src, /@updateURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/twin\.user\.js/);
   assert.match(src, /@downloadURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/twin\.user\.js/);
   assert.match(src, /<span>Angler<\/span>/);
@@ -1714,6 +1714,77 @@ test('v1.8.1: routing stays inert off search, profile, and attack pages', () => 
   assert.equal(src.includes('/v2/faction/attacks'), false);
   assert.equal(src.includes('STEALTH_ARREST_NOTE'), false);
   assert.equal(src.includes('fixture-ken-attacks'), false);
+});
+
+test('v1.9.3: attack banner host prefers the content column over #mainContainer', () => {
+  const nodes = {
+    '#mainContainer > .content-wrapper': { id: 'content-direct' },
+    '.content-wrapper': { id: 'content-any' },
+    '#mainContainer': { id: 'mainContainer' },
+    '[class*="playersModelWrap"], .content-wrapper, #mainContainer': { id: 'mainContainer' },
+  };
+  const root = {
+    querySelector(sel) { return nodes[sel] || null; },
+  };
+
+  assert.deepEqual(Core.ATTACK_BANNER_HOST_SELECTORS, [
+    '#mainContainer > .content-wrapper',
+    '.content-wrapper',
+  ]);
+  assert.equal(Core.queryFirstSelector(root, Core.ATTACK_BANNER_HOST_SELECTORS).id, 'content-direct');
+
+  const noDirect = {
+    querySelector(sel) {
+      if (sel === '.content-wrapper') return { id: 'content-any' };
+      if (sel === '#mainContainer') return { id: 'mainContainer' };
+      return null;
+    },
+  };
+  assert.equal(Core.queryFirstSelector(noDirect, Core.ATTACK_BANNER_HOST_SELECTORS).id, 'content-any');
+  assert.equal(Core.queryFirstSelector({ querySelector() { return null; } }, Core.ATTACK_BANNER_HOST_SELECTORS), null);
+
+  // Combined selectors still follow document order, which is why the old mount
+  // landed in #mainContainer and stretched into a full-height left column.
+  assert.equal(root.querySelector('[class*="playersModelWrap"], .content-wrapper, #mainContainer').id, 'mainContainer');
+
+  assert.equal(Core.isHorizontalFlexOrGrid({ display: 'flex', flexDirection: 'row' }), true);
+  assert.equal(Core.isHorizontalFlexOrGrid({ display: 'flex', flexDirection: 'row-reverse' }), true);
+  assert.equal(Core.isHorizontalFlexOrGrid({ display: 'flex', flexDirection: 'column' }), false);
+  assert.equal(Core.isHorizontalFlexOrGrid({ display: 'block' }), false);
+  assert.equal(Core.isHorizontalFlexOrGrid({ display: 'grid', gridTemplateColumns: '320px 320px' }), true);
+  assert.equal(Core.isHorizontalFlexOrGrid({ display: 'grid', gridTemplateColumns: '1fr' }), false);
+
+  const src = fs.readFileSync(new URL('../twin.user.js', import.meta.url), 'utf8');
+  assert.equal(src.includes('[class*="playersModelWrap"], .content-wrapper, #mainContainer'), false);
+  assert.match(src, /Core\.queryFirstSelector\(document, Core\.ATTACK_BANNER_HOST_SELECTORS\)/);
+  assert.match(src, /Never mount into #mainContainer/);
+  assert.match(src, /\.twin-attack-banner \{[\s\S]*?align-self: flex-start;[\s\S]*?width: 100%;[\s\S]*?height: auto;/);
+  assert.match(src, /\.content-wrapper:has\(> #twin-attack-banner\)/);
+  assert.match(src, /@media \(max-width: 640px\) \{\s*\.twin-attack-banner/);
+  assert.match(src, /twin-report-bug/);
+  assert.match(src, /twin-copy-diag/);
+  assert.match(src, /data-twin-key-btn/);
+});
+
+test('v1.9.3: profile card host prefers .profile-wrapper over .content-wrapper', () => {
+  const root = {
+    querySelector(sel) {
+      if (sel === '.profile-wrapper') return { id: 'profile-wrapper' };
+      if (sel === '#profileroot') return { id: 'profileroot' };
+      if (sel === '.content-wrapper') return { id: 'content' };
+      return null;
+    },
+  };
+  assert.deepEqual(Core.PROFILE_CARD_HOST_SELECTORS, [
+    '.profile-wrapper',
+    '#profileroot',
+    '.content-wrapper',
+  ]);
+  assert.equal(Core.queryFirstSelector(root, Core.PROFILE_CARD_HOST_SELECTORS).id, 'profile-wrapper');
+  const fallback = {
+    querySelector(sel) { return sel === '.content-wrapper' ? { id: 'content' } : null; },
+  };
+  assert.equal(Core.queryFirstSelector(fallback, Core.PROFILE_CARD_HOST_SELECTORS).id, 'content');
 });
 
 test('Paying crimes still count when graffiti or search-for-cash is excluded', () => {

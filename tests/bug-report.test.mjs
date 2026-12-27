@@ -11,7 +11,7 @@ const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const scripts = [
   { file: 'mug-desk.user.js', name: 'Barracuda', version: '1.5.12' },
   { file: 'poker-hud.user.js', name: 'Shark', version: '2.3.2' },
-  { file: 'twin.user.js', name: 'Angler', version: '1.9.2' },
+  { file: 'twin.user.js', name: 'Angler', version: '1.9.3' },
   { file: 'gk-company-desk.user.js', name: 'Grassy Knoll Company Desk', version: '4.7.1' },
   { file: 'gk-oc-assistant.user.js', name: 'Grassy Knoll OC Assistant', version: '1.4.1' },
   { file: 'gk-war-targets.user.js', name: 'Grassy Knoll War Targets', version: '2.0.4' },

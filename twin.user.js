@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Angler — Torn Warrants & Arrests
 // @namespace    twin
-// @version      1.9.2
+// @version      1.9.3
 // @description  Deepwater Services warrant and arrest helper for Torn: Detective Agency wanted-reward estimates, Advanced Search range slider, auto-Deep-Check, Crimes 1.0 estimates, Auto-scan, Feedback, Copy Diagnostics, and optional arrest telemetry.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/ogchigs/torn-scripts/main/twin.user.js
@@ -32,7 +32,7 @@
   // CORE: pure model, skill tiebreakers, filtering & sorting (Node-tested)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.9.2';
+    const VERSION = '1.9.3';
     const CAT_KEYS = [
       'vandalism',
       'theft',
@@ -2036,6 +2036,46 @@
       return null;
     }
 
+    // querySelector('a, b, c') returns the first match in document order, so a
+    // parent such as #mainContainer wins over the intended inner host. Try
+    // selectors in the listed priority instead.
+    const ATTACK_BANNER_HOST_SELECTORS = [
+      '#mainContainer > .content-wrapper',
+      '.content-wrapper',
+    ];
+    const PROFILE_CARD_HOST_SELECTORS = [
+      '.profile-wrapper',
+      '#profileroot',
+      '.content-wrapper',
+    ];
+
+    function queryFirstSelector(root, selectors) {
+      if (!root || typeof root.querySelector !== 'function') return null;
+      const list = Array.isArray(selectors) ? selectors : [];
+      for (let i = 0; i < list.length; i++) {
+        try {
+          const found = root.querySelector(list[i]);
+          if (found) return found;
+        } catch (e) { /* ignore invalid selectors */ }
+      }
+      return null;
+    }
+
+    function isHorizontalFlexOrGrid(style) {
+      const src = style && typeof style === 'object' ? style : {};
+      const display = String(src.display || '');
+      if (display.indexOf('flex') !== -1) {
+        const dir = String(src.flexDirection || 'row');
+        return dir === 'row' || dir === 'row-reverse';
+      }
+      if (display.indexOf('grid') !== -1) {
+        const cols = String(src.gridTemplateColumns || '').trim();
+        if (!cols || cols === 'none') return false;
+        return cols.split(/\s+/).filter(Boolean).length > 1;
+      }
+      return false;
+    }
+
     const RANGE_THUMB_PX = 28;
 
     function rangeIndexFromClientX(clientX, left, width, lastIdx, thumbPx) {
@@ -2338,6 +2378,10 @@
       nextUtcMidnightAfter,
       RECENT_ARREST_HIDE_SEC,
       twinSurfaceFromLocation,
+      ATTACK_BANNER_HOST_SELECTORS,
+      PROFILE_CARD_HOST_SELECTORS,
+      queryFirstSelector,
+      isHorizontalFlexOrGrid,
       rangeIndexFromClientX,
       chooseRangeHandle,
       RANGE_THUMB_PX,
@@ -4002,6 +4046,9 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  align-content: flex-start;
+  align-self: flex-start;
+  flex: 0 0 auto;
   gap: 8px;
   padding: 6px 10px;
   background: #1e2024;
@@ -4011,6 +4058,27 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
   font-size: 12px;
   margin: 6px 0;
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+  min-height: 0;
+  min-width: 0;
+  box-sizing: border-box;
+  clear: both;
+  position: relative;
+  z-index: 2;
+}
+.twin-attack-banner * { box-sizing: border-box; }
+.content-wrapper:has(> #twin-attack-banner) {
+  flex-wrap: wrap;
+}
+@media (max-width: 640px) {
+  .twin-attack-banner {
+    margin: 4px 0;
+    padding: 6px 8px;
+    font-size: 11.5px;
+    gap: 6px;
+  }
 }
 
 /* Settings Modal */
@@ -6180,7 +6248,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
 
     function mountCard() {
       if (document.getElementById('twin-profile-card')) return true;
-      const host = document.querySelector('.profile-wrapper, #profileroot, .content-wrapper');
+      const host = Core.queryFirstSelector(document, Core.PROFILE_CARD_HOST_SELECTORS);
       if (!host) return false;
 
       const card = document.createElement('div');
@@ -6385,16 +6453,49 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
     watchAttackArrestTelemetry(targetId);
     watchAttackArrestTap(targetId);
 
+    function readElementLayout(el) {
+      try {
+        const cs = window.getComputedStyle(el);
+        return {
+          display: cs.display,
+          flexDirection: cs.flexDirection,
+          flexWrap: cs.flexWrap,
+          gridTemplateColumns: cs.gridTemplateColumns,
+        };
+      } catch (e) {
+        return { display: '', flexDirection: 'row', flexWrap: 'nowrap', gridTemplateColumns: 'none' };
+      }
+    }
+
+    function findAttackBannerMount() {
+      const content = Core.queryFirstSelector(document, Core.ATTACK_BANNER_HOST_SELECTORS);
+      if (content) return { parent: content, before: content.firstChild };
+
+      // Fallback when Torn has not created .content-wrapper yet: sit above the
+      // attack UI and lift out of fighter flex rows. Never mount into #mainContainer.
+      let anchor = document.querySelector('[class*="playersModelWrap"], [class*="playersModel"], #attacker');
+      if (!anchor || !anchor.parentElement) return null;
+      let parent = anchor.parentElement;
+      let before = anchor;
+      while (parent && parent !== document.body && parent.id !== 'mainContainer') {
+        if (!Core.isHorizontalFlexOrGrid(readElementLayout(parent))) break;
+        before = parent;
+        parent = parent.parentElement;
+      }
+      if (!parent || parent === document.body || parent.id === 'mainContainer') return null;
+      return { parent: parent, before: before };
+    }
+
     function mountBanner() {
       if (document.getElementById('twin-attack-banner')) return true;
-      const host = document.querySelector('[class*="playersModelWrap"], .content-wrapper, #mainContainer');
-      if (!host) return false;
+      const mount = findAttackBannerMount();
+      if (!mount || !mount.parent) return false;
 
       const banner = document.createElement('div');
       banner.id = 'twin-attack-banner';
       banner.className = 'twin-attack-banner';
       banner.innerHTML = '<span class="twin-sub">Angler: loading…</span>';
-      host.insertBefore(banner, host.firstChild);
+      mount.parent.insertBefore(banner, mount.before || mount.parent.firstChild);
 
       twinKeyRefresh = () => { refreshKeyUi(); loadAttackData(false); };
       loadAttackData(false);
