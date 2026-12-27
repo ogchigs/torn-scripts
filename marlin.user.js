@@ -448,6 +448,15 @@
       return DROP_KEY_CODES.indexOf(Number(code)) !== -1;
     }
 
+    // Short fingerprint so cached holdings are only reused with the key that fetched them.
+    function keyTag(key) {
+      const k = String(key || '');
+      if (!k) return '';
+      let h = 5381;
+      for (let i = 0; i < k.length; i++) h = ((h * 33) ^ k.charCodeAt(i)) >>> 0;
+      return h.toString(36);
+    }
+
     function keyLooksValid(key) {
       return typeof key === 'string' && /^[A-Za-z0-9]{16}$/.test(key);
     }
@@ -727,7 +736,7 @@
       protectedShares, lotPlan, oddsText, levelOf, advise, rankAdvice,
       API_LIMIT, API_WINDOW_MS, DROP_KEY_CODES, HIST_SEED_DAYS, YEAR_REFETCH_SEC, MONTH_REFETCH_SEC,
       parseTornStocks, parseUserStocks, parseHistory, historyNeed,
-      allowApiCall, shouldDropKey, keyLooksValid, rowStockId,
+      allowApiCall, shouldDropKey, keyTag, keyLooksValid, rowStockId,
       BUG_REPORT_XID, BUG_REPORT_MAIL_URL, BUG_REPORT_RING_MAX, BUG_REPORT_STASH_MS,
       BUG_REPORT_DISCORD_URL, BUG_REPORT_DISCORD_HOST,
       redactBugText, redactBugUrl, createBugRing, formatBugReport, isFreshBugStash, isBugMailCompose,
@@ -738,4 +747,829 @@
   // Node test hook (never true inside a userscript manager).
   if (typeof module !== 'undefined' && module.exports) { module.exports = Core; return; }
   if (typeof window === 'undefined') return;
+  // =====================================================================
+  // BROWSER PART
+  // =====================================================================
+  try { if (window.top !== window.self) return; } catch (eTop) { return; }
+  if (window.__marlinLoaded) return;
+  window.__marlinLoaded = true;
+
+  const PDA_KEY = '###PDA-APIKEY###';
+  const pdaKeyAvailable = Core.keyLooksValid(PDA_KEY);
+  const gmGet = typeof GM_getValue === 'function' ? GM_getValue : null;
+  const gmSet = typeof GM_setValue === 'function' ? GM_setValue : null;
+  const gmDel = typeof GM_deleteValue === 'function' ? GM_deleteValue : null;
+  const gmXhr = typeof GM_xmlhttpRequest === 'function' ? GM_xmlhttpRequest : null;
+  const pdaGet = typeof PDA_httpGet === 'function' ? PDA_httpGet : null;
+  const TAB_ID = Math.random().toString(36).slice(2, 10);
+
+  // GM storage only when it is the classic synchronous kind; otherwise localStorage.
+  let gmSync = false;
+  try {
+    if (gmGet && gmSet) {
+      const probe = gmGet('marlin_probe');
+      gmSync = !(probe && typeof probe.then === 'function');
+    }
+  } catch (eProbe) { gmSync = false; }
+
+  // Everything is stored as a JSON string so both back ends behave the same.
+  const store = {
+    get: function (k, d) {
+      let raw = null;
+      if (gmSync) { try { raw = gmGet(k); } catch (e) { raw = null; } }
+      if (raw == null) { try { raw = window.localStorage.getItem(k); } catch (e2) { raw = null; } }
+      if (raw == null) return d;
+      if (typeof raw !== 'string') return raw;
+      try { return JSON.parse(raw); } catch (e3) { return d; }
+    },
+    set: function (k, v) {
+      const raw = JSON.stringify(v);
+      if (gmSync) { try { gmSet(k, raw); return; } catch (e) { /* fall through */ } }
+      try { window.localStorage.setItem(k, raw); } catch (e2) { /* storage full or blocked */ }
+    },
+    del: function (k) {
+      if (gmSync && gmDel) { try { gmDel(k); } catch (e) { /* ignore */ } }
+      try { window.localStorage.removeItem(k); } catch (e2) { /* ignore */ }
+    },
+  };
+
+  function bugPlatformSummary() {
+    var ua = '';
+    var vw = 0;
+    var vh = 0;
+    try { ua = String(navigator.userAgent || ''); } catch (e) { ua = ''; }
+    try { vw = Number(window.innerWidth) || 0; vh = Number(window.innerHeight) || 0; } catch (e2) { /* ignore */ }
+    var pda = false;
+    try { pda = !!(window.flutter_inappwebview || (typeof PDA_httpGet === 'function') || /TornPDA|tornpda/i.test(ua)); } catch (e3) { pda = false; }
+    var handler = 'unknown';
+    try { if (typeof GM_info !== 'undefined' && GM_info && GM_info.scriptHandler) handler = String(GM_info.scriptHandler); } catch (e4) { /* ignore */ }
+    return (pda ? 'Torn PDA' : 'desktop') + '; flutter_inappwebview=' + (pda && window.flutter_inappwebview ? 'yes' : 'no') + '; handler=' + handler + '; viewport=' + vw + 'x' + vh + '; ua=' + ua.slice(0, 180);
+  }
+
+  function bugCopyText(text) {
+    var value = String(text == null ? '' : text);
+    try {
+      if (typeof GM_setClipboard === 'function') {
+        GM_setClipboard(value, 'text');
+        return Promise.resolve(true);
+      }
+    } catch (e) { /* fall through */ }
+    var clip = (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function')
+      ? navigator.clipboard.writeText(value).then(function () { return true; }).catch(function () { return false; })
+      : Promise.resolve(false);
+    return clip.then(function (ok) {
+      if (ok) return true;
+      var ta = null;
+      try {
+        ta = document.createElement('textarea');
+        ta.value = value;
+        ta.setAttribute('readonly', '');
+        ta.setAttribute('aria-hidden', 'true');
+        ta.style.cssText = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;';
+        (document.body || document.documentElement).appendChild(ta);
+        ta.focus();
+        ta.select();
+        ta.setSelectionRange(0, value.length);
+        return !!document.execCommand('copy');
+      } catch (e2) {
+        return false;
+      } finally {
+        if (ta && ta.parentNode) ta.parentNode.removeChild(ta);
+      }
+    });
+  }
+
+  function bugReadStash(cfg) {
+    try {
+      if (cfg.readStash) return cfg.readStash();
+    } catch (e) { /* ignore */ }
+    try {
+      var raw = window.localStorage.getItem(cfg.stashKey);
+      return raw ? JSON.parse(raw) : null;
+    } catch (e2) { return null; }
+  }
+
+  function bugWriteStash(cfg, stash) {
+    try { if (cfg.writeStash) cfg.writeStash(stash); } catch (e) { /* ignore */ }
+    try { window.localStorage.setItem(cfg.stashKey, JSON.stringify(stash)); } catch (e2) { /* quota */ }
+  }
+
+  function bugClearStash(cfg) {
+    try { if (cfg.clearStash) cfg.clearStash(); } catch (e) { /* ignore */ }
+    try { window.localStorage.removeItem(cfg.stashKey); } catch (e2) { /* ignore */ }
+  }
+
+  function bugFillCompose(cfg, stash) {
+    var tries = 0;
+    (function poll() {
+      var ed = document.querySelector('.editor-content[contenteditable="true"]') || document.querySelector('form textarea') || document.querySelector('textarea[name="message"]');
+      var sub = document.querySelector('input[name="subject"]') || document.querySelector('#subject');
+      if (!ed) {
+        if (++tries < 40) { setTimeout(poll, 500); return; }
+        return;
+      }
+      if (sub && !sub.value) sub.value = stash.subject || ('[BUG] ' + cfg.name + ' v' + cfg.version);
+      if (ed.tagName === 'TEXTAREA') {
+        if (!ed.value) ed.value = stash.body;
+      } else if (!(ed.textContent || '').trim()) {
+        var p = document.createElement('p');
+        p.textContent = stash.body;
+        ed.replaceChildren(p);
+      }
+      bugClearStash(cfg);
+    })();
+  }
+
+  function bugMaybePrefillMail(cfg) {
+    try {
+      if (!cfg.core.isBugMailCompose(String(location.href || ''))) return;
+    } catch (e) { return; }
+    var stash = bugReadStash(cfg);
+    if (!cfg.core.isFreshBugStash(stash, Date.now())) return;
+    bugFillCompose(cfg, stash);
+  }
+
+  function createBugReporter(cfg) {
+    var errorRing = cfg.core.createBugRing(cfg.core.BUG_REPORT_RING_MAX);
+    var requestRing = cfg.core.createBugRing(cfg.core.BUG_REPORT_RING_MAX);
+    var modal = null;
+
+    function secrets() {
+      try { return cfg.secrets ? cfg.secrets() : []; } catch (e) { return []; }
+    }
+
+    function recordError(kind, message, code) {
+      errorRing.push({
+        time: new Date().toISOString(),
+        kind: kind || 'error',
+        code: code == null ? '' : code,
+        message: cfg.core.redactBugText(message == null ? '' : String(message), secrets()),
+      });
+    }
+
+    function recordRequest(info) {
+      var row = info && typeof info === 'object' ? info : {};
+      requestRing.push({
+        time: new Date().toISOString(),
+        kind: 'request',
+        path: cfg.core.redactBugUrl(row.path || row.url || '', secrets()),
+        status: row.status,
+        code: row.code,
+        message: cfg.core.redactBugText(row.message || '', secrets()),
+      });
+    }
+
+    function buildReport() {
+      var state = {};
+      try { state = cfg.state ? cfg.state() : {}; } catch (e) { state = { state_error: true }; }
+      return cfg.core.formatBugReport({
+        script: cfg.name,
+        version: cfg.version,
+        time_utc: new Date().toISOString(),
+        url: String((typeof location !== 'undefined' && location.href) || ''),
+        platform: bugPlatformSummary(),
+        key_configured: cfg.keyConfigured ? !!cfg.keyConfigured() : false,
+        state: state,
+        recent_errors: errorRing.list(),
+        recent_requests: requestRing.list(),
+      }, secrets());
+    }
+
+    function closeModal() {
+      if (modal && modal.parentNode) modal.parentNode.removeChild(modal);
+      modal = null;
+    }
+
+    function reportWithDescription(report, description) {
+      return cfg.core.applyBugWhatHappened(report, description, secrets());
+    }
+
+    function currentPlayer() {
+      try {
+        var value = cfg.player ? cfg.player() : '';
+        return value == null ? '' : String(value);
+      } catch (e) { return ''; }
+    }
+
+    function rememberReport(report) {
+      bugWriteStash(cfg, {
+        at: Date.now(),
+        subject: '[BUG] ' + cfg.name + ' v' + cfg.version,
+        body: report,
+      });
+    }
+
+    function showModal(report, copied) {
+      closeModal();
+      var host = cfg.mount || document.body;
+      modal = document.createElement('div');
+      modal.setAttribute('data-bug-report-modal', cfg.id || 'bug');
+      modal.setAttribute('role', 'dialog');
+      modal.setAttribute('aria-modal', 'true');
+      modal.setAttribute('aria-label', 'Report a bug');
+      modal.style.cssText = 'position:fixed;inset:0;z-index:2147483646;background:rgba(0,0,0,.55);display:flex;align-items:flex-end;justify-content:center;padding:12px;box-sizing:border-box;';
+      var box = document.createElement('div');
+      box.style.cssText = 'width:min(520px,100%);max-height:min(88vh,720px);overflow:auto;background:#1b242c;color:#f4f7f8;border:1px solid #4a5f6e;border-radius:12px;padding:12px;font:14px/1.4 system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;box-sizing:border-box;';
+      var title = document.createElement('strong');
+      title.textContent = 'Report a bug';
+      title.style.cssText = 'display:block;margin:0 0 8px;font-size:16px;';
+      var note = document.createElement('p');
+      note.setAttribute('role', 'status');
+      note.setAttribute('aria-live', 'polite');
+      note.style.cssText = 'margin:0 0 8px;';
+      note.textContent = copied
+        ? 'Describe what happened, then send to Discord. Copy diagnostics or Torn Mail still work if send fails.'
+        : 'Clipboard copy failed. You can still send to Discord, or select the report and copy it yourself.';
+      var whatLabel = document.createElement('label');
+      var whatId = (cfg.id || 'bug') + '-bug-what';
+      whatLabel.setAttribute('for', whatId);
+      whatLabel.textContent = 'What happened?';
+      whatLabel.style.cssText = 'display:block;margin:0 0 4px;font-size:13px;';
+      var what = document.createElement('textarea');
+      what.id = whatId;
+      what.setAttribute('aria-label', 'What happened?');
+      what.setAttribute('placeholder', 'Optional. Short description.');
+      what.rows = 3;
+      what.style.cssText = 'box-sizing:border-box;width:100%;min-height:64px;max-height:120px;margin:0 0 8px;padding:8px;font:14px/1.35 system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;background:#10161b;color:#e8eef1;border:1px solid #4a5f6e;border-radius:8px;resize:vertical;';
+      var area = document.createElement('textarea');
+      area.readOnly = true;
+      area.value = report;
+      area.setAttribute('aria-label', 'Redacted bug report');
+      area.style.cssText = 'box-sizing:border-box;width:100%;min-height:140px;margin:0 0 8px;padding:8px;font:12px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;background:#10161b;color:#e8eef1;border:1px solid #4a5f6e;border-radius:8px;';
+      var row = document.createElement('div');
+      row.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;';
+      function btn(label) {
+        var b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = label;
+        b.style.cssText = 'min-height:44px;padding:0 12px;border-radius:8px;border:1px solid #4a5f6e;background:#2d3e4b;color:#f4f7f8;cursor:pointer;';
+        return b;
+      }
+      function composedReport() {
+        var next = reportWithDescription(report, what.value);
+        area.value = next;
+        rememberReport(next);
+        return next;
+      }
+      var sendBtn = btn('Send to Discord');
+      sendBtn.setAttribute('data-bug-report-send', cfg.id || 'bug');
+      sendBtn.style.cssText = 'min-height:44px;padding:0 12px;border-radius:8px;border:1px solid #c9a227;background:#c9a227;color:#1a1406;cursor:pointer;font-weight:700;';
+      sendBtn.addEventListener('click', function () {
+        if (sendBtn.disabled) return;
+        var diagnostics = composedReport();
+        sendBtn.disabled = true;
+        note.textContent = 'Sending bug report...';
+        cfg.core.sendBugReport({
+          script: cfg.name,
+          version: cfg.version,
+          description: what.value,
+          diagnostics: diagnostics,
+          player: currentPlayer(),
+        }, secrets()).then(function (result) {
+          note.textContent = result && result.message
+            ? result.message
+            : 'Could not send the bug report. Use Copy diagnostics or Open Torn Mail.';
+          if (!(result && result.ok)) sendBtn.disabled = false;
+        }).catch(function () {
+          note.textContent = 'Could not send the bug report. Use Copy diagnostics or Open Torn Mail.';
+          sendBtn.disabled = false;
+        });
+      });
+      var copyBtn = btn('Copy diagnostics');
+      copyBtn.addEventListener('click', function () {
+        bugCopyText(composedReport()).then(function (ok) {
+          note.textContent = ok ? 'Diagnostics copied.' : 'Copy failed. Select the report and copy it yourself.';
+        });
+      });
+      var mail = document.createElement('a');
+      mail.href = cfg.core.BUG_REPORT_MAIL_URL;
+      mail.target = '_blank';
+      mail.rel = 'noopener noreferrer';
+      mail.textContent = 'Open Torn Mail to OGChigs';
+      mail.style.cssText = 'min-height:44px;padding:0 12px;border-radius:8px;border:1px solid #4a5f6e;background:#2d3e4b;color:#f4f7f8;display:inline-flex;align-items:center;text-decoration:none;';
+      mail.addEventListener('click', function () { composedReport(); });
+      var closeBtn = btn('Close');
+      closeBtn.addEventListener('click', closeModal);
+      row.appendChild(sendBtn);
+      row.appendChild(copyBtn);
+      row.appendChild(mail);
+      row.appendChild(closeBtn);
+      box.appendChild(title);
+      box.appendChild(note);
+      box.appendChild(whatLabel);
+      box.appendChild(what);
+      box.appendChild(area);
+      box.appendChild(row);
+      modal.appendChild(box);
+      modal.addEventListener('click', function (ev) { if (ev.target === modal) closeModal(); });
+      modal.addEventListener('keydown', function (ev) { if (ev.key === 'Escape') closeModal(); });
+      host.appendChild(modal);
+      try { what.focus(); } catch (e) { /* ignore */ }
+    }
+
+    function openReport() {
+      var report = buildReport();
+      rememberReport(report);
+      return bugCopyText(report).then(function (ok) {
+        showModal(report, ok);
+        return ok;
+      });
+    }
+
+    function makeButton() {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = 'Report a bug';
+      b.setAttribute('aria-label', 'Report a bug');
+      b.setAttribute('data-bug-report-btn', cfg.id || 'bug');
+      b.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        openReport();
+      });
+      return b;
+    }
+
+    try {
+      window.addEventListener('error', function (ev) {
+        var file = String((ev && ev.filename) || '');
+        var msg = String((ev && ev.message) || 'Script error');
+        if (file && /torn\.com/i.test(file) && !/user\.js|tampermonkey|violentmonkey|userscripts/i.test(file)) return;
+        recordError('uncaught', msg);
+      });
+      window.addEventListener('unhandledrejection', function (ev) {
+        var reason = ev && ev.reason;
+        var msg = reason && reason.message ? reason.message : String(reason || 'Unhandled rejection');
+        recordError('unhandledrejection', msg, reason && reason.code);
+      });
+    } catch (e) { /* ignore */ }
+
+    bugMaybePrefillMail(cfg);
+    try {
+      window.addEventListener('hashchange', function () { bugMaybePrefillMail(cfg); });
+      window.addEventListener('pageshow', function () { bugMaybePrefillMail(cfg); });
+    } catch (e2) { /* ignore */ }
+
+    return {
+      recordError: recordError,
+      recordRequest: recordRequest,
+      buildReport: buildReport,
+      openReport: openReport,
+      makeButton: makeButton,
+      prefillMail: function () { bugMaybePrefillMail(cfg); },
+    };
+  }
+
+  const state = {
+    settings: Core.mergeSettings(store.get('marlin_settings', null)),
+    ui: Object.assign({ open: false, tab: 'sell', x: null, y: null }, store.get('marlin_ui', null) || {}),
+    torn: {},            // id -> stock
+    tornAt: 0,
+    tornRetryAt: 0,
+    user: {},            // id -> holding
+    userAt: 0,
+    userRetryAt: 0,
+    userErr: '',
+    hist: {},            // id -> { d: {day: [ts, price]}, year: ts, month: ts, retryAt: ms }
+    histRev: 0,
+    histLoadedAt: 0,
+    all: [],             // advice for every stock, highest first
+    held: [],            // advice for held stocks, ranked
+    byId: {},
+    sellCount: 0,
+    records: { rev: -1, sellZ: 0, map: {} },
+    apiHistory: [],
+    backoffUntil: 0,
+    headerAuthRejected: false,
+    pdaKeyDead: false,
+    keyNote: '',
+    lastError: '',
+    focusId: null,
+  };
+  const busy = { torn: false, user: false, hist: false };
+  let lastHistCall = 0;
+  let lastHistSave = 0;
+  let histDirty = false;
+
+  // ---- API key ----
+  function manualKey() {
+    const k = store.get('marlin_api_key', '');
+    return Core.keyLooksValid(k) ? k : '';
+  }
+
+  function getApiKey() {
+    return manualKey() || (pdaKeyAvailable && !state.pdaKeyDead ? PDA_KEY : '');
+  }
+
+  function keySource() {
+    if (manualKey()) return 'manual';
+    if (pdaKeyAvailable && !state.pdaKeyDead) return 'pda';
+    return '';
+  }
+
+  function setManualKey(key) {
+    const k = String(key || '').trim();
+    if (!k) {
+      store.del('marlin_api_key');
+    } else if (Core.keyLooksValid(k)) {
+      store.set('marlin_api_key', k);
+    } else {
+      return false;
+    }
+    state.keyNote = '';
+    state.userErr = '';
+    state.user = {};
+    state.userAt = 0;
+    state.userRetryAt = 0;
+    state.tornRetryAt = 0;
+    state.backoffUntil = 0;
+    updateCache(function (c) { c.user = {}; c.userAt = 0; c.userTag = ''; });
+    recompute();
+    scheduleRender();
+    tick();
+    return true;
+  }
+
+  const bugReporter = createBugReporter({
+    core: Core,
+    id: 'marlin',
+    name: 'Marlin',
+    version: Core.VERSION,
+    stashKey: 'marlin_bug_report',
+    secrets: function () { return [manualKey(), pdaKeyAvailable ? PDA_KEY : '']; },
+    keyConfigured: function () { return !!getApiKey(); },
+    player: function () { return ''; },
+    state: function () {
+      const ids = Object.keys(state.torn);
+      let withSignal = 0;
+      state.all.forEach(function (a) { if (a.z != null) withSignal++; });
+      return {
+        key_source: keySource() || 'none',
+        stocks: ids.length,
+        held: Object.keys(state.user).length,
+        with_signal: withSignal,
+        sell_count: state.sellCount,
+        torn_age_s: state.tornAt ? Math.round((Date.now() - state.tornAt) / 1000) : -1,
+        user_age_s: state.userAt ? Math.round((Date.now() - state.userAt) / 1000) : -1,
+        user_error: state.userErr || '',
+        last_error: state.lastError || '',
+        sensitivity: state.settings.sensitivity,
+        protect_blocks: state.settings.protectBlocks,
+        row_badges: state.settings.rowBadges,
+        on_stock_page: onStocksPage(),
+        row_count: stockRows().length,
+        storage: gmSync ? 'gm' : 'local',
+        transport: gmXhr ? 'gm' : (pdaGet ? 'pda' : 'fetch'),
+      };
+    },
+    readStash: function () { return store.get('marlin_bug_report', null); },
+    writeStash: function (stash) { store.set('marlin_bug_report', stash); },
+    clearStash: function () { store.del('marlin_bug_report'); },
+  });
+
+  function noteError(where, err) {
+    const code = err && err.code;
+    if (code === 'HIDDEN' || code === 'NO_KEY' || code === 'BACKOFF' || code === 'LIMIT') return;
+    state.lastError = where + ': ' + String((err && err.message) || err);
+    try { bugReporter.recordError(where, state.lastError, code); } catch (e) { /* ignore */ }
+  }
+
+  // ---- shared cache (lets several Torn tabs share one set of API calls) ----
+  function updateCache(fn) {
+    const c = store.get('marlin_cache', null) || {};
+    fn(c);
+    store.set('marlin_cache', c);
+    return c;
+  }
+
+  function loadCache() {
+    const c = store.get('marlin_cache', null);
+    if (!c || typeof c !== 'object') return false;
+    let changed = false;
+    if (c.torn && c.tornAt > state.tornAt) {
+      state.torn = c.torn;
+      state.tornAt = c.tornAt;
+      changed = true;
+    }
+    const tag = Core.keyTag(getApiKey());
+    if (c.user && tag && c.userTag === tag && c.userAt > state.userAt) {
+      state.user = c.user;
+      state.userAt = c.userAt;
+      changed = true;
+    }
+    if (c.histAt && c.histAt > state.histLoadedAt) {
+      loadHist();
+      changed = true;
+    }
+    return changed;
+  }
+
+  function loadHist() {
+    const h = store.get('marlin_hist', null);
+    state.hist = h && typeof h === 'object' ? h : {};
+    state.histLoadedAt = Date.now();
+    state.histRev++;
+    absorbLivePrices();
+  }
+
+  function saveHist(force) {
+    if (!histDirty) return;
+    const now = Date.now();
+    if (!force && now - lastHistSave < 10 * 60 * 1000) return;
+    store.set('marlin_hist', state.hist);
+    lastHistSave = now;
+    histDirty = false;
+    state.histLoadedAt = now;
+    updateCache(function (c) { c.histAt = now; });
+  }
+
+  // Today's close is the live price.
+  function absorbLivePrices() {
+    const nowSec = Math.floor(Date.now() / 1000);
+    Object.keys(state.torn).forEach(function (id) {
+      const s = state.torn[id];
+      const h = state.hist[id] || (state.hist[id] = { d: {} });
+      h.d = Core.mergeDaily(h.d, [{ timestamp: nowSec, price: s.price }]);
+    });
+    histDirty = true;
+  }
+
+  // ---- network: api.torn.com only, GET only ----
+  function apiError(msg, code) { const e = new Error(msg); e.code = code; return e; }
+
+  function httpGet(url, headers) {
+    if (gmXhr) {
+      return new Promise(function (resolve, reject) {
+        try {
+          gmXhr({
+            method: 'GET', url: url, headers: headers, timeout: 15000, anonymous: true,
+            onload: function (res) { resolve({ status: res && res.status, text: (res && res.responseText) || '' }); },
+            onerror: function () { reject(new Error('Network error')); },
+            ontimeout: function () { reject(new Error('Timed out')); },
+          });
+        } catch (e) { reject(e); }
+      });
+    }
+    if (pdaGet) {
+      return Promise.resolve(pdaGet(url, headers)).then(function (res) {
+        return { status: res && res.status, text: (res && (res.responseText || res.body)) || '' };
+      });
+    }
+    return fetch(url, { method: 'GET', headers: headers, credentials: 'omit', cache: 'no-store' }).then(function (res) {
+      return res.text().then(function (text) { return { status: res.status, text: text }; });
+    });
+  }
+
+  const API_PATH = /^(torn\/stocks|user\/stocks|torn\/\d{1,4}\/stocks)$/;
+
+  function apiGet(path, params) {
+    const key = getApiKey();
+    if (document.visibilityState !== 'visible') return Promise.reject(apiError('Tab not visible', 'HIDDEN'));
+    if (!key) return Promise.reject(apiError('No API key set', 'NO_KEY'));
+    if (!API_PATH.test(path)) return Promise.reject(apiError('Blocked path', 'BLOCKED'));
+    const now = Date.now();
+    if (now < state.backoffUntil) return Promise.reject(apiError('Backing off after a rate-limit error', 'BACKOFF'));
+    const gate = Core.allowApiCall(state.apiHistory, now);
+    state.apiHistory = gate.history;
+    if (!gate.ok) return Promise.reject(apiError('Local rate limit (max ' + Core.API_LIMIT + ' a minute)', 'LIMIT'));
+
+    const qs = Object.keys(params || {}).map(function (k) {
+      return encodeURIComponent(k) + '=' + encodeURIComponent(params[k]);
+    }).join('&');
+    const url = 'https://api.torn.com/v2/' + path + '?' + (qs ? qs + '&' : '') + 'comment=Marlin';
+    const viaHeader = function () { return httpGet(url, { Accept: 'application/json', Authorization: 'ApiKey ' + key }); };
+    const viaQuery = function () { return httpGet(url + '&key=' + encodeURIComponent(key), { Accept: 'application/json' }); };
+    const hasApiError = function (text) { return /"error"\s*:/.test(String(text || '')); };
+
+    // Key goes in the Authorization header. Some webviews refuse custom headers; then it goes in the query once and stays there.
+    const first = state.headerAuthRejected ? viaQuery() : viaHeader().then(function (res) {
+      if ((res.status === 401 || res.status === 403) && !hasApiError(res.text)) {
+        state.headerAuthRejected = true;
+        return viaQuery();
+      }
+      return res;
+    }, function () {
+      state.headerAuthRejected = true;
+      return viaQuery();
+    });
+
+    return first.then(function (res) {
+      let json;
+      try { json = JSON.parse(res.text || '{}'); } catch (e) { json = null; }
+      const apiErr = json && json.error;
+      try {
+        bugReporter.recordRequest({
+          path: path, status: res.status,
+          code: apiErr ? apiErr.code : '',
+          message: apiErr ? (apiErr.error || '') : (json ? '' : 'Bad JSON'),
+        });
+      } catch (e2) { /* ignore */ }
+      if (!json) throw apiError('Bad API response', 'BAD_JSON');
+      if (apiErr) {
+        const code = Number(apiErr.code);
+        if (Core.shouldDropKey(code)) {
+          if (key === manualKey()) {
+            store.del('marlin_api_key');
+            state.keyNote = 'Torn rejected the saved API key (error ' + code + '). Enter a new one in Settings.';
+          } else {
+            state.pdaKeyDead = true;
+            state.keyNote = 'Torn rejected the Torn PDA key (error ' + code + '). Enter a key in Settings.';
+          }
+        }
+        if (code === 5) state.backoffUntil = Date.now() + 60000;
+        throw apiError('Torn API error ' + code + ': ' + String(apiErr.error || ''), code);
+      }
+      return json;
+    }, function (err) {
+      try { bugReporter.recordRequest({ path: path, status: 0, message: String((err && err.message) || 'Network error') }); } catch (e) { /* ignore */ }
+      throw err;
+    });
+  }
+
+  function refreshTorn() {
+    if (busy.torn) return;
+    busy.torn = true;
+    apiGet('torn/stocks').then(function (json) {
+      const map = Core.parseTornStocks(json);
+      if (!Object.keys(map).length) throw apiError('No stocks in the API response', 'EMPTY');
+      state.torn = map;
+      state.tornAt = Date.now();
+      absorbLivePrices();
+      updateCache(function (c) { c.torn = map; c.tornAt = state.tornAt; });
+      saveHist(false);
+      recompute();
+      scheduleRender();
+    }).catch(function (err) {
+      state.tornRetryAt = Date.now() + 30000;
+      noteError('prices', err);
+      scheduleRender();
+    }).then(function () { busy.torn = false; });
+  }
+
+  function refreshUser() {
+    if (busy.user) return;
+    busy.user = true;
+    const tag = Core.keyTag(getApiKey());
+    apiGet('user/stocks').then(function (json) {
+      if (!json || !Array.isArray(json.stocks)) throw apiError('No holdings in the API response', 'EMPTY');
+      if (tag !== Core.keyTag(getApiKey())) return;
+      state.user = Core.parseUserStocks(json);
+      state.userAt = Date.now();
+      state.userErr = '';
+      updateCache(function (c) { c.user = state.user; c.userAt = state.userAt; c.userTag = tag; });
+      recompute();
+      scheduleRender();
+    }).catch(function (err) {
+      const code = err && err.code;
+      if (code === 16 || code === 7) {
+        state.userErr = 'This key cannot read your stocks. Use a Limited Access key.';
+        state.userRetryAt = Date.now() + 10 * 60 * 1000;
+      } else {
+        state.userRetryAt = Date.now() + 30000;
+      }
+      noteError('holdings', err);
+      scheduleRender();
+    }).then(function () { busy.user = false; });
+  }
+
+  // Only one tab fills history at a time.
+  function claimPump() {
+    const now = Date.now();
+    const c = store.get('marlin_cache', null) || {};
+    if (c.pump && c.pump.tab !== TAB_ID && now - c.pump.at < 20000) return false;
+    updateCache(function (cc) { cc.pump = { tab: TAB_ID, at: now }; });
+    return true;
+  }
+
+  function historyQueue() {
+    const nowMs = Date.now();
+    const nowSec = Math.floor(nowMs / 1000);
+    const today = Core.dayOf(nowSec);
+    const ids = Object.keys(state.torn).map(Number).sort(function (a, b) {
+      return (state.user[b] ? 1 : 0) - (state.user[a] ? 1 : 0) || a - b;
+    });
+    const out = [];
+    ids.forEach(function (id) {
+      const h = state.hist[id] || {};
+      if (h.retryAt > nowMs) return;
+      const need = Core.historyNeed(h.d, today, h, nowSec);
+      if (need) out.push({ id: id, need: need });
+    });
+    return out;
+  }
+
+  function pumpHistory() {
+    if (busy.hist || document.visibilityState !== 'visible' || !getApiKey()) return;
+    if (Date.now() - lastHistCall < 2500 || Date.now() < state.backoffUntil) return;
+    const queue = historyQueue();
+    if (!queue.length) { saveHist(histDirty && state.histPending); state.histPending = false; return; }
+    if (!claimPump()) return;
+    const job = queue[0];
+    busy.hist = true;
+    lastHistCall = Date.now();
+    state.histPending = true;
+    const h = state.hist[job.id] || (state.hist[job.id] = { d: {} });
+    apiGet('torn/' + job.id + '/stocks', { cat: job.need }).then(function (json) {
+      h.d = Core.mergeDaily(h.d, Core.parseHistory(json));
+      h[job.need] = Math.floor(Date.now() / 1000);
+      state.histRev++;
+      histDirty = true;
+      if (queue.length === 1) { saveHist(true); state.histPending = false; }
+      recompute();
+      scheduleRender();
+    }).catch(function (err) {
+      const code = err && err.code;
+      if (!(code === 'HIDDEN' || code === 'NO_KEY' || code === 'BACKOFF' || code === 'LIMIT')) h.retryAt = Date.now() + 10 * 60 * 1000;
+      noteError('history', err);
+    }).then(function () { busy.hist = false; });
+  }
+
+  function onStocksPage() {
+    try { return /[?&]sid=stocks\b/i.test(String(location.search || '')); } catch (e) { return false; }
+  }
+
+  function tick() {
+    if (document.visibilityState !== 'visible') return;
+    if (loadCache()) { recompute(); scheduleRender(); }
+    if (!getApiKey()) return;
+    const now = Date.now();
+    if (now - state.tornAt >= 60000 && now >= state.tornRetryAt) refreshTorn();
+    const userEvery = onStocksPage() ? 60000 : 300000;
+    if (now - state.userAt >= userEvery && now >= state.userRetryAt) refreshUser();
+  }
+
+  // ---- analysis ----
+  function recompute() {
+    const today = Core.dayOf(Math.floor(Date.now() / 1000));
+    const sellZ = Core.SENSITIVITY[state.settings.sensitivity];
+    if (state.records.rev !== state.histRev || state.records.sellZ !== sellZ) {
+      const map = {};
+      Object.keys(state.torn).forEach(function (id) {
+        map[id] = Core.trackRecord((state.hist[id] || {}).d, sellZ, 7);
+      });
+      state.records = { rev: state.histRev, sellZ: sellZ, map: map };
+    }
+    const all = [];
+    const byId = {};
+    Object.keys(state.torn).forEach(function (id) {
+      const stock = state.torn[id];
+      const closes = Core.windowCloses((state.hist[id] || {}).d, today, stock.price);
+      const sig = Core.signal(closes);
+      const adv = Core.advise(stock, state.user[id] || null, sig, state.settings);
+      adv.days = closes.length;
+      adv.mean = sig ? sig.mean : null;
+      adv.record = state.records.map[id] || { hits: 0, n: 0 };
+      adv.benefit = stock.benefit;
+      adv.requirement = stock.requirement;
+      adv.passive = stock.passive;
+      all.push(adv);
+      byId[id] = adv;
+    });
+    all.sort(function (a, b) {
+      const za = a.z == null ? -Infinity : a.z;
+      const zb = b.z == null ? -Infinity : b.z;
+      return zb - za || String(a.acronym).localeCompare(String(b.acronym));
+    });
+    state.all = all;
+    state.byId = byId;
+    state.held = Core.rankAdvice(all.filter(function (a) { return a.held > 0; }));
+    state.sellCount = state.held.filter(function (a) { return a.verdict === 'SELL'; }).length;
+  }
+
+  let renderTimer = null;
+  function scheduleRender() {
+    if (renderTimer) return;
+    renderTimer = setTimeout(function () {
+      renderTimer = null;
+      try { render(); } catch (e) { noteError('render', e); }
+    }, 60);
+  }
+
+  // ---- UI (placeholder until the panel lands) ----
+  function stockRows() { return []; }
+  function buildUi() {}
+  function render() {}
+  function openPanel() {}
+
+  function start() {
+    loadCache();
+    if (!state.histLoadedAt) loadHist();
+    recompute();
+    try { buildUi(); } catch (e) { noteError('ui', e); }
+    scheduleRender();
+    setInterval(tick, 5000);
+    setInterval(pumpHistory, 2600);
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'visible') tick(); else saveHist(true);
+    });
+    window.addEventListener('pagehide', function () { saveHist(true); });
+    try {
+      if (typeof GM_registerMenuCommand === 'function') {
+        GM_registerMenuCommand('Set Torn API Key', function () { openPanel('settings'); });
+      }
+    } catch (e2) { /* Torn PDA may omit menu commands */ }
+    tick();
+  }
+
+  start();
 })();

@@ -406,6 +406,16 @@ test('shouldDropKey matches the Torn codes that mean the key is dead', () => {
   [5, 7, 16, 17, undefined].forEach((c) => assert.equal(Core.shouldDropKey(c), false));
 });
 
+test('keyTag fingerprints a key without revealing it', () => {
+  const key = 'AbCdEfGh12345678';
+  const tag = Core.keyTag(key);
+  assert.equal(tag, Core.keyTag(key));
+  assert.notEqual(tag, Core.keyTag('AbCdEfGh12345679'));
+  assert.equal(tag.includes(key.slice(0, 4)), false);
+  assert.equal(tag.includes(key.slice(-4)), false);
+  assert.equal(Core.keyTag(''), '');
+});
+
 test('keyLooksValid accepts 16 letters and digits only', () => {
   assert.equal(Core.keyLooksValid('AbCdEfGh12345678'), true);
   assert.equal(Core.keyLooksValid('###PDA-APIKEY###'), false);
@@ -434,4 +444,72 @@ test('rowStockId falls back to the logo acronym', () => {
 test('rowStockId returns null for something that is not a stock row', () => {
   assert.equal(Core.rowStockId(rowEl('stockmarketroot'), {}), null);
   assert.equal(Core.rowStockId(null, {}), null);
+});
+
+// ---------------------------------------------------------------- source rules
+
+import { Script } from 'node:vm';
+
+const source = fs.readFileSync(path.join(root, 'marlin.user.js'), 'utf8');
+const header = source.slice(0, source.indexOf('// ==/UserScript=='));
+
+// Mirrors Torn PDA's adaptBody/_normalizeQuotes and wrapSource (Manuito83/torn-pda, userscript_model.dart).
+function pdaAdapt(text) {
+  return text.replaceAll('###PDA-APIKEY###', '0123456789ABCDEF')
+    .replace(/[\u201c\u201d]/g, '"').replace(/[\u2018\u2019]/g, "'");
+}
+function pdaWrap(text) {
+  return '(function() {const PDA_storage = window.__pdaStorageFactory && window.__pdaStorageFactory("test");' + text + '}());';
+}
+
+test('source compiles as-is and after Torn PDA preprocessing', () => {
+  assert.doesNotThrow(() => new Script(source));
+  assert.doesNotThrow(() => new Script(pdaWrap(pdaAdapt(source))));
+});
+
+test('source has no smart quotes for Torn PDA to rewrite', () => {
+  assert.doesNotMatch(source, /[\u2018\u2019\u201c\u201d]/);
+});
+
+test('header installs and updates from main and declares its hosts', () => {
+  assert.match(header, /@version\s+1\.0\.0/);
+  assert.match(header, /@updateURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/marlin\.user\.js/);
+  assert.match(header, /@downloadURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/marlin\.user\.js/);
+  assert.match(header, /@match\s+https:\/\/www\.torn\.com\/\*/);
+  assert.match(header, /@connect\s+api\.torn\.com/);
+  assert.match(header, /@connect\s+deepwater-discord-bot\.grassyknoll\.workers\.dev/);
+  for (const g of ['GM_getValue', 'GM_setValue', 'GM_deleteValue', 'GM_xmlhttpRequest', 'GM_registerMenuCommand']) {
+    assert.match(header, new RegExp('@grant\\s+' + g));
+  }
+  assert.match(header, /@noframes/);
+});
+
+test('every URL in the source is the Torn API, the bug-report endpoint, the update URL or a Torn Mail link', () => {
+  const body = source.slice(source.indexOf('// ==/UserScript=='));
+  const urls = body.match(/https?:\/\/[^\s'"`)<>]+/g) || [];
+  assert.ok(urls.length > 0);
+  const allowed = [
+    /^https:\/\/api\.torn\.com\/v2\//,
+    /^https:\/\/deepwater-discord-bot\.grassyknoll\.workers\.dev\/api\/bug-report$/,
+    /^https:\/\/www\.torn\.com\/messages\.php#\/p=compose&XID=2133812$/,
+    /^https:\/\/www\.torn\.com\/$/, // base for parsing relative URLs in bug-report redaction, never requested
+  ];
+  for (const u of urls) assert.ok(allowed.some((re) => re.test(u)), 'unexpected URL in source: ' + u);
+});
+
+test('the script never clicks, submits or types for the player', () => {
+  assert.doesNotMatch(source, /\.click\(\)/);
+  assert.doesNotMatch(source, /\.submit\(\)/);
+  assert.doesNotMatch(source, /dispatchEvent\(/);
+});
+
+test('API calls are GET, tagged, visibility-gated and work under Torn PDA', () => {
+  assert.match(source, /comment=Marlin/);
+  assert.match(source, /visibilityState/);
+  assert.match(source, /###PDA-APIKEY###/);
+  assert.match(source, /PDA_httpGet/);
+  assert.doesNotMatch(source, /PDA_httpPost/);
+  for (const k of ['marlin_api_key', 'marlin_settings', 'marlin_hist', 'marlin_cache', 'marlin_ui', 'marlin_bug_report']) {
+    assert.ok(source.includes("'" + k + "'"), 'missing storage key ' + k);
+  }
 });
