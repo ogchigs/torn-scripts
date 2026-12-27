@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Grassy Knoll Company Desk
 // @namespace    grassyknoll.company.desk
-// @version      4.7.1
+// @version      4.7.2
 // @description  Grassy Knoll [14821] only: a daily company brief for directors (staff, hiring, stock, prices, advertising, train sales and debts) and public company info for members. Official Torn API reads only; you make every change in Torn.
 // @author       Grassy Knoll (faction 14821)
 // @license      MIT
@@ -17,6 +17,7 @@
 // @grant        GM_setClipboard
 // @grant        GM_deleteValue
 // @connect      api.torn.com
+// @connect      deepwater-discord-bot.grassyknoll.workers.dev
 // ==/UserScript==
 (function(){'use strict';
 var advisor=null,MAIL_KEY='gk-company-desk:mail';
@@ -167,7 +168,7 @@ var advisor=null,MAIL_KEY='gk-company-desk:mail';
     try { stateJson = JSON.stringify(state); } catch (e) { stateJson = '{}'; }
     const lines = [
       '[BUG REPORT] ' + name + ' v' + version,
-      'What happened: (describe briefly here)',
+      'What happened: ' + (String(i.what_happened || '').trim() ? redactBugText(String(i.what_happened).trim(), secrets) : '(describe briefly here)'),
       '',
       '--- DIAGNOSTICS ---',
       'script: ' + name,
@@ -182,6 +183,127 @@ var advisor=null,MAIL_KEY='gk-company-desk:mail';
       '--- END DIAGNOSTICS ---',
     ];
     return redactBugText(lines.join('\n'), secrets);
+  }
+
+
+  const BUG_REPORT_DISCORD_URL = 'https://deepwater-discord-bot.grassyknoll.workers.dev/api/bug-report';
+  const BUG_REPORT_DISCORD_HOST = 'deepwater-discord-bot.grassyknoll.workers.dev';
+
+  function applyBugWhatHappened(report, description, secrets) {
+    const text = redactBugText(description == null ? '' : String(description), secrets).trim();
+    const line = 'What happened: ' + (text || '(describe briefly here)');
+    const raw = String(report || '');
+    if (/^What happened: .*$/m.test(raw)) return raw.replace(/^What happened: .*$/m, line);
+    return raw;
+  }
+
+  function buildBugReportPayload(input, secrets) {
+    const i = input && typeof input === 'object' ? input : {};
+    const description = redactBugText(i.description == null ? '' : String(i.description), secrets).trim().slice(0, 2000);
+    const diagnostics = redactBugText(i.diagnostics == null ? '' : String(i.diagnostics), secrets);
+    const payload = {
+      script: String(i.script || ''),
+      version: String(i.version || ''),
+      description: description,
+      diagnostics: diagnostics,
+    };
+    const player = redactBugText(i.player == null ? '' : String(i.player), secrets).trim().slice(0, 80);
+    if (player) payload.player = player;
+    return payload;
+  }
+
+  function interpretBugReportResponse(status, bodyText) {
+    let data = null;
+    try { data = bodyText ? JSON.parse(String(bodyText)) : null; } catch (e) { data = null; }
+    const code = Number(status) || 0;
+    if (code === 200 && data && data.ok === true && data.reportId) {
+      return {
+        ok: true,
+        status: 200,
+        reportId: String(data.reportId),
+        messageId: data.messageId == null ? '' : String(data.messageId),
+        message: 'Bug report sent (' + String(data.reportId) + ').',
+      };
+    }
+    if (code === 429) {
+      return {
+        ok: false,
+        status: 429,
+        message: 'Rate limited. Use Copy diagnostics or Open Torn Mail.',
+      };
+    }
+    return {
+      ok: false,
+      status: code,
+      message: 'Could not send the bug report. Use Copy diagnostics or Open Torn Mail.',
+    };
+  }
+
+  function bugReportGmRequest() {
+    if (typeof GM_xmlhttpRequest === 'function') return GM_xmlhttpRequest;
+    try {
+      if (typeof GM !== 'undefined' && GM) return GM.xmlHttpRequest || GM.xmlhttpRequest || null;
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+
+  function sendBugReport(input, secrets, transports) {
+    const payload = buildBugReportPayload(input, secrets);
+    const body = JSON.stringify(payload);
+    const url = BUG_REPORT_DISCORD_URL;
+    const fetchFn = transports && Object.prototype.hasOwnProperty.call(transports, 'fetch')
+      ? transports.fetch
+      : (typeof fetch === 'function' ? fetch : null);
+    const gmFn = transports && Object.prototype.hasOwnProperty.call(transports, 'gmRequest')
+      ? transports.gmRequest
+      : bugReportGmRequest();
+
+    function viaFetch() {
+      if (typeof fetchFn !== 'function') return Promise.reject(new Error('fetch unavailable'));
+      return fetchFn(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: body,
+        credentials: 'omit',
+      }).then(function (res) {
+        const read = res && typeof res.text === 'function' ? res.text() : Promise.resolve((res && res.text) || '');
+        return Promise.resolve(read).then(function (text) {
+          return { status: res.status, text: text };
+        });
+      });
+    }
+
+    function viaGm() {
+      if (typeof gmFn !== 'function') return Promise.reject(new Error('GM_xmlhttpRequest unavailable'));
+      return new Promise(function (resolve, reject) {
+        try {
+          gmFn({
+            method: 'POST',
+            url: url,
+            headers: { 'Content-Type': 'application/json' },
+            data: body,
+            anonymous: true,
+            timeout: 15000,
+            onload: function (res) { resolve({ status: res && res.status, text: (res && res.responseText) || '' }); },
+            onerror: function () { reject(new Error('network')); },
+            ontimeout: function () { reject(new Error('timeout')); },
+          });
+        } catch (e) { reject(e); }
+      });
+    }
+
+    return viaFetch().catch(function () { return viaGm(); }).then(function (res) {
+      const result = interpretBugReportResponse(res.status, res.text);
+      result.payload = payload;
+      return result;
+    }).catch(function () {
+      return {
+        ok: false,
+        status: 0,
+        payload: payload,
+        message: 'Could not send the bug report. Use Copy diagnostics or Open Torn Mail.',
+      };
+    });
   }
 
   function isFreshBugStash(stash, now) {
@@ -200,7 +322,9 @@ var advisor=null,MAIL_KEY='gk-company-desk:mail';
 
   const bugReportCore = {
     BUG_REPORT_XID, BUG_REPORT_MAIL_URL, BUG_REPORT_RING_MAX, BUG_REPORT_STASH_MS,
-    redactBugText, redactBugUrl, createBugRing, formatBugReport, isFreshBugStash, isBugMailCompose
+    BUG_REPORT_DISCORD_URL, BUG_REPORT_DISCORD_HOST,
+    redactBugText, redactBugUrl, createBugRing, formatBugReport, isFreshBugStash, isBugMailCompose,
+    applyBugWhatHappened, buildBugReportPayload, interpretBugReportResponse, sendBugReport
   };
 
   function bugPlatformSummary() {
@@ -350,6 +474,25 @@ var advisor=null,MAIL_KEY='gk-company-desk:mail';
       modal = null;
     }
 
+    function reportWithDescription(report, description) {
+      return cfg.core.applyBugWhatHappened(report, description, secrets());
+    }
+
+    function currentPlayer() {
+      try {
+        var value = cfg.player ? cfg.player() : '';
+        return value == null ? '' : String(value);
+      } catch (e) { return ''; }
+    }
+
+    function rememberReport(report) {
+      bugWriteStash(cfg, {
+        at: Date.now(),
+        subject: '[BUG] ' + cfg.name + ' v' + cfg.version,
+        body: report,
+      });
+    }
+
     function showModal(report, copied) {
       closeModal();
       var host = cfg.mount || document.body;
@@ -366,15 +509,27 @@ var advisor=null,MAIL_KEY='gk-company-desk:mail';
       title.style.cssText = 'display:block;margin:0 0 8px;font-size:16px;';
       var note = document.createElement('p');
       note.setAttribute('role', 'status');
+      note.setAttribute('aria-live', 'polite');
       note.style.cssText = 'margin:0 0 8px;';
       note.textContent = copied
-        ? 'Diagnostics copied. Describe what happened in the mail, then paste if the body is empty. Nothing is sent automatically.'
-        : 'Clipboard copy failed. Select the report below and copy it yourself, then open Torn Mail.';
+        ? 'Describe what happened, then send to Discord. Copy diagnostics or Torn Mail still work if send fails.'
+        : 'Clipboard copy failed. You can still send to Discord, or select the report and copy it yourself.';
+      var whatLabel = document.createElement('label');
+      var whatId = (cfg.id || 'bug') + '-bug-what';
+      whatLabel.setAttribute('for', whatId);
+      whatLabel.textContent = 'What happened?';
+      whatLabel.style.cssText = 'display:block;margin:0 0 4px;font-size:13px;';
+      var what = document.createElement('textarea');
+      what.id = whatId;
+      what.setAttribute('aria-label', 'What happened?');
+      what.setAttribute('placeholder', 'Optional. Short description.');
+      what.rows = 3;
+      what.style.cssText = 'box-sizing:border-box;width:100%;min-height:64px;max-height:120px;margin:0 0 8px;padding:8px;font:14px/1.35 system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;background:#10161b;color:#e8eef1;border:1px solid #4a5f6e;border-radius:8px;resize:vertical;';
       var area = document.createElement('textarea');
       area.readOnly = true;
       area.value = report;
       area.setAttribute('aria-label', 'Redacted bug report');
-      area.style.cssText = 'box-sizing:border-box;width:100%;min-height:180px;margin:0 0 8px;padding:8px;font:12px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;background:#10161b;color:#e8eef1;border:1px solid #4a5f6e;border-radius:8px;';
+      area.style.cssText = 'box-sizing:border-box;width:100%;min-height:140px;margin:0 0 8px;padding:8px;font:12px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;background:#10161b;color:#e8eef1;border:1px solid #4a5f6e;border-radius:8px;';
       var row = document.createElement('div');
       row.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;';
       function btn(label) {
@@ -384,10 +539,40 @@ var advisor=null,MAIL_KEY='gk-company-desk:mail';
         b.style.cssText = 'min-height:44px;padding:0 12px;border-radius:8px;border:1px solid #4a5f6e;background:#2d3e4b;color:#f4f7f8;cursor:pointer;';
         return b;
       }
-      var copyBtn = btn('Copy again');
+      function composedReport() {
+        var next = reportWithDescription(report, what.value);
+        area.value = next;
+        rememberReport(next);
+        return next;
+      }
+      var sendBtn = btn('Send to Discord');
+      sendBtn.setAttribute('data-bug-report-send', cfg.id || 'bug');
+      sendBtn.style.cssText = 'min-height:44px;padding:0 12px;border-radius:8px;border:1px solid #c9a227;background:#c9a227;color:#1a1406;cursor:pointer;font-weight:700;';
+      sendBtn.addEventListener('click', function () {
+        if (sendBtn.disabled) return;
+        var diagnostics = composedReport();
+        sendBtn.disabled = true;
+        note.textContent = 'Sending bug report...';
+        cfg.core.sendBugReport({
+          script: cfg.name,
+          version: cfg.version,
+          description: what.value,
+          diagnostics: diagnostics,
+          player: currentPlayer(),
+        }, secrets()).then(function (result) {
+          note.textContent = result && result.message
+            ? result.message
+            : 'Could not send the bug report. Use Copy diagnostics or Open Torn Mail.';
+          if (!(result && result.ok)) sendBtn.disabled = false;
+        }).catch(function () {
+          note.textContent = 'Could not send the bug report. Use Copy diagnostics or Open Torn Mail.';
+          sendBtn.disabled = false;
+        });
+      });
+      var copyBtn = btn('Copy diagnostics');
       copyBtn.addEventListener('click', function () {
-        bugCopyText(area.value).then(function (ok) {
-          note.textContent = ok ? 'Diagnostics copied again.' : 'Copy failed. Select the report and copy it yourself.';
+        bugCopyText(composedReport()).then(function (ok) {
+          note.textContent = ok ? 'Diagnostics copied.' : 'Copy failed. Select the report and copy it yourself.';
         });
       });
       var mail = document.createElement('a');
@@ -395,31 +580,30 @@ var advisor=null,MAIL_KEY='gk-company-desk:mail';
       mail.target = '_blank';
       mail.rel = 'noopener noreferrer';
       mail.textContent = 'Open Torn Mail to OGChigs';
-      mail.style.cssText = 'min-height:44px;padding:0 12px;border-radius:8px;border:1px solid #c9a227;background:#c9a227;color:#1a1406;display:inline-flex;align-items:center;text-decoration:none;font-weight:700;';
+      mail.style.cssText = 'min-height:44px;padding:0 12px;border-radius:8px;border:1px solid #4a5f6e;background:#2d3e4b;color:#f4f7f8;display:inline-flex;align-items:center;text-decoration:none;';
+      mail.addEventListener('click', function () { composedReport(); });
       var closeBtn = btn('Close');
       closeBtn.addEventListener('click', closeModal);
+      row.appendChild(sendBtn);
       row.appendChild(copyBtn);
       row.appendChild(mail);
       row.appendChild(closeBtn);
       box.appendChild(title);
       box.appendChild(note);
+      box.appendChild(whatLabel);
+      box.appendChild(what);
       box.appendChild(area);
       box.appendChild(row);
       modal.appendChild(box);
       modal.addEventListener('click', function (ev) { if (ev.target === modal) closeModal(); });
       modal.addEventListener('keydown', function (ev) { if (ev.key === 'Escape') closeModal(); });
       host.appendChild(modal);
-      try { area.focus(); } catch (e) { /* ignore */ }
+      try { what.focus(); } catch (e) { /* ignore */ }
     }
 
     function openReport() {
       var report = buildReport();
-      var stash = {
-        at: Date.now(),
-        subject: '[BUG] ' + cfg.name + ' v' + cfg.version,
-        body: report,
-      };
-      bugWriteStash(cfg, stash);
+      rememberReport(report);
       return bugCopyText(report).then(function (ok) {
         showModal(report, ok);
         return ok;
@@ -477,7 +661,7 @@ var advisor=null,MAIL_KEY='gk-company-desk:mail';
       core: bugReportCore,
       id: 'gk-company',
       name: 'Grassy Knoll Company Desk',
-      version: '4.7.1',
+      version: '4.7.2',
       stashKey: 'gk-company-desk:bugReport',
       secrets: function () {
         var secrets = [];
@@ -487,6 +671,9 @@ var advisor=null,MAIL_KEY='gk-company-desk:mail';
       },
       keyConfigured: function () {
         try { return !!(advisor && advisor.bugKeyConfigured && advisor.bugKeyConfigured()); } catch (e) { return false; }
+      },
+      player: function () {
+        try { return advisor && advisor.bugPlayer ? advisor.bugPlayer() : ''; } catch (e) { return ''; }
       },
       state: function () {
         try { return advisor && advisor.bugState ? advisor.bugState() : { desk_open: !!document.getElementById('gk-company-desk') }; }
@@ -498,7 +685,7 @@ var advisor=null,MAIL_KEY='gk-company-desk:mail';
 
 function makeAdvisor(){
 // An industry has no defaults until its type has been selected from Torn's catalogue.
-const VERSION='4.7.1',GK=14821, own=(o,k)=>Object.prototype.hasOwnProperty.call(o||{},k), dict=()=>Object.create(null);
+const VERSION='4.7.2',GK=14821, own=(o,k)=>Object.prototype.hasOwnProperty.call(o||{},k), dict=()=>Object.create(null);
 let catalogOK=false;
 let category={name:'Unknown',products:dict(),roles:dict(),abilities:dict(),gains:dict(),tied:dict(),specials:[]},TYPE=null,P=category.products,R=category.roles;
 function number(v){if(typeof v!=='number'&&!(typeof v==='string'&&/^\d+(?:\.\d+)?$/.test(v.trim())))return null;const n=Number(v);return Number.isFinite(n)&&n>=0?n:null;}
@@ -1731,7 +1918,7 @@ function open(){if(root?.isConnected){root.focus();return;}injectCss();root=el('
  const head=cls('header','gkc-header',null,root),brand=cls('div','gkc-brand',null,head);cls('span','gkc-emblem','GK',brand);const mark=el('div',null,brand);cls('span','gkc-eyebrow','GRASSY KNOLL  /  DIRECTOR TOOLS',mark);cls('strong','gkc-wordmark','Company Desk',mark);const x=action(head,'×',closeDesk,'icon');x.setAttribute('aria-label','Close Company Desk');x.title='Close';
  const bar=cls('div','gkc-toolbar',null,root);viewHeading=cls('strong','gkc-freshness','',bar);refreshButton=action(bar,'Refresh',()=>connect(key,{keepTab:tab}),'primary');try{const reportBtn=ensureCompanyBugReporter().makeButton();reportBtn.className='gkc-report-bug';bar.appendChild(reportBtn);}catch(_){}body=cls('main','gkc-body',null,root);status=cls('p','gkc-status','Official API only · no automatic game actions.',root);status.id='gk-company-status';status.setAttribute('role','status');nav=cls('nav','gkc-nav',null,root);for(const t of sections)action(nav,t,async()=>{if(session?.expires<=Date.now()){if(validKey(renewKey())){tab=t;renew();}else lock('Session expired.');return;}tab=t;tlDraftSale=false;draw();if(isDirector()&&['Today','Team','Trains'].includes(t)){const token=session,rev=tlBook?.rev;await tlLoad(companyId);if(token===session&&tab===t&&rev!==tlBook?.rev&&!tlDraftSale)draw();}},'tab');action(bar,'Forget key',()=>{key='';storeKey(null);storeSet(AUTO_STORE,'0');lock('Signed out. Your key was removed from this device.');});root.addEventListener('keydown',e=>{if(e.key==='Escape')closeDesk();});hideLauncher();draw();root.focus();if(!session)autoConnect();}
 
-return {open,background,bugSecrets:function(){return [key,savedKey,PDA_KEY];},bugKeyConfigured:function(){return !!renewKey();},bugState:function(){return {desk_open:!!root,tab:tab,director:!!isDirector(),busy:!!busy,history_count:Array.isArray(history)?history.length:0,observed_at:observedAt||0};},guard:function(){if(session&&session.expires<=Date.now()){if(validKey(renewKey())){renew();return false;}lock("Session expired. Verify again.");return false;}return true;},test:{tlMatchNews,stockHealth,tlChase,tlRenewMessage,mergeBook,mergeReports,mergeProfit,mergeNews,mergeForecast,mergeTrials,backupParts,weekdayFactors,salesWeeks,weeklyGrowth,priceForecast,priceResponse,customerForecast,forecastState,forecastRecord,forecastProposal,nextCloseDay,parseNews,newsMerge,profitAddReports,tlImportTraining,newsText,starEstimate,nextSunday,profitWeeks,profitUpdate,profitFold,profitView,profitCells,profitDay,weekStart,closesSummary,tlIncome,hiringAdvice,measureTrainGain,applyTrainGain,TRAIN_GAIN,bankCapCheck,storageBasis,tlBuyerMessage,fitScores,scoreBasisText,salesCheckDetail,salesCheckLine,workGapLine,workBasisLine,apiErrorText,TERMS,tlUnitValue,diagnosticLines,todayPlan,employeeAlerts,tlOwedList,tlGeneration,triedValues,trainedStats,number,identity,loadCatalog,assign,staffing,roleStatScore,trainingPlan,statComponent,planOrder,normalize,tlEmpty,tlAmount,tlPeriod,tlValidate,tlTotals,tlSummary,tlCapacity,tlGain,tlCsv,pricingAdvice,snapshotCohorts,reportWindow,makeObservation,decisions,captureMix,layoutEvidence,appendReport,inspectTest,firstFullReportDay,shopEvidence,reconcileLedger,completeProducts,profileFor,selectTier}};
+return {open,background,bugSecrets:function(){return [key,savedKey,PDA_KEY];},bugKeyConfigured:function(){return !!renewKey();},bugState:function(){return {desk_open:!!root,tab:tab,director:!!isDirector(),busy:!!busy,history_count:Array.isArray(history)?history.length:0,observed_at:observedAt||0};},bugPlayer:function(){if(!session)return '';const name=String(session.name||'').trim();const id=session.actor?String(session.actor):'';if(name&&id)return name+' ['+id+']';return name||id;},guard:function(){if(session&&session.expires<=Date.now()){if(validKey(renewKey())){renew();return false;}lock("Session expired. Verify again.");return false;}return true;},test:{tlMatchNews,stockHealth,tlChase,tlRenewMessage,mergeBook,mergeReports,mergeProfit,mergeNews,mergeForecast,mergeTrials,backupParts,weekdayFactors,salesWeeks,weeklyGrowth,priceForecast,priceResponse,customerForecast,forecastState,forecastRecord,forecastProposal,nextCloseDay,parseNews,newsMerge,profitAddReports,tlImportTraining,newsText,starEstimate,nextSunday,profitWeeks,profitUpdate,profitFold,profitView,profitCells,profitDay,weekStart,closesSummary,tlIncome,hiringAdvice,measureTrainGain,applyTrainGain,TRAIN_GAIN,bankCapCheck,storageBasis,tlBuyerMessage,fitScores,scoreBasisText,salesCheckDetail,salesCheckLine,workGapLine,workBasisLine,apiErrorText,TERMS,tlUnitValue,diagnosticLines,todayPlan,employeeAlerts,tlOwedList,tlGeneration,triedValues,trainedStats,number,identity,loadCatalog,assign,staffing,roleStatScore,trainingPlan,statComponent,planOrder,normalize,tlEmpty,tlAmount,tlPeriod,tlValidate,tlTotals,tlSummary,tlCapacity,tlGain,tlCsv,pricingAdvice,snapshotCohorts,reportWindow,makeObservation,decisions,captureMix,layoutEvidence,appendReport,inspectTest,firstFullReportDay,shopEvidence,reconcileLedger,completeProducts,profileFor,selectTier}};
 }  function el(tag, attrs, children) {
     var n = document.createElement(tag);
     Object.entries(attrs || {}).forEach(function(entry) { if(entry[0]==='text')n.textContent=entry[1];else n.setAttribute(entry[0],entry[1]); });
@@ -1832,7 +2019,7 @@ return {open,background,bugSecrets:function(){return [key,savedKey,PDA_KEY];},bu
   }
   function ensureButton() {
     if(!document.body||document.getElementById('gk-company-launch'))return;
-    var b=el('button',{id:'gk-company-launch',type:'button',title:'Tap to open; drag to move. GK Company Desk v4.7.1','aria-label':'Open Company Desk. Drag to reposition.',text:'GK Co.'});
+    var b=el('button',{id:'gk-company-launch',type:'button',title:'Tap to open; drag to move. GK Company Desk v4.7.2','aria-label':'Open Company Desk. Drag to reposition.',text:'GK Co.'});
     b.style.cssText='position:fixed!important;left:50%!important;top:50%!important;right:auto!important;bottom:auto!important;transform:translate(-50%,-50%)!important;z-index:2147483645!important;display:block!important;visibility:visible!important;opacity:1!important;pointer-events:auto!important;touch-action:none!important;user-select:none!important;-webkit-user-select:none!important;-webkit-touch-callout:none!important;cursor:grab!important;background:#102b2b!important;color:#eef8f4!important;padding:11px 16px!important;min-height:44px!important;max-width:90vw!important;box-sizing:border-box!important;border:1px solid #4c8a5a!important;border-radius:8px!important;font:600 14px Arial,sans-serif!important;';
     wireDrag(b);document.body.appendChild(b);
     if(position===null)position=readPosition();

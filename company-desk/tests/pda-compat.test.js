@@ -19,8 +19,8 @@ test('the PDA key placeholder appears exactly once, in the PDA key constant', ()
   assert.equal(source.split('###PDA-APIKEY###').length - 1, 1);
   assert.match(source, /const PDA_KEY='###PDA-APIKEY###'/);
 });
-test('header declares only api.torn.com and no automatic-action permissions', () => {
+test('header declares api.torn.com plus the Discord bug-report host and no automatic-action permissions', () => {
   const header = source.slice(0, source.indexOf('// ==/UserScript=='));
-  assert.deepEqual([...header.matchAll(/@connect\s+(\S+)/g)].map(m => m[1]), ['api.torn.com']);
+  assert.deepEqual([...header.matchAll(/@connect\s+(\S+)/g)].map(m => m[1]), ['api.torn.com', 'deepwater-discord-bot.grassyknoll.workers.dev']);
   assert.doesNotMatch(source, /\.submit\(|\.click\(\)(?!;a\.remove)|dispatchEvent/);
 });

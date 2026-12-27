@@ -8,13 +8,16 @@ import { fileURLToPath } from 'node:url';
 const require = createRequire(import.meta.url);
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 
+const DISCORD_URL = 'https://deepwater-discord-bot.grassyknoll.workers.dev/api/bug-report';
+const DISCORD_HOST = 'deepwater-discord-bot.grassyknoll.workers.dev';
+
 const scripts = [
-  { file: 'mug-desk.user.js', name: 'Barracuda', version: '1.5.12' },
-  { file: 'poker-hud.user.js', name: 'Shark', version: '2.3.2' },
-  { file: 'twin.user.js', name: 'Angler', version: '1.9.3' },
-  { file: 'gk-company-desk.user.js', name: 'Grassy Knoll Company Desk', version: '4.7.1' },
-  { file: 'gk-oc-assistant.user.js', name: 'Grassy Knoll OC Assistant', version: '1.4.1' },
-  { file: 'gk-war-targets.user.js', name: 'Grassy Knoll War Targets', version: '2.0.4' },
+  { file: 'mug-desk.user.js', name: 'Barracuda', version: '1.5.13' },
+  { file: 'poker-hud.user.js', name: 'Shark', version: '2.3.3' },
+  { file: 'twin.user.js', name: 'Angler', version: '1.9.4' },
+  { file: 'gk-company-desk.user.js', name: 'Grassy Knoll Company Desk', version: '4.7.2' },
+  { file: 'gk-oc-assistant.user.js', name: 'Grassy Knoll OC Assistant', version: '1.4.2' },
+  { file: 'gk-war-targets.user.js', name: 'Grassy Knoll War Targets', version: '2.0.5' },
 ];
 
 function loadCore(file) {
@@ -25,6 +28,17 @@ function sourceOf(file) {
   return fs.readFileSync(path.join(root, file), 'utf8');
 }
 
+function headerOf(src) {
+  return src.slice(0, src.indexOf('// ==/UserScript=='));
+}
+
+function jsonResponse(status, body) {
+  return {
+    status,
+    text: async () => (typeof body === 'string' ? body : JSON.stringify(body)),
+  };
+}
+
 for (const script of scripts) {
   test(script.name + ' exposes bug-report helpers and Torn Mail URL', () => {
     const Core = loadCore(script.file);
@@ -32,14 +46,25 @@ for (const script of scripts) {
     assert.equal(Core.BUG_REPORT_XID, '2133812');
     assert.equal(Core.BUG_REPORT_MAIL_URL, 'https://www.torn.com/messages.php#/p=compose&XID=2133812');
     assert.equal(Core.BUG_REPORT_RING_MAX, 25);
+    assert.equal(Core.BUG_REPORT_DISCORD_URL, DISCORD_URL);
+    assert.equal(Core.BUG_REPORT_DISCORD_HOST, DISCORD_HOST);
     assert.equal(typeof Core.formatBugReport, 'function');
     assert.equal(typeof Core.redactBugText, 'function');
     assert.equal(typeof Core.createBugRing, 'function');
+    assert.equal(typeof Core.buildBugReportPayload, 'function');
+    assert.equal(typeof Core.interpretBugReportResponse, 'function');
+    assert.equal(typeof Core.sendBugReport, 'function');
     assert.match(src, /Report a bug/);
+    assert.match(src, /What happened\?/);
+    assert.match(src, /Send to Discord/);
+    assert.match(src, /Copy diagnostics/);
     assert.match(src, /Open Torn Mail to OGChigs/);
     assert.match(src, /messages\.php#\/p=compose&XID=2133812/);
     assert.match(src, /@version\s+/);
     assert.match(src, new RegExp('@version\\s+' + script.version.replace(/\./g, '\\.')));
+    assert.match(headerOf(src), new RegExp('@connect\\s+' + DISCORD_HOST.replace(/\./g, '\\.')));
+    assert.match(src, /deepwater-discord-bot\.grassyknoll\.workers\.dev\/api\/bug-report/);
+    assert.match(src, /GM_xmlhttpRequest/);
     assert.doesNotMatch(src, /Orca/);
     assert.doesNotMatch(src, /orca/);
   });
@@ -126,6 +151,112 @@ for (const script of scripts) {
     assert.equal(Core.isFreshBugStash({ at: now - 4 * 60 * 1000, body }, now), false);
     assert.equal(Core.isFreshBugStash({ at: now - 1000, body: 'hello' }, now), false);
   });
+
+  test(script.name + ' builds a redacted Discord bug-report payload', () => {
+    const Core = loadCore(script.file);
+    const key = 'AbCdEfGhIjKlMnOp';
+    const payload = Core.buildBugReportPayload({
+      script: script.name,
+      version: script.version,
+      description: 'HUD froze after key=' + key,
+      diagnostics: '[BUG REPORT] ' + script.name + ' v' + script.version + '\nstate: token=SECRETTOKEN99\n',
+      player: 'Ken [2133812] key=' + key,
+    }, [key, 'SECRETTOKEN99']);
+
+    assert.equal(payload.script, script.name);
+    assert.equal(payload.version, script.version);
+    assert.equal(payload.description.includes(key), false);
+    assert.match(payload.description, /key=\[redacted\]/);
+    assert.equal(payload.diagnostics.includes('SECRETTOKEN99'), false);
+    assert.match(payload.diagnostics, /token=\[redacted\]/);
+    assert.equal(payload.player.includes(key), false);
+    assert.match(payload.player, /Ken \[2133812\]/);
+    assert.deepEqual(Object.keys(payload).sort(), ['description', 'diagnostics', 'player', 'script', 'version']);
+  });
+
+  test(script.name + ' treats Discord 200 as success and 429 as a fallback error', () => {
+    const Core = loadCore(script.file);
+    const ok = Core.interpretBugReportResponse(200, JSON.stringify({ ok: true, reportId: 'BUG-ABC123', messageId: '99' }));
+    assert.equal(ok.ok, true);
+    assert.equal(ok.reportId, 'BUG-ABC123');
+    assert.equal(ok.message, 'Bug report sent (BUG-ABC123).');
+
+    const limited = Core.interpretBugReportResponse(429, JSON.stringify({ ok: false }));
+    assert.equal(limited.ok, false);
+    assert.equal(limited.status, 429);
+    assert.match(limited.message, /Copy diagnostics or Open Torn Mail/);
+
+    const failed = Core.interpretBugReportResponse(500, 'nope');
+    assert.equal(failed.ok, false);
+    assert.match(failed.message, /Copy diagnostics or Open Torn Mail/);
+  });
+
+  test(script.name + ' POSTs the Discord payload and falls back after a network error', async () => {
+    const Core = loadCore(script.file);
+    const key = 'AbCdEfGhIjKlMnOp';
+    const calls = [];
+    const input = {
+      script: script.name,
+      version: script.version,
+      description: 'Table froze with key=' + key,
+      diagnostics: 'diagnostics key=' + key,
+      player: 'Ken',
+    };
+
+    const sent = await Core.sendBugReport(input, [key], {
+      fetch: async (url, init) => {
+        calls.push({ via: 'fetch', url, init });
+        return jsonResponse(200, { ok: true, reportId: 'BUG-SEND01', messageId: 'm1' });
+      },
+      gmRequest: () => { throw new Error('GM should not run after fetch success'); },
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, DISCORD_URL);
+    assert.equal(calls[0].init.method, 'POST');
+    assert.equal(calls[0].init.headers['Content-Type'], 'application/json');
+    const body = JSON.parse(calls[0].init.body);
+    assert.equal(body.script, script.name);
+    assert.equal(body.version, script.version);
+    assert.equal(body.description.includes(key), false);
+    assert.equal(body.diagnostics.includes(key), false);
+    assert.equal(body.player, 'Ken');
+    assert.equal(sent.ok, true);
+    assert.equal(sent.reportId, 'BUG-SEND01');
+    assert.equal(sent.message, 'Bug report sent (BUG-SEND01).');
+
+    const limited = await Core.sendBugReport(input, [key], {
+      fetch: async () => jsonResponse(429, { ok: false }),
+      gmRequest: () => { throw new Error('GM should not run after HTTP 429'); },
+    });
+    assert.equal(limited.ok, false);
+    assert.equal(limited.status, 429);
+    assert.match(limited.message, /Copy diagnostics or Open Torn Mail/);
+
+    const gmCalls = [];
+    const fallback = await Core.sendBugReport(input, [key], {
+      fetch: async () => { throw new Error('offline'); },
+      gmRequest: (opts) => {
+        gmCalls.push(opts);
+        opts.onload({ status: 200, responseText: JSON.stringify({ ok: true, reportId: 'BUG-GM0001', messageId: 'm2' }) });
+      },
+    });
+    assert.equal(gmCalls.length, 1);
+    assert.equal(gmCalls[0].method, 'POST');
+    assert.equal(gmCalls[0].url, DISCORD_URL);
+    assert.equal(gmCalls[0].headers['Content-Type'], 'application/json');
+    const gmBody = JSON.parse(gmCalls[0].data);
+    assert.equal(gmBody.script, script.name);
+    assert.equal(fallback.ok, true);
+    assert.equal(fallback.reportId, 'BUG-GM0001');
+
+    const network = await Core.sendBugReport(input, [key], {
+      fetch: async () => { throw new Error('offline'); },
+      gmRequest: (opts) => { opts.onerror(); },
+    });
+    assert.equal(network.ok, false);
+    assert.equal(network.status, 0);
+    assert.match(network.message, /Copy diagnostics or Open Torn Mail/);
+  });
 }
 
 test('Barracuda bug reporting stays isolated from other Deepwater scripts', () => {
@@ -133,14 +264,14 @@ test('Barracuda bug reporting stays isolated from other Deepwater scripts', () =
   assert.doesNotMatch(src, /Orca/);
   assert.doesNotMatch(src, /orca/);
   assert.match(src, /Report a bug/);
+  assert.match(src, /Send to Discord/);
 });
 
 test('Shark bug reporting stays a poker HUD with no Torn API calls', () => {
   const src = sourceOf('poker-hud.user.js');
-  assert.doesNotMatch(src, /\bfetch\s*\(/);
-  assert.doesNotMatch(src, /XMLHttpRequest/);
-  assert.doesNotMatch(src, /GM_xmlhttpRequest/);
   assert.doesNotMatch(src, /api\.torn\.com/);
   assert.match(src, /messages\.php/);
   assert.match(src, /Report a bug/);
+  assert.match(src, /Send to Discord/);
+  assert.match(src, /deepwater-discord-bot\.grassyknoll\.workers\.dev\/api\/bug-report/);
 });

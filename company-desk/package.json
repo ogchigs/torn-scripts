@@ -1,6 +1,6 @@
 {
   "name": "gk-company-desk",
-  "version": "4.7.1",
+  "version": "4.7.2",
   "private": true,
   "description": "Grassy Knoll Company Desk userscript: tests and tools. The script itself is ../gk-company-desk.user.js.",
   "scripts": {
