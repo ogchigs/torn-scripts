@@ -4,7 +4,7 @@ Angler is a Deepwater Services userscript for Torn that estimates a player's **D
 
 - **Advanced Search / User List** (`page.php?sid=UserList`, `loader.php?sid=UserList`): scan the visible players, then filter and sort them by estimated warrant.
 - **Player profiles** (`profiles.php?XID=...`): a card with the full estimate, crime-skill clues, and any regular player bounties (listed separately from the arrest warrant).
-- **Attack page** (`loader.php?sid=attack&user2ID=...`): a small banner with the estimated warrant range, so you can decide between Arrest and Leave / Hospitalize / Mug.
+- **Attack page** (`page.php?sid=attack&user2ID=...`, `loader.php?sid=attack&user2ID=...`): a small banner with the estimated warrant range, so you can decide between Arrest and Leave / Hospitalize / Mug. The banner mounts in Torn's content column as a compact horizontal bar.
 
 Angler only displays information. It never clicks, attacks, or submits anything on Torn.
 
@@ -111,9 +111,14 @@ Angler calls `api.torn.com` for Torn data. It does not click, attack, or submit 
 
 **Report a bug** copies a redacted plain-text diagnostics report, shows that report in a dialog, and lets you type an optional **What happened?** note. **Send to Discord** posts the redacted report. **Copy diagnostics** and **Open Torn Mail to OGChigs** at `https://www.torn.com/messages.php#/p=compose&XID=2133812` stay available if send fails. If Torn Mail compose to that ID opens within 3 minutes, Angler fills the subject and body. **Copy Diag** still copies the older JSON snapshot without opening mail. `hasApiKey` / `key_configured` are booleans only. The key value, `key=` query parameters, tokens, cookies, and webhook URLs are stripped before copy or send.
 
-## 1.9.3 changes
+## 1.9.4 changes
 
 - **Report a bug** can send the redacted diagnostics to Discord in one tap. Copy and Torn Mail remain as fallbacks.
+
+## 1.9.3 changes
+
+- Attack-page warrant banner mounts in `.content-wrapper` instead of `#mainContainer`, so it stays a compact horizontal bar and does not stretch into a full-height left column on `page.php?sid=attack`.
+- Banner CSS keeps a content-sized height on desktop and Torn PDA, and **Report a bug**, **Copy Diag**, and **API Key** stay on the bar.
 
 ## 1.9.2 changes
 
@@ -199,5 +204,5 @@ Angler calls `api.torn.com` for Torn data. It does not click, attack, or submit 
 
 - `../twin.user.js`: the userscript (source of truth; the update URL points here).
 - `twin/README.md`: this documentation.
-- `twin/test-model.mjs`: Node tests for the model, filters, range slider, pre-filter, Hide Traveling, Time since last jail, Auto-Deep-Check, Saved Targets, Crimes 1.0, Auto-scan, diagnostics sanitizing, Feedback mail URL, User List sort stability, v1.3.0 scan/cache/rate-limit rules, the same-day jail guard, Graffiti and Search-for-Cash exclusion, calibrated 0.55×–2.0× band, telemetry sanitizer, Hide Recently Arrested, Hide inactive over 30 days, slider hit-testing, and page routing (`node twin/test-model.mjs` from the repository root). Calibration checks that need local research files skip cleanly when those files are absent. Recent-arrest tests use synthetic attack rows only.
+- `twin/test-model.mjs`: Node tests for the model, filters, range slider, pre-filter, Hide Traveling, Time since last jail, Auto-Deep-Check, Saved Targets, Crimes 1.0, Auto-scan, diagnostics sanitizing, Feedback mail URL, User List sort stability, v1.3.0 scan/cache/rate-limit rules, the same-day jail guard, Graffiti and Search-for-Cash exclusion, calibrated 0.55×–2.0× band, telemetry sanitizer, Hide Recently Arrested, Hide inactive over 30 days, slider hit-testing, page routing, and attack-page banner mounting (`node twin/test-model.mjs` from the repository root). Calibration checks that need local research files skip cleanly when those files are absent. Recent-arrest tests use synthetic attack rows only.
 - `twin/collector/`: optional Cloudflare Worker + D1 collector template (`worker.js`, `schema.sql`, `wrangler.toml.example`, `README.md`) for the opt-in arrest telemetry endpoint.
