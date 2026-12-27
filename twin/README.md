@@ -109,7 +109,11 @@ Angler calls `api.torn.com` for Torn data. It does not click, attack, or submit 
 
 ## Report a bug and Copy Diagnostics
 
-**Report a bug** copies a redacted plain-text diagnostics report, shows that report in a dialog, and offers **Open Torn Mail to OGChigs** at `https://www.torn.com/messages.php#/p=compose&XID=2133812`. If Torn Mail compose to that ID opens within 3 minutes, Angler fills the subject and body. You describe what happened and send the mail yourself. **Copy Diag** still copies the older JSON snapshot without opening mail. `hasApiKey` / `key_configured` are booleans only. The key value, `key=` query parameters, tokens, cookies, and webhook URLs are stripped before copy.
+**Report a bug** copies a redacted plain-text diagnostics report, shows that report in a dialog, and lets you type an optional **What happened?** note. **Send to Discord** posts the redacted report. **Copy diagnostics** and **Open Torn Mail to OGChigs** at `https://www.torn.com/messages.php#/p=compose&XID=2133812` stay available if send fails. If Torn Mail compose to that ID opens within 3 minutes, Angler fills the subject and body. **Copy Diag** still copies the older JSON snapshot without opening mail. `hasApiKey` / `key_configured` are booleans only. The key value, `key=` query parameters, tokens, cookies, and webhook URLs are stripped before copy or send.
+
+## 1.9.3 changes
+
+- **Report a bug** can send the redacted diagnostics to Discord in one tap. Copy and Torn Mail remain as fallbacks.
 
 ## 1.9.2 changes
 

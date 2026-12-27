@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Angler — Torn Warrants & Arrests
 // @namespace    twin
-// @version      1.9.2
+// @version      1.9.3
 // @description  Deepwater Services warrant and arrest helper for Torn: Detective Agency wanted-reward estimates, Advanced Search range slider, auto-Deep-Check, Crimes 1.0 estimates, Auto-scan, Feedback, Copy Diagnostics, and optional arrest telemetry.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/ogchigs/torn-scripts/main/twin.user.js
@@ -17,6 +17,7 @@
 // @grant        GM_xmlhttpRequest
 // @grant        GM_registerMenuCommand
 // @connect      api.torn.com
+// @connect      deepwater-discord-bot.grassyknoll.workers.dev
 // @connect      *
 // @run-at       document-idle
 // ==/UserScript==
@@ -32,7 +33,7 @@
   // CORE: pure model, skill tiebreakers, filtering & sorting (Node-tested)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.9.2';
+    const VERSION = '1.9.3';
     const CAT_KEYS = [
       'vandalism',
       'theft',
@@ -2162,7 +2163,7 @@
       try { stateJson = JSON.stringify(state); } catch (e) { stateJson = '{}'; }
       const lines = [
         '[BUG REPORT] ' + name + ' v' + version,
-        'What happened: (describe briefly here)',
+        'What happened: ' + (String(i.what_happened || '').trim() ? redactBugText(String(i.what_happened).trim(), secrets) : '(describe briefly here)'),
         '',
         '--- DIAGNOSTICS ---',
         'script: ' + name,
@@ -2177,6 +2178,127 @@
         '--- END DIAGNOSTICS ---',
       ];
       return redactBugText(lines.join('\n'), secrets);
+    }
+
+
+    const BUG_REPORT_DISCORD_URL = 'https://deepwater-discord-bot.grassyknoll.workers.dev/api/bug-report';
+    const BUG_REPORT_DISCORD_HOST = 'deepwater-discord-bot.grassyknoll.workers.dev';
+
+    function applyBugWhatHappened(report, description, secrets) {
+      const text = redactBugText(description == null ? '' : String(description), secrets).trim();
+      const line = 'What happened: ' + (text || '(describe briefly here)');
+      const raw = String(report || '');
+      if (/^What happened: .*$/m.test(raw)) return raw.replace(/^What happened: .*$/m, line);
+      return raw;
+    }
+
+    function buildBugReportPayload(input, secrets) {
+      const i = input && typeof input === 'object' ? input : {};
+      const description = redactBugText(i.description == null ? '' : String(i.description), secrets).trim().slice(0, 2000);
+      const diagnostics = redactBugText(i.diagnostics == null ? '' : String(i.diagnostics), secrets);
+      const payload = {
+        script: String(i.script || ''),
+        version: String(i.version || ''),
+        description: description,
+        diagnostics: diagnostics,
+      };
+      const player = redactBugText(i.player == null ? '' : String(i.player), secrets).trim().slice(0, 80);
+      if (player) payload.player = player;
+      return payload;
+    }
+
+    function interpretBugReportResponse(status, bodyText) {
+      let data = null;
+      try { data = bodyText ? JSON.parse(String(bodyText)) : null; } catch (e) { data = null; }
+      const code = Number(status) || 0;
+      if (code === 200 && data && data.ok === true && data.reportId) {
+        return {
+          ok: true,
+          status: 200,
+          reportId: String(data.reportId),
+          messageId: data.messageId == null ? '' : String(data.messageId),
+          message: 'Bug report sent (' + String(data.reportId) + ').',
+        };
+      }
+      if (code === 429) {
+        return {
+          ok: false,
+          status: 429,
+          message: 'Rate limited. Use Copy diagnostics or Open Torn Mail.',
+        };
+      }
+      return {
+        ok: false,
+        status: code,
+        message: 'Could not send the bug report. Use Copy diagnostics or Open Torn Mail.',
+      };
+    }
+
+    function bugReportGmRequest() {
+      if (typeof GM_xmlhttpRequest === 'function') return GM_xmlhttpRequest;
+      try {
+        if (typeof GM !== 'undefined' && GM) return GM.xmlHttpRequest || GM.xmlhttpRequest || null;
+      } catch (e) { /* ignore */ }
+      return null;
+    }
+
+    function sendBugReport(input, secrets, transports) {
+      const payload = buildBugReportPayload(input, secrets);
+      const body = JSON.stringify(payload);
+      const url = BUG_REPORT_DISCORD_URL;
+      const fetchFn = transports && Object.prototype.hasOwnProperty.call(transports, 'fetch')
+        ? transports.fetch
+        : (typeof fetch === 'function' ? fetch : null);
+      const gmFn = transports && Object.prototype.hasOwnProperty.call(transports, 'gmRequest')
+        ? transports.gmRequest
+        : bugReportGmRequest();
+
+      function viaFetch() {
+        if (typeof fetchFn !== 'function') return Promise.reject(new Error('fetch unavailable'));
+        return fetchFn(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: body,
+          credentials: 'omit',
+        }).then(function (res) {
+          const read = res && typeof res.text === 'function' ? res.text() : Promise.resolve((res && res.text) || '');
+          return Promise.resolve(read).then(function (text) {
+            return { status: res.status, text: text };
+          });
+        });
+      }
+
+      function viaGm() {
+        if (typeof gmFn !== 'function') return Promise.reject(new Error('GM_xmlhttpRequest unavailable'));
+        return new Promise(function (resolve, reject) {
+          try {
+            gmFn({
+              method: 'POST',
+              url: url,
+              headers: { 'Content-Type': 'application/json' },
+              data: body,
+              anonymous: true,
+              timeout: 15000,
+              onload: function (res) { resolve({ status: res && res.status, text: (res && res.responseText) || '' }); },
+              onerror: function () { reject(new Error('network')); },
+              ontimeout: function () { reject(new Error('timeout')); },
+            });
+          } catch (e) { reject(e); }
+        });
+      }
+
+      return viaFetch().catch(function () { return viaGm(); }).then(function (res) {
+        const result = interpretBugReportResponse(res.status, res.text);
+        result.payload = payload;
+        return result;
+      }).catch(function () {
+        return {
+          ok: false,
+          status: 0,
+          payload: payload,
+          message: 'Could not send the bug report. Use Copy diagnostics or Open Torn Mail.',
+        };
+      });
     }
 
     function isFreshBugStash(stash, now) {
@@ -2343,7 +2465,9 @@
       RANGE_THUMB_PX,
       attachLastAction,
       BUG_REPORT_XID, BUG_REPORT_MAIL_URL, BUG_REPORT_RING_MAX, BUG_REPORT_STASH_MS,
+      BUG_REPORT_DISCORD_URL, BUG_REPORT_DISCORD_HOST,
       redactBugText, redactBugUrl, createBugRing, formatBugReport, isFreshBugStash, isBugMailCompose,
+      applyBugWhatHappened, buildBugReportPayload, interpretBugReportResponse, sendBugReport,
     };
   })();
 
@@ -2666,6 +2790,25 @@
       modal = null;
     }
 
+    function reportWithDescription(report, description) {
+      return cfg.core.applyBugWhatHappened(report, description, secrets());
+    }
+
+    function currentPlayer() {
+      try {
+        var value = cfg.player ? cfg.player() : '';
+        return value == null ? '' : String(value);
+      } catch (e) { return ''; }
+    }
+
+    function rememberReport(report) {
+      bugWriteStash(cfg, {
+        at: Date.now(),
+        subject: '[BUG] ' + cfg.name + ' v' + cfg.version,
+        body: report,
+      });
+    }
+
     function showModal(report, copied) {
       closeModal();
       var host = cfg.mount || document.body;
@@ -2682,15 +2825,27 @@
       title.style.cssText = 'display:block;margin:0 0 8px;font-size:16px;';
       var note = document.createElement('p');
       note.setAttribute('role', 'status');
+      note.setAttribute('aria-live', 'polite');
       note.style.cssText = 'margin:0 0 8px;';
       note.textContent = copied
-        ? 'Diagnostics copied. Describe what happened in the mail, then paste if the body is empty. Nothing is sent automatically.'
-        : 'Clipboard copy failed. Select the report below and copy it yourself, then open Torn Mail.';
+        ? 'Describe what happened, then send to Discord. Copy diagnostics or Torn Mail still work if send fails.'
+        : 'Clipboard copy failed. You can still send to Discord, or select the report and copy it yourself.';
+      var whatLabel = document.createElement('label');
+      var whatId = (cfg.id || 'bug') + '-bug-what';
+      whatLabel.setAttribute('for', whatId);
+      whatLabel.textContent = 'What happened?';
+      whatLabel.style.cssText = 'display:block;margin:0 0 4px;font-size:13px;';
+      var what = document.createElement('textarea');
+      what.id = whatId;
+      what.setAttribute('aria-label', 'What happened?');
+      what.setAttribute('placeholder', 'Optional. Short description.');
+      what.rows = 3;
+      what.style.cssText = 'box-sizing:border-box;width:100%;min-height:64px;max-height:120px;margin:0 0 8px;padding:8px;font:14px/1.35 system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;background:#10161b;color:#e8eef1;border:1px solid #4a5f6e;border-radius:8px;resize:vertical;';
       var area = document.createElement('textarea');
       area.readOnly = true;
       area.value = report;
       area.setAttribute('aria-label', 'Redacted bug report');
-      area.style.cssText = 'box-sizing:border-box;width:100%;min-height:180px;margin:0 0 8px;padding:8px;font:12px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;background:#10161b;color:#e8eef1;border:1px solid #4a5f6e;border-radius:8px;';
+      area.style.cssText = 'box-sizing:border-box;width:100%;min-height:140px;margin:0 0 8px;padding:8px;font:12px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;background:#10161b;color:#e8eef1;border:1px solid #4a5f6e;border-radius:8px;';
       var row = document.createElement('div');
       row.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;';
       function btn(label) {
@@ -2700,10 +2855,40 @@
         b.style.cssText = 'min-height:44px;padding:0 12px;border-radius:8px;border:1px solid #4a5f6e;background:#2d3e4b;color:#f4f7f8;cursor:pointer;';
         return b;
       }
-      var copyBtn = btn('Copy again');
+      function composedReport() {
+        var next = reportWithDescription(report, what.value);
+        area.value = next;
+        rememberReport(next);
+        return next;
+      }
+      var sendBtn = btn('Send to Discord');
+      sendBtn.setAttribute('data-bug-report-send', cfg.id || 'bug');
+      sendBtn.style.cssText = 'min-height:44px;padding:0 12px;border-radius:8px;border:1px solid #c9a227;background:#c9a227;color:#1a1406;cursor:pointer;font-weight:700;';
+      sendBtn.addEventListener('click', function () {
+        if (sendBtn.disabled) return;
+        var diagnostics = composedReport();
+        sendBtn.disabled = true;
+        note.textContent = 'Sending bug report...';
+        cfg.core.sendBugReport({
+          script: cfg.name,
+          version: cfg.version,
+          description: what.value,
+          diagnostics: diagnostics,
+          player: currentPlayer(),
+        }, secrets()).then(function (result) {
+          note.textContent = result && result.message
+            ? result.message
+            : 'Could not send the bug report. Use Copy diagnostics or Open Torn Mail.';
+          if (!(result && result.ok)) sendBtn.disabled = false;
+        }).catch(function () {
+          note.textContent = 'Could not send the bug report. Use Copy diagnostics or Open Torn Mail.';
+          sendBtn.disabled = false;
+        });
+      });
+      var copyBtn = btn('Copy diagnostics');
       copyBtn.addEventListener('click', function () {
-        bugCopyText(area.value).then(function (ok) {
-          note.textContent = ok ? 'Diagnostics copied again.' : 'Copy failed. Select the report and copy it yourself.';
+        bugCopyText(composedReport()).then(function (ok) {
+          note.textContent = ok ? 'Diagnostics copied.' : 'Copy failed. Select the report and copy it yourself.';
         });
       });
       var mail = document.createElement('a');
@@ -2711,31 +2896,30 @@
       mail.target = '_blank';
       mail.rel = 'noopener noreferrer';
       mail.textContent = 'Open Torn Mail to OGChigs';
-      mail.style.cssText = 'min-height:44px;padding:0 12px;border-radius:8px;border:1px solid #c9a227;background:#c9a227;color:#1a1406;display:inline-flex;align-items:center;text-decoration:none;font-weight:700;';
+      mail.style.cssText = 'min-height:44px;padding:0 12px;border-radius:8px;border:1px solid #4a5f6e;background:#2d3e4b;color:#f4f7f8;display:inline-flex;align-items:center;text-decoration:none;';
+      mail.addEventListener('click', function () { composedReport(); });
       var closeBtn = btn('Close');
       closeBtn.addEventListener('click', closeModal);
+      row.appendChild(sendBtn);
       row.appendChild(copyBtn);
       row.appendChild(mail);
       row.appendChild(closeBtn);
       box.appendChild(title);
       box.appendChild(note);
+      box.appendChild(whatLabel);
+      box.appendChild(what);
       box.appendChild(area);
       box.appendChild(row);
       modal.appendChild(box);
       modal.addEventListener('click', function (ev) { if (ev.target === modal) closeModal(); });
       modal.addEventListener('keydown', function (ev) { if (ev.key === 'Escape') closeModal(); });
       host.appendChild(modal);
-      try { area.focus(); } catch (e) { /* ignore */ }
+      try { what.focus(); } catch (e) { /* ignore */ }
     }
 
     function openReport() {
       var report = buildReport();
-      var stash = {
-        at: Date.now(),
-        subject: '[BUG] ' + cfg.name + ' v' + cfg.version,
-        body: report,
-      };
-      bugWriteStash(cfg, stash);
+      rememberReport(report);
       return bugCopyText(report).then(function (ok) {
         showModal(report, ok);
         return ok;
