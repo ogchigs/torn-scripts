@@ -4,7 +4,7 @@ Personal Torn userscripts. Each script is self-contained and installs from its r
 
 ## Angler — Torn Warrants & Arrests
 
-`twin.user.js` is Angler, the Deepwater Services warrant and arrest helper (formerly TWIN). Version 1.9.0 estimates Detective Agency wanted rewards on Advanced Search, player profiles, and attack pages. The filename stays `twin.user.js` so existing Tampermonkey and Torn PDA installs keep auto-updating. Saved API keys and settings stay on the existing `twin_*` storage keys.
+`twin.user.js` is Angler, the Deepwater Services warrant and arrest helper (formerly TWIN). Version 1.9.1 estimates Detective Agency wanted rewards on Advanced Search, player profiles, and attack pages. The filename stays `twin.user.js` so existing Tampermonkey and Torn PDA installs keep auto-updating. Saved API keys and settings stay on the existing `twin_*` storage keys. On Tampermonkey, click **API Key** or **Set Torn API Key**, or use the Tampermonkey menu item **Set Torn API Key**. A Public key is enough. Torn PDA can still inject its key automatically.
 
 Install: [twin.user.js](https://raw.githubusercontent.com/ogchigs/torn-scripts/main/twin.user.js)
 
@@ -17,7 +17,7 @@ node twin/test-model.mjs
 
 ## Shark - Torn Poker HUD
 
-`poker-hud.user.js` is a 100% local, strictly read-only Texas Hold'em HUD for Torn PDA and desktop Tampermonkey / Violentmonkey. Version 2.3.0 keeps every read on the visible table DOM.
+`poker-hud.user.js` is a 100% local, strictly read-only Texas Hold'em HUD for Torn PDA and desktop Tampermonkey / Violentmonkey. Version 2.3.1 keeps every read on the visible table DOM. Shark does not use the Torn API and does not need an API key.
 
 - Live win equity, pot odds, clean outs, SPR, and a color-coded FOLD / CHECK / CALL / RAISE pill
 - Optional on-screen glow on Torn's matching action button for the current Shark recommendation
@@ -41,7 +41,7 @@ node --test tests/poker-hud.test.mjs
 
 ## Barracuda
 
-`mug-desk.user.js` is the personal mugging helper. Version 1.5.6 watches Russian Roulette and Hold'em tables from the open page only, then shows a one-tap Attack banner with FFScouter battle-stat estimates. Attack and Profile stay ordinary links you tap yourself. Switching Hold'em rooms resets the exit monitor so a table change does not fire cash-out alerts. Radar access is paid by sending Xanax to OGChigs [2133812] with the message Barracuda. Settings shows subscription status, remaining time, expiry, and Xanax credited.
+`mug-desk.user.js` is the personal mugging helper. Version 1.5.10 watches Russian Roulette and Hold'em tables from the open page only, then shows a one-tap Attack banner with FFScouter battle-stat estimates. On Tampermonkey, open Barracuda and click **API Key** or **Set Torn API Key**, or use the Tampermonkey menu item **Set Torn API Key**. Barracuda needs a Limited Access key. Torn PDA can still inject its key automatically. Attack and Profile stay ordinary links you tap yourself. Switching Hold'em rooms resets the exit monitor so a table change does not fire cash-out alerts. Radar access is paid by sending Xanax to OGChigs [2133812] with the message Barracuda. Settings shows subscription status, remaining time, expiry, and Xanax credited.
 
 Tests:
 

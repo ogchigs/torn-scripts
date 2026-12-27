@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Shark
 // @namespace    https://github.com/ogchigs/torn-scripts
-// @version      2.3.0
+// @version      2.3.1
 // @description  100% local, read-only Torn PDA & desktop Texas Hold'em HUD: profile-weighted equity, exploitative advice, board danger, showdown memory, table softness, and on-screen action highlighting.
 // @author       OGChigs
 // @match        *://www.torn.com/page.php?sid=holdem*
@@ -21,7 +21,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '2.3.0';
+  const VERSION = '2.3.1';
   const INACTIVE_SEAT_RE = /\b(fold(?:ed)?|waiting\s*bb|wait(?:ing)?\s+for\s+bb|sit(?:ting)?\s*out|away|joining|empty|open\s*seat|bust(?:ed)?|out)\b/i;
   const HIGHLIGHT_CLASSES = [
     'shark-btn-highlight',
@@ -2634,6 +2634,7 @@
 
   function renderSettingsTab() {
     const box = h('div');
+    box.append(h('div', { class: 'note' }, 'No Torn API key is required. Shark reads only the Hold\'em table already on this page and never calls the Torn API.'));
     box.append(h('div', { class: 'muted' }, 'Mode'));
     const mode = h('select');
     ['tight', 'balanced', 'aggressive'].forEach((m) => {

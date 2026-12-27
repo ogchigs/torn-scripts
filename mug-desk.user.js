@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Barracuda
 // @namespace    mug-desk
-// @version      1.5.9
+// @version      1.5.10
 // @description  Personal mugging helper for Torn: a small target watchlist with hospital countdowns, an Item Market highlighter, a profit log, Russian Roulette and Hold'em exit alerts, and the 24/7 Barracuda Radar feed. Uses only your own Limited Access API key. Never attacks or clicks for you.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/ogchigs/torn-scripts/main/mug-desk.user.js
@@ -14,6 +14,7 @@
 // @grant        GM_setValue
 // @grant        GM_deleteValue
 // @grant        GM_xmlhttpRequest
+// @grant        GM_registerMenuCommand
 // @connect      api.torn.com
 // @connect      weav3r.dev
 // @connect      tornexchange.com
@@ -52,7 +53,7 @@
   // CORE: pure logic, no browser access (tested in Node)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.5.9';
+    const VERSION = '1.5.10';
     const LIMITS = {
       callsPerMinute: 40,
       windowMs: 60000,
@@ -2120,9 +2121,14 @@
   const pdaGet = typeof PDA_httpGet === 'function' ? PDA_httpGet : null;
   let keyInUrl = !gmRequest && !pdaGet; // a plain fetch sends the key the simple way, without a CORS preflight
 
+  function usableApiKey(value) {
+    const key = String(value || '').trim();
+    if (!key || key === PDA_KEY || key === '###PDA-APIKEY###') return '';
+    return key;
+  }
   function apiKey() {
-    const own = store.get('key', '');
-    if (typeof own === 'string' && own) return own;
+    const own = usableApiKey(store.get('key', ''));
+    if (own) return own;
     return pdaKeyReady && getSettings().usePdaKey ? PDA_KEY : '';
   }
 
@@ -3985,7 +3991,11 @@
   .toast-copy { flex: 1 1 auto; min-width: 0; display: grid; gap: 1px; }
   .toast-title { font-size: 11px; font-weight: 650; color: var(--brass); letter-spacing: .02em; }
   .toast span { flex: 1 1 auto; min-width: 0; max-height: 2.6em; font-size: 13px; line-height: 1.25; overflow: hidden; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
-  .panel-head { flex: none; padding: 10px 12px 8px; font-weight: 700; letter-spacing: .02em; border-bottom: 1px solid var(--line); }
+  .panel-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px 8px; font-weight: 700; letter-spacing: .02em; border-bottom: 1px solid var(--line); }
+  .panel-head .key-head { min-height: 36px; padding: 0 10px; font-size: 13px; font-weight: 650; }
+  .key-banner { flex: none; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; background: #4a3b12; color: #f6d98a; border-bottom: 1px solid var(--brass); }
+  .key-banner span { flex: 1 1 12em; min-width: 0; font-size: 13px; line-height: 1.3; }
+  .key-banner button { flex: none; }
   .license-pill, .status-badge { display: inline-flex; align-items: center; min-height: 28px; margin: 0 0 8px; padding: 0 10px; border: 1px solid var(--line); border-radius: 999px; color: var(--mint); font-size: 13px; font-weight: 650; }
   .status-badge.subscribe, .status-badge.expired { color: var(--brass); border-color: var(--brass); }
   .status-badge.owner, .status-badge.active { color: var(--mint); }
@@ -4101,8 +4111,15 @@
     }, label))),
     h('button', { type: 'button', class: 'close', 'aria-label': 'Close Barracuda', onclick: () => toggleDrawer(false) }, 'Close'));
   const body = h('div', { class: 'body' });
-  const panelHead = h('div', { class: 'panel-head' }, 'Barracuda');
-  const drawer = h('section', { class: 'drawer', 'aria-label': 'Barracuda', hidden: true }, panelHead, tabBar, message, body);
+  const keyHeadBtn = h('button', {
+    type: 'button', class: 'key-head', 'aria-label': 'Set Torn API Key',
+    onclick: () => openApiKeySetup(),
+  }, 'API Key');
+  const panelHead = h('div', { class: 'panel-head' }, h('span', null, 'Barracuda'), keyHeadBtn);
+  const keyBannerText = h('span', null, 'No Torn API key is saved on this browser. Barracuda needs a Limited Access key.');
+  const keyBannerBtn = h('button', { type: 'button', class: 'strong', onclick: () => openApiKeySetup() }, 'Set Torn API Key');
+  const keyBanner = h('div', { class: 'key-banner', hidden: true, role: 'status' }, keyBannerText, keyBannerBtn);
+  const drawer = h('section', { class: 'drawer', 'aria-label': 'Barracuda', hidden: true }, panelHead, keyBanner, tabBar, message, body);
   const quiet = h('div', { class: 'toast quiet', hidden: true });
   const slots = [0, 1, 2].map(() => h('div', { class: 'slot', hidden: true })); // slots[0] is the lowest
   const notices = h('div', { class: 'notices' + (onAttackPage ? ' passive' : '') }, quiet, slots.slice().reverse());
@@ -4136,6 +4153,7 @@
       if (store.full) say(FULL_MESSAGE, true);
       if (apiKey() && !getSessionToken()) ensureBarracudaSession(true);
       else if (getSessionToken()) refreshLicense().then(() => { renderLicenseUi(); if (licenseActive()) pollWorkerFeed(true); });
+      renderKeyBanner();
     }
     else { say(''); showAlerts(); pill.focus({ preventScroll: true }); }
     renderPill();
@@ -4968,7 +4986,9 @@
       .map((t) => (snaps[t.id] && snaps[t.id].state === 'Hospital' ? Core.secondsLeft(snaps[t.id], now) : null))
       .filter((s) => s > 0).sort((a, b) => a - b)[0];
     setText(pill, next === undefined ? 'Barracuda' : Core.formatCountdown(next));
-    pill.setAttribute('aria-label', next === undefined ? 'Open Barracuda' : 'Open Barracuda. Next hospital release in ' + Core.formatCountdown(next));
+    pill.setAttribute('aria-label', next === undefined
+      ? (apiKey() ? 'Open Barracuda' : 'Open Barracuda. Set Torn API Key')
+      : 'Open Barracuda. Next hospital release in ' + Core.formatCountdown(next));
     pill.classList.toggle('alerting', alertCount > 0);
     pill.classList.toggle('closing', next !== undefined && next <= Core.LIMITS.exitWarnSec);
   }
@@ -5130,7 +5150,7 @@
   // ---- settings tab ---------------------------------------------------
   const keyInput = h('input', { type: 'password', autocomplete: 'off', placeholder: '16-character Limited Access key', maxlength: 32 });
   const keyState = h('p', { class: 'note', role: 'status' });
-  const forgetKey = h('button', { type: 'button', onclick: () => { store.del('key'); store.del('keyAccess'); store.del('pause'); store.del('barracudaSessionToken'); store.del('barracudaLicense'); say('Key removed from this device.'); renderSettings(); renderLicenseUi(); } }, 'Remove key');
+  const forgetKey = h('button', { type: 'button', onclick: () => { store.del('key'); store.del('keyAccess'); store.del('pause'); store.del('barracudaSessionToken'); store.del('barracudaLicense'); say('Key removed from this device.'); renderSettings(); renderLicenseUi(); renderKeyBanner(); } }, 'Clear');
   const settingsHideClothing = h('input', { type: 'checkbox', onchange: () => {
     setSetting('hideClothing', settingsHideClothing.checked, settingsHideClothing.checked ? 'Clothing Store workers are hidden on Radar.' : 'Clothing Store workers stay visible with a warning.');
     renderSettings(); renderRadar();
@@ -5267,6 +5287,7 @@
         syncClock(true).catch(() => {});
         refreshBarracudaBalance();
         renderSettings();
+        renderKeyBanner();
       }, () => {
         say('Could not reach Torn to check this key. Your saved key was left as it was.', true);
       }).finally(() => { keyCheckBusy = false; });
@@ -5275,8 +5296,15 @@
   h('label', { class: 'field wide' }, 'Your Limited Access Torn API key', keyInput),
   h('p', { class: 'note wide' }, 'Barracuda needs a Limited Access key. ',
     h('a', { href: Core.LIMITED_KEY_CREATE_URL }, 'Create a Limited Access key'), '.'),
-  h('button', { type: 'submit', class: 'strong' }, 'Save key'), forgetKey);
+  h('button', { type: 'submit', class: 'strong' }, 'Save'), forgetKey);
   panes.settings = h('div', null,
+    h('div', { class: 'card stack' },
+      h('h3', null, 'API key'),
+      h('p', { class: 'note' }, 'A Limited Access Torn API key is required.'),
+      keyForm, keyState, pdaKeyReady ? pdaCheck.node : null,
+      h('div', { class: 'acts' },
+        h('button', { type: 'button', onclick: () => { retryNow(); importMuggers(); } }, 'Import people who mugged you'),
+        h('button', { type: 'button', onclick: () => { retryNow(); syncMyMugs(); } }, 'Add my recent mugs'))),
     settingsBalance,
     h('div', { class: 'card stack' },
       h('h3', null, '24/7 Radar Feed'),
@@ -5295,13 +5323,6 @@
         },
       }, 'Test sound'),
       h('p', { class: 'note' }, 'Sound works after you tap the page once. After opening a new Torn page, tap anywhere to turn sound back on.')),
-    h('div', { class: 'card stack' },
-      h('h3', null, 'API key'),
-      h('p', { class: 'note' }, 'A Limited Access Torn API key is required.'),
-      keyForm, keyState, pdaKeyReady ? pdaCheck.node : null,
-      h('div', { class: 'acts' },
-        h('button', { type: 'button', onclick: () => { retryNow(); importMuggers(); } }, 'Import people who mugged you'),
-        h('button', { type: 'button', onclick: () => { retryNow(); syncMyMugs(); } }, 'Add my recent mugs'))),
     h('div', { class: 'card stack' },
       h('h3', null, 'Watching'),
       h('label', { class: 'check' }, settingsHideClothing, 'Hide Clothing Store workers'),
@@ -5357,6 +5378,23 @@
       : keyAccessBlocked() || pause.stopped ? (pause.message || Core.LIMITED_KEY_MESSAGE)
         : own ? 'A Limited Access key is saved on this device.' : 'Using the Limited Access key from Torn PDA.');
     setText(marketState, marketReport());
+    renderKeyBanner();
+  }
+
+  function renderKeyBanner() {
+    const ready = !!apiKey();
+    keyBanner.hidden = ready;
+    setText(keyHeadBtn, ready ? 'API Key · On' : 'API Key');
+    keyHeadBtn.setAttribute('aria-label', ready ? 'Torn API Key is active' : 'Set Torn API Key');
+  }
+  function openApiKeySetup() {
+    if (drawer.hidden) toggleDrawer(true);
+    showTab('settings');
+    renderSettings();
+    try { keyInput.focus({ preventScroll: true }); } catch (e) { try { keyInput.focus(); } catch (err) { /* ignore */ } }
+  }
+  if (typeof GM_registerMenuCommand === 'function') {
+    try { GM_registerMenuCommand('Set Torn API Key', () => openApiKeySetup()); } catch (e) { /* Torn PDA may omit menu commands */ }
   }
 
   // A key problem stays until you save a key or ask for a check yourself; other pauses run out alone.
@@ -5663,6 +5701,7 @@
     if (mugBanners.length) renderMugBanners();
     if (!drawer.hidden && currentTab === 'radar') renderRadar();
     if (!drawer.hidden && currentTab === 'settings') renderSettings();
+    if (!drawer.hidden) renderKeyBanner();
     if (!drawer.hidden && currentTab === 'targets') { renderRr(); renderPokerExits(); renderPeople(); }
     if (!drawer.hidden && currentTab === 'log' && logDay !== Core.dayStart(tornNow())) renderLog();
   }

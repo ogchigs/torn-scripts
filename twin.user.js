@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Angler — Torn Warrants & Arrests
 // @namespace    twin
-// @version      1.9.0
+// @version      1.9.1
 // @description  Deepwater Services warrant and arrest helper for Torn: Detective Agency wanted-reward estimates, Advanced Search range slider, auto-Deep-Check, Crimes 1.0 estimates, Auto-scan, Feedback, Copy Diagnostics, and optional arrest telemetry.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/ogchigs/torn-scripts/main/twin.user.js
@@ -31,7 +31,7 @@
   // CORE: pure model, skill tiebreakers, filtering & sorting (Node-tested)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.9.0';
+    const VERSION = '1.9.1';
     const CAT_KEYS = [
       'vandalism',
       'theft',
@@ -2226,7 +2226,13 @@
   // =====================================================================
   const TAG = '[Angler]';
   const LS_PREFIX = 'twin:';
-  const hasGM = typeof GM_getValue === 'function' && typeof GM_setValue === 'function';
+  const hasGM = (function () {
+    try {
+      if (typeof GM_getValue !== 'function' || typeof GM_setValue !== 'function') return false;
+      const probe = GM_getValue('twin_settings');
+      return !(probe && typeof probe.then === 'function');
+    } catch (e) { return false; }
+  }());
   const gmXhr = (typeof GM_xmlhttpRequest === 'function')
     ? GM_xmlhttpRequest
     : (typeof GM !== 'undefined' && (GM.xmlHttpRequest || GM.xmlhttpRequest)) || null;
@@ -2243,23 +2249,34 @@
   let scanAbortCheck = () => false;
   let headerAuthRejected = false;
 
+  function readLocal(k, fallback) {
+    try {
+      const raw = window.localStorage.getItem(LS_PREFIX + k);
+      return raw == null ? fallback : JSON.parse(raw);
+    } catch (e) {
+      return fallback;
+    }
+  }
   const store = {
     get(k, fallback) {
       try {
-        if (hasGM) {
+        if (hasGM && typeof GM_getValue === 'function') {
           const v = GM_getValue(k);
-          return v === undefined ? fallback : v;
+          if (v && typeof v.then === 'function') return readLocal(k, fallback);
+          if (v !== undefined) return v;
         }
-        const raw = window.localStorage.getItem(LS_PREFIX + k);
-        return raw == null ? fallback : JSON.parse(raw);
-      } catch (e) {
-        return fallback;
-      }
+      } catch (e) { /* fall through to localStorage */ }
+      return readLocal(k, fallback);
     },
     set(k, v) {
       try {
-        if (hasGM) GM_setValue(k, v);
-        else window.localStorage.setItem(LS_PREFIX + k, JSON.stringify(v));
+        if (hasGM && typeof GM_setValue === 'function') {
+          GM_setValue(k, v);
+          return true;
+        }
+      } catch (e) { /* fall through to localStorage */ }
+      try {
+        window.localStorage.setItem(LS_PREFIX + k, JSON.stringify(v));
         return true;
       } catch (e) {
         storageWriteFailed = true;
@@ -2270,11 +2287,10 @@
       try {
         if (hasGM) {
           if (typeof GM_deleteValue === 'function') GM_deleteValue(k);
-          else GM_setValue(k, undefined);
-        } else {
-          window.localStorage.removeItem(LS_PREFIX + k);
+          else if (typeof GM_setValue === 'function') GM_setValue(k, undefined);
         }
       } catch (e) { /* ignore */ }
+      try { window.localStorage.removeItem(LS_PREFIX + k); } catch (e) { /* ignore */ }
     },
   };
 
@@ -2365,17 +2381,138 @@
     saveCache();
   }
 
+  function usableApiKey(value) {
+    const key = String(value || '').trim();
+    if (!key || key === PDA_KEY || key === '###PDA-APIKEY###') return '';
+    return key;
+  }
+
   function getApiKey() {
-    const manual = String(migrateLegacy('twin_api_key', 'dawe_api_key', 'tnic_api_key') || '').trim();
+    const manual = usableApiKey(migrateLegacy('twin_api_key', 'dawe_api_key', 'tnic_api_key'));
     if (manual) return manual;
     if (settings.usePdaKey && pdaKeyAvailable) return PDA_KEY;
     return '';
   }
 
   function setApiKey(key) {
-    const cleaned = String(key || '').trim();
+    const cleaned = usableApiKey(key);
     if (!cleaned) store.del('twin_api_key');
     else store.set('twin_api_key', cleaned);
+  }
+
+  function apiKeyStatusText() {
+    const manual = usableApiKey(store.get('twin_api_key', ''));
+    if (manual) return 'A Public Torn API key is saved on this device.';
+    if (settings.usePdaKey && pdaKeyAvailable) return 'Using the Torn API key from Torn PDA.';
+    return 'No Torn API key is saved. Angler needs a Public key.';
+  }
+
+  let twinKeyRefresh = function () {};
+
+  function keyBannerHtml() {
+    return '<div class="twin-key-banner" data-twin-key-banner' + (getApiKey() ? ' hidden' : '') + '>' +
+      '<span>No Torn API key is saved on this browser. Angler needs a Public key.</span>' +
+      '<button type="button" class="twin-btn twin-btn-primary" data-twin-set-key>Set Torn API Key</button>' +
+      '</div>';
+  }
+
+  function bindKeyUi(root) {
+    if (!root) return;
+    root.querySelectorAll('[data-twin-set-key]').forEach((btn) => {
+      if (btn.getAttribute('data-twin-bound') === '1') return;
+      btn.setAttribute('data-twin-bound', '1');
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openApiKeyModal();
+      });
+    });
+  }
+
+  function refreshKeyUi() {
+    injectStyles();
+    document.querySelectorAll('[data-twin-key-banner]').forEach((el) => {
+      el.hidden = !!getApiKey();
+    });
+    document.querySelectorAll('[data-twin-key-btn]').forEach((btn) => {
+      btn.textContent = getApiKey() ? 'API Key · On' : 'API Key';
+    });
+    const status = document.getElementById('twin-key-status');
+    if (status) {
+      status.textContent = apiKeyStatusText();
+      status.classList.toggle('on', !!getApiKey());
+    }
+    refreshKeyPrompt();
+  }
+
+  function refreshKeyPrompt() {
+    const existing = document.getElementById('twin-key-float');
+    const panelVisible = !!(document.getElementById('twin-bar') || document.getElementById('twin-profile-card') || document.getElementById('twin-attack-banner'));
+    if (getApiKey() || panelVisible) {
+      if (existing) existing.remove();
+      return;
+    }
+    if (existing) return;
+    if (!document.body) return;
+    injectStyles();
+    const box = document.createElement('div');
+    box.id = 'twin-key-float';
+    box.className = 'twin-key-float';
+    box.innerHTML = '<p>Angler needs a Public Torn API key on this browser.</p>' +
+      '<button type="button" class="twin-btn twin-btn-primary" data-twin-set-key>Set Torn API Key</button>';
+    document.body.appendChild(box);
+    bindKeyUi(box);
+  }
+
+  function openApiKeyModal(onSaved) {
+    injectStyles();
+    const existing = document.getElementById('twin-key-modal');
+    if (existing) existing.remove();
+    const backdrop = document.createElement('div');
+    backdrop.id = 'twin-key-modal';
+    backdrop.className = 'twin-modal-backdrop';
+    const savedKey = usableApiKey(store.get('twin_api_key', ''));
+    backdrop.innerHTML = `
+      <div class="twin-modal">
+        <h3>Angler · Torn API Key</h3>
+        <div class="twin-field">
+          <label for="twin-key-modal-in">Torn API Key (Public)</label>
+          <input id="twin-key-modal-in" class="twin-input" type="password" autocomplete="off" placeholder="16-character Torn API key" value="${escapeHtml(savedKey)}" />
+          <span class="twin-sub">Public access is enough. The key stays on this device and is sent only to api.torn.com.</span>
+          <span id="twin-key-status" class="twin-key-status${getApiKey() ? ' on' : ''}">${escapeHtml(apiKeyStatusText())}</span>
+        </div>
+        <div class="twin-modal-actions">
+          <button type="button" class="twin-btn twin-btn-danger" id="twin-key-clear">Clear</button>
+          <button type="button" class="twin-btn" id="twin-key-cancel">Cancel</button>
+          <button type="button" class="twin-btn twin-btn-primary" id="twin-key-save">Save</button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(backdrop);
+    const input = backdrop.querySelector('#twin-key-modal-in');
+    const close = () => backdrop.remove();
+    backdrop.addEventListener('click', (e) => { if (e.target === backdrop) close(); });
+    backdrop.querySelector('#twin-key-cancel').addEventListener('click', close);
+    backdrop.querySelector('#twin-key-clear').addEventListener('click', () => {
+      setApiKey('');
+      input.value = '';
+      refreshKeyUi();
+      if (typeof onSaved === 'function') onSaved();
+      else twinKeyRefresh();
+    });
+    backdrop.querySelector('#twin-key-save').addEventListener('click', () => {
+      const next = usableApiKey(input.value);
+      if (next && !/^[A-Za-z0-9]{16}$/.test(next)) {
+        backdrop.querySelector('#twin-key-status').textContent = 'A Torn API key is 16 letters and numbers.';
+        return;
+      }
+      setApiKey(next);
+      refreshKeyUi();
+      close();
+      if (typeof onSaved === 'function') onSaved();
+      else twinKeyRefresh();
+    });
+    try { input.focus(); } catch (e) { /* ignore */ }
   }
 
   const diagRing = Core.createDiagRing();
@@ -3469,6 +3606,39 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
 .twin-tos th, .twin-tos td { border: 1px solid #353941; padding: 5px 7px; vertical-align: top; text-align: left; }
 .twin-tos th { width: 34%; color: #d1d5db; background: #262930; }
 .twin-tos td { color: #e4e6eb; }
+.twin-key-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  background: #3f2e10;
+  border: 1px solid #c9a227;
+  border-radius: 6px;
+  color: #f6d98a;
+}
+.twin-key-banner[hidden] { display: none; }
+.twin-key-banner .twin-btn { margin-left: auto; }
+.twin-key-status { color: #d1d5db; font-size: 12px; }
+.twin-key-status.on { color: #86efac; }
+.twin-key-float {
+  position: fixed;
+  z-index: 999990;
+  right: 12px;
+  bottom: 12px;
+  max-width: min(360px, calc(100vw - 24px));
+  padding: 10px 12px;
+  background: #1e2024;
+  border: 1px solid #c9a227;
+  border-radius: 8px;
+  color: #f6d98a;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+  font-size: 12.5px;
+  box-shadow: 0 8px 24px rgba(0,0,0,0.55);
+}
+.twin-key-float p { margin: 0 0 8px; color: #f6d98a; }
+.twin-input { color: #f3f4f6; background: #15171a; }
 `;
     document.head.appendChild(style);
   }
@@ -3543,6 +3713,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
   // SETTINGS MODAL
   // =====================================================================
   function openSettingsModal(onSaved) {
+    injectStyles();
     const existing = document.getElementById('twin-settings-modal');
     if (existing) existing.remove();
 
@@ -3550,7 +3721,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
     backdrop.id = 'twin-settings-modal';
     backdrop.className = 'twin-modal-backdrop';
 
-    const savedKey = String(store.get('twin_api_key', '') || '');
+    const savedKey = usableApiKey(store.get('twin_api_key', ''));
     const cacheCount = Object.keys(cacheMap).length;
 
     backdrop.innerHTML = `
@@ -3559,7 +3730,8 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         <div class="twin-field">
           <label for="twin-key-in">Torn API Key (Public)</label>
           <input id="twin-key-in" class="twin-input" type="password" autocomplete="off" placeholder="16-character Torn API key" value="${escapeHtml(savedKey)}" />
-          <span class="twin-sub">Stored locally in your browser/Torn PDA. Never sent anywhere except api.torn.com.</span>
+          <span class="twin-sub">Public access is enough. Stored locally in your browser/Torn PDA. Never sent anywhere except api.torn.com.</span>
+          <span id="twin-key-status" class="twin-key-status${getApiKey() ? ' on' : ''}">${escapeHtml(apiKeyStatusText())}</span>
         </div>
         ${pdaKeyAvailable ? `
         <div class="twin-field">
@@ -3606,6 +3778,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
           ${supportButtonsHtml()}
         </div>
         <div class="twin-modal-actions">
+          <button type="button" class="twin-btn twin-btn-danger" id="twin-clear-key">Clear</button>
           <button type="button" class="twin-btn twin-btn-danger" id="twin-clear-cache">Clear Cache</button>
           <button type="button" class="twin-btn" id="twin-cancel-settings">Cancel</button>
           <button type="button" class="twin-btn twin-btn-primary" id="twin-save-settings">Save</button>
@@ -3624,6 +3797,14 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
       clearCache();
       backdrop.querySelector('#twin-clear-cache').textContent = 'Cache Cleared';
       if (typeof onSaved === 'function') onSaved({ cacheCleared: true });
+    });
+    backdrop.querySelector('#twin-clear-key').addEventListener('click', () => {
+      setApiKey('');
+      const keyIn = backdrop.querySelector('#twin-key-in');
+      if (keyIn) keyIn.value = '';
+      refreshKeyUi();
+      if (typeof onSaved === 'function') onSaved({ cacheCleared: false, keyCleared: true });
+      else twinKeyRefresh();
     });
     const autoScanSettings = backdrop.querySelector('#twin-auto-scan-settings');
     if (autoScanSettings) {
@@ -3661,7 +3842,9 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
       });
       store.set('twin_settings', settings);
       backdrop.remove();
+      refreshKeyUi();
       if (typeof onSaved === 'function') onSaved({ cacheCleared: false });
+      else twinKeyRefresh();
     });
   }
 
@@ -3926,8 +4109,9 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
   }
 
   if (typeof GM_registerMenuCommand === 'function') {
-    GM_registerMenuCommand('Angler: Settings', () => openSettingsModal());
-    GM_registerMenuCommand('Angler: Clear Cache', () => clearCache());
+    try { GM_registerMenuCommand('Set Torn API Key', () => openApiKeyModal()); } catch (e) { /* Torn PDA may omit menu commands */ }
+    try { GM_registerMenuCommand('Angler: Settings', () => openSettingsModal()); } catch (e) { /* ignore */ }
+    try { GM_registerMenuCommand('Angler: Clear Cache', () => clearCache()); } catch (e) { /* ignore */ }
   }
 
   // =====================================================================
@@ -4442,10 +4626,12 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
           </div>
           <div class="twin-row" style="gap:6px;">
             ${supportButtonsHtml()}
+            <button type="button" class="twin-btn twin-btn-sm" id="twin-api-key-btn" data-twin-key-btn data-twin-set-key title="Set Torn API Key">${getApiKey() ? 'API Key · On' : 'API Key'}</button>
             <button type="button" class="twin-btn twin-btn-sm" id="twin-settings-btn" title="Settings">⚙ Settings</button>
             <button type="button" class="twin-btn twin-btn-sm" id="twin-collapse-btn" title="Collapse/Expand">${settings.barCollapsed ? '▸' : '▾'}</button>
           </div>
         </div>
+        ${keyBannerHtml()}
         <div class="twin-body">
           <div class="twin-row">
             <button type="button" class="twin-btn twin-btn-primary" id="twin-scan-btn">Scan Visible</button>
@@ -4544,6 +4730,9 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
 
       const anchor = listEl.parentNode;
       if (anchor) anchor.insertBefore(bar, listEl);
+      bindKeyUi(bar);
+      twinKeyRefresh = () => { refreshKeyUi(); updateProgressBar(); };
+      refreshKeyUi();
       bindSupportButtons(bar);
 
       // Bind toolbar events
@@ -4958,8 +5147,8 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
 
     async function scanSingleRow(row, opts) {
       if (!getApiKey()) {
-        updateProgressBar('Set your Torn API key in ⚙ Settings first.');
-        openSettingsModal();
+        updateProgressBar('Set your Torn API key first.');
+        openApiKeyModal();
         return;
       }
       if (row.scanning || row.deepening) return;
@@ -5030,8 +5219,8 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
       }
       if (!getApiKey()) {
         if (auto) return;
-        updateProgressBar('Set your Torn API key in ⚙ Settings first.');
-        openSettingsModal();
+        updateProgressBar('Set your Torn API key first.');
+        openApiKeyModal();
         return;
       }
       ulState.scanning = true;
@@ -5567,15 +5756,20 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
             ${supportButtonsHtml()}
             <button type="button" class="twin-star" id="twin-prof-star" data-twin-star="${playerId}" title="Save to Saved Targets" hidden>☆</button>
             <button type="button" class="twin-btn twin-btn-sm" id="twin-prof-refresh">Refresh</button>
+            <button type="button" class="twin-btn twin-btn-sm" data-twin-key-btn data-twin-set-key title="Set Torn API Key">${getApiKey() ? 'API Key · On' : 'API Key'}</button>
             <button type="button" class="twin-btn twin-btn-sm" id="twin-prof-settings">⚙</button>
           </div>
         </div>
+        ${keyBannerHtml()}
         <div class="twin-body" id="twin-prof-body">
           <div class="twin-sub">Loading warrant estimate…</div>
         </div>
       `;
       host.insertBefore(card, host.firstChild);
       bindSupportButtons(card);
+      bindKeyUi(card);
+      twinKeyRefresh = () => { refreshKeyUi(); loadProfileData(false); };
+      refreshKeyUi();
 
       card.querySelector('#twin-prof-refresh').addEventListener('click', () => loadProfileData(true));
       card.querySelector('#twin-prof-star').addEventListener('click', () => {
@@ -5597,7 +5791,10 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
 
       if (!getApiKey()) {
         tierSlot.innerHTML = tierBadgeHtml('unscanned', 'No API Key');
-        body.innerHTML = '<div class="twin-sub">Configure your Public Torn API key in ⚙ Settings to estimate warrants.</div>';
+        body.innerHTML = '<div class="twin-sub">Set a Public Torn API key to estimate warrants.</div>' +
+          '<button type="button" class="twin-btn twin-btn-primary" data-twin-set-key>Set Torn API Key</button>';
+        bindKeyUi(body);
+        refreshKeyUi();
         return;
       }
 
@@ -5758,6 +5955,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
       banner.innerHTML = '<span class="twin-sub">Angler: loading…</span>';
       host.insertBefore(banner, host.firstChild);
 
+      twinKeyRefresh = () => { refreshKeyUi(); loadAttackData(false); };
       loadAttackData(false);
       return true;
     }
@@ -5768,11 +5966,15 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
 
       if (!getApiKey()) {
         banner.innerHTML = tierBadgeHtml('unscanned', 'Angler') +
-          '<span class="twin-sub">Set Torn API key in ⚙ Settings</span>' +
+          '<span class="twin-sub">No Torn API key is saved. Angler needs a Public key.</span>' +
           supportButtonsHtml() +
+          '<button type="button" class="twin-btn twin-btn-sm" data-twin-key-btn data-twin-set-key title="Set Torn API Key">API Key</button>' +
+          '<button type="button" class="twin-btn twin-btn-primary twin-btn-sm" data-twin-set-key>Set Torn API Key</button>' +
           '<button type="button" class="twin-btn twin-btn-sm" id="twin-atk-settings" style="margin-left:auto;">⚙</button>';
         bindSupportButtons(banner);
+        bindKeyUi(banner);
         banner.querySelector('#twin-atk-settings').addEventListener('click', () => openSettingsModal(() => loadAttackData(false)));
+        refreshKeyUi();
         return;
       }
 
@@ -5799,10 +6001,12 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
           lastActiveHtml(est) +
           recentArrestNoteHtml(targetId) +
           supportButtonsHtml() +
+          '<button type="button" class="twin-btn twin-btn-sm" data-twin-key-btn data-twin-set-key title="Set Torn API Key">API Key · On</button>' +
           '<button type="button" class="twin-btn twin-btn-sm" id="twin-atk-refresh" title="Refresh">↻</button>' +
           '<button type="button" class="twin-btn twin-btn-sm" id="twin-atk-settings" title="Settings">⚙</button>';
 
         bindSupportButtons(banner);
+        bindKeyUi(banner);
         banner.querySelector('#twin-atk-refresh').addEventListener('click', () => loadAttackData(true));
         banner.querySelector('#twin-atk-settings').addEventListener('click', () => openSettingsModal(() => loadAttackData(false)));
       } catch (err) {
@@ -5811,8 +6015,10 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         banner.innerHTML = tierBadgeHtml('reset', 'Angler Error') +
           '<span class="twin-sub">' + escapeHtml(msg) + '</span>' +
           supportButtonsHtml() +
+          '<button type="button" class="twin-btn twin-btn-sm" data-twin-key-btn data-twin-set-key title="Set Torn API Key">' + (getApiKey() ? 'API Key · On' : 'API Key') + '</button>' +
           '<button type="button" class="twin-btn twin-btn-sm" id="twin-atk-settings" style="margin-left:auto;">⚙</button>';
         bindSupportButtons(banner);
+        bindKeyUi(banner);
         banner.querySelector('#twin-atk-settings').addEventListener('click', () => openSettingsModal(() => loadAttackData(false)));
       }
     }
@@ -5833,7 +6039,8 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
   // ROUTER
   // The script matches every torn.com page so Tampermonkey can still inject
   // when query-string @match rules fail, and so SPA navigations can start Angler.
-  // Outside User List / profile / attack pages it stays inert: no UI, no API.
+  // Warrant UI stays on User List / profile / attack pages. Desktop installs still
+  // get a Set Torn API Key prompt on other Torn pages until a key is saved.
   // =====================================================================
   function teardownTwinSurface() {
     if (typeof twinSurfaceCleanup === 'function') {
@@ -5841,22 +6048,28 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
     }
     twinSurfaceCleanup = null;
     twinActiveSurface = null;
+    twinKeyRefresh = function () {};
     const modal = document.getElementById('twin-settings-modal');
     if (modal) modal.remove();
-    const styles = document.getElementById('twin-styles');
-    if (styles) styles.remove();
   }
 
   function routeTwin() {
     const surface = Core.twinSurfaceFromLocation(window.location.pathname, window.location.search);
-    if (surface === twinActiveSurface) return;
+    if (surface === twinActiveSurface) {
+      refreshKeyPrompt();
+      return;
+    }
     teardownTwinSurface();
-    if (!surface) return;
     injectStyles();
+    if (!surface) {
+      refreshKeyPrompt();
+      return;
+    }
     twinActiveSurface = surface;
     if (surface === 'userlist') initUserListPage();
     else if (surface === 'profile') initProfilePage();
     else if (surface === 'attack') initAttackPage();
+    refreshKeyUi();
   }
 
   function onTwinUrlMaybeChanged() {
