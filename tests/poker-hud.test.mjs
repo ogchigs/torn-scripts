@@ -12,8 +12,8 @@ const source = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.
 test('userscript stays local, read-only, and free of innerHTML writes', () => {
   assert.match(source, /@name\s+Shark\s*$/m);
   assert.doesNotMatch(source, /@name\s+Shark - Torn Poker HUD/);
-  assert.match(source, /@version\s+2\.3\.0/);
-  assert.match(source, /VERSION = '2\.3\.0'/);
+  assert.match(source, /@version\s+2\.3\.1/);
+  assert.match(source, /VERSION = '2\.3\.1'/);
   assert.match(source, /@updateURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/poker-hud\.user\.js/);
   assert.match(source, /@downloadURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/poker-hud\.user\.js/);
   assert.doesNotMatch(source, /\bfetch\s*\(/);
@@ -828,8 +828,8 @@ test('extractSeatUserId reads XID anchors, data ids, and player-<userId> while i
   assert.equal(Core.extractSeatUserId(null), null);
 });
 
-test('Shark 2.3.0 stays a poker HUD without mug or exit-monitor controls', () => {
-  assert.equal(Core.VERSION, '2.3.0');
+test('Shark 2.3.1 stays a poker HUD without mug or exit-monitor controls', () => {
+  assert.equal(Core.VERSION, '2.3.1');
   assert.equal(Core.detectTableExits, undefined);
   assert.equal(Core.watchingSummary, undefined);
   assert.doesNotMatch(source, /High-stakes exit alerts/);
@@ -848,4 +848,7 @@ test('Shark 2.3.0 stays a poker HUD without mug or exit-monitor controls', () =>
   assert.doesNotMatch(source, /\.innerHTML\s*=/);
   assert.doesNotMatch(source, /\beval\s*\(/);
   assert.doesNotMatch(source, /WebSocket/);
+  assert.match(source, /No Torn API key is required/);
+  assert.doesNotMatch(source, /api\.torn\.com/);
+  assert.doesNotMatch(source, /###PDA-APIKEY###/);
 });

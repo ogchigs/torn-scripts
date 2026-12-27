@@ -56,10 +56,10 @@ function seat(partial) {
   }, partial);
 }
 
-test('Barracuda 1.5.9 stays DOM-only on RR and Hold\'em pages', () => {
-  assert.equal(Core.VERSION, '1.5.9');
-  assert.match(source, /@version\s+1\.5\.9/);
-  assert.match(source, /VERSION = '1\.5\.9'/);
+test('Barracuda 1.5.10 stays DOM-only on RR and Hold\'em pages', () => {
+  assert.equal(Core.VERSION, '1.5.10');
+  assert.match(source, /@version\s+1\.5\.10/);
+  assert.match(source, /VERSION = '1\.5\.10'/);
   assert.match(source, /Barracuda/);
   assert.match(source, /2 Xanax = 30 days/);
   assert.match(source, /1 Xanax = 15 days/);
@@ -651,6 +651,10 @@ test('Limited Access API key is required and Public Only keys are rejected', () 
   assert.match(source, /Limited Access Torn API key/);
   assert.match(source, /\/key\/info/);
   assert.match(source, /###PDA-APIKEY###/);
+  assert.match(source, /@grant\s+GM_registerMenuCommand/);
+  assert.match(source, /GM_registerMenuCommand\('Set Torn API Key'/);
+  assert.match(source, /Set Torn API Key/);
+  assert.match(source, /typeof GM_registerMenuCommand === 'function'/);
   assert.match(source, /Your saved key was left as it was/);
   assert.doesNotMatch(source, /Public is enough/);
   assert.doesNotMatch(source, /Public or Limited access is enough/);

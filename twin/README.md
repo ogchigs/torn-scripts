@@ -10,7 +10,7 @@ Angler only displays information. It never clicks, attacks, or submits anything 
 
 ## Install
 
-- **Tampermonkey / Violentmonkey (desktop):** open the [raw script](https://raw.githubusercontent.com/ogchigs/torn-scripts/main/twin.user.js) and accept the install. Updates arrive automatically from this repository. Then open Advanced Search, any player profile, or an attack page. Click **⚙ Settings** and paste your own **Public** Torn API key.
+- **Tampermonkey / Violentmonkey (desktop):** open the [raw script](https://raw.githubusercontent.com/ogchigs/torn-scripts/main/twin.user.js) and accept the install. Updates arrive automatically from this repository. Click **API Key** or **Set Torn API Key** in the Angler panel, or use the Tampermonkey menu item **Set Torn API Key**. Paste your own **Public** Torn API key, then Save. If no key is saved, Angler also shows a **Set Torn API Key** prompt on Torn pages.
 - **Torn PDA (phone):** go to **Settings → Advanced Browser Settings → Manage Scripts → +**, paste `twin.user.js` (or the raw script text) and save. Leave the key field in Angler's Settings blank. If Torn PDA fills in its API key placeholder, Angler uses that key. Otherwise, paste a key in Settings.
 
 Your key is stored only in your browser or Torn PDA (userscript storage, or localStorage as a fallback). It is sent only to `api.torn.com`. The script has no external dependencies and loads nothing from a CDN.
@@ -110,6 +110,12 @@ Angler calls `api.torn.com` for Torn data. It does not click, attack, or submit 
 ## Feedback and Copy Diagnostics
 
 **Feedback** copies a JSON diagnostics snapshot (version, page, viewport, settings, list counts, scan state, and the last 10 sanitized errors) to the clipboard, flashes **Diag copied!** for about 2 seconds, and opens Torn mail compose to `OGChigs [2133812]` at `https://www.torn.com/messages.php#/p=compose&XID=2133812` in a new tab. Paste the snapshot into the mail, add your note, and send it yourself. **Copy Diag** copies the same snapshot without opening mail. The snapshot stays hidden: there is no diagnostics text box. `hasApiKey` is a boolean only. The key value, `key=` query parameters, and `Authorization: ApiKey` tokens are stripped before copy.
+
+## 1.9.1 changes
+
+- Tampermonkey and Violentmonkey installs can save a Public Torn API key from the Angler panel, a **Set Torn API Key** prompt, or the userscript menu.
+- An unreplaced Torn PDA placeholder is treated as empty, so desktop installs are not treated as already keyed.
+- Torn PDA still uses the injected key when no manual key is saved.
 
 ## 1.9.0 changes
 
