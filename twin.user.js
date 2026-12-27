@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Angler — Torn Warrants & Arrests
 // @namespace    twin
-// @version      1.9.4
+// @version      1.9.5
 // @description  Deepwater Services warrant and arrest helper for Torn: Detective Agency wanted-reward estimates, Advanced Search range slider, auto-Deep-Check, Crimes 1.0 estimates, Auto-scan, Feedback, Copy Diagnostics, and optional arrest telemetry.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/ogchigs/torn-scripts/main/twin.user.js
@@ -33,7 +33,7 @@
   // CORE: pure model, skill tiebreakers, filtering & sorting (Node-tested)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.9.4';
+    const VERSION = '1.9.5';
     const CAT_KEYS = [
       'vandalism',
       'theft',
@@ -5170,7 +5170,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
         html += '<div class="twin-saved-item" data-id="' + id + '">' +
           tierBadgeHtml(t.tier, t.tierLabel || 'Saved') + c10 +
           '<a class="twin-saved-name" href="/profiles.php?XID=' + id + '">' + escapeHtml(t.name) + ' [' + id + ']</a>' +
-          '<a class="twin-saved-attack" href="/loader.php?sid=attack&amp;user2ID=' + id + '">Attack</a>' +
+          '<a class="twin-saved-attack" href="/page.php?sid=attack&amp;user2ID=' + id + '">Attack</a>' +
           val +
           '<span class="twin-row-meta">· ' + Core.formatDays(t.daysSinceJail) + ' since jail · ' + Core.formatNum(t.totalOffenses) + ' crimes</span>' +
           '<span class="twin-sub">saved ' + escapeHtml(formatSavedTime(t.savedAt)) + '</span>' +
@@ -6582,7 +6582,7 @@ a.twin-btn { text-decoration: none; display: inline-flex; align-items: center; }
   }
 
   // =====================================================================
-  // SURFACE 3: ATTACK PAGE (loader.php?sid=attack&user2ID=...)
+  // SURFACE 3: ATTACK PAGE (page.php?sid=attack&user2ID=...)
   // =====================================================================
   let lastAttackEstimate = null;
   const telemetrySentKeys = {};
