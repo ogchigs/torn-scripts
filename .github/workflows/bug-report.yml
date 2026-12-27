@@ -29,6 +29,7 @@ jobs:
           node-version: 22
       - name: Syntax check every userscript and run bug-report tests
         run: |
+          node --check marlin.user.js
           node --check mug-desk.user.js
           node --check poker-hud.user.js
           node --check twin.user.js

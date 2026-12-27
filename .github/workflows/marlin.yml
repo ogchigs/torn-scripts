@@ -1,0 +1,34 @@
+name: Marlin tests
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'marlin.user.js'
+      - 'tests/marlin.test.mjs'
+      - 'tests/bug-report.test.mjs'
+      - '.github/workflows/marlin.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'marlin.user.js'
+      - 'tests/marlin.test.mjs'
+      - 'tests/bug-report.test.mjs'
+      - '.github/workflows/marlin.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Syntax check and run Marlin tests
+        run: |
+          node --check marlin.user.js
+          node --test tests/marlin.test.mjs tests/bug-report.test.mjs
