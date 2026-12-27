@@ -14,7 +14,7 @@ const DISCORD_HOST = 'deepwater-discord-bot.grassyknoll.workers.dev';
 const scripts = [
   { file: 'mug-desk.user.js', name: 'Barracuda', version: '1.5.13' },
   { file: 'poker-hud.user.js', name: 'Shark', version: '2.3.3' },
-  { file: 'twin.user.js', name: 'Angler', version: '1.9.4' },
+  { file: 'twin.user.js', name: 'Angler', version: '1.9.5' },
   { file: 'gk-company-desk.user.js', name: 'Grassy Knoll Company Desk', version: '4.7.2' },
   { file: 'gk-oc-assistant.user.js', name: 'Grassy Knoll OC Assistant', version: '1.4.2' },
   { file: 'gk-war-targets.user.js', name: 'Grassy Knoll War Targets', version: '2.0.5' },
