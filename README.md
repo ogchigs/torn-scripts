@@ -57,3 +57,5 @@ Tests:
 node --check mug-desk.user.js
 node --test tests/mug-desk.test.mjs
 ```
+
+**Deepwater NPC Loot** (`deepwater-npc-loot.user.js`) — Install: [deepwater-npc-loot.user.js](https://raw.githubusercontent.com/ogchigs/torn-scripts/main/deepwater-npc-loot.user.js)
