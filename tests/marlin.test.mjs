@@ -303,3 +303,135 @@ test('formatters read like Torn money', () => {
   assert.equal(Core.fmtPct(0.624), '62%');
   assert.equal(Core.fmtPct(-0.0025, 2), '-0.25%');
 });
+
+// ---------------------------------------------------------------- API parsing
+
+test('parseTornStocks reads the v2 stock list', () => {
+  const map = Core.parseTornStocks({ stocks: [
+    { id: 5, name: 'Feathery Hotels Group', acronym: 'FHG', images: {}, market: { price: 1234.56, cap: 1, shares: 2, investors: 3 },
+      bonus: { passive: false, frequency: 7, requirement: 2000000, description: '1x Feathery Hotel Coupon' } },
+    { id: 9, name: 'Torn City Health Service', acronym: 'THS', market: { price: '321.5' }, bonus: { passive: true, frequency: 0, requirement: 150000, description: 'x' } },
+    { id: 'bad' }, null,
+  ] });
+  assert.deepEqual(Object.keys(map), ['5', '9']);
+  assert.deepEqual(map[5], { id: 5, name: 'Feathery Hotels Group', acronym: 'FHG', price: 1234.56, requirement: 2000000, passive: false, benefit: '1x Feathery Hotel Coupon' });
+  assert.equal(map[9].price, 321.5);
+  assert.equal(map[9].passive, true);
+});
+
+test('parseTornStocks returns an empty map for junk', () => {
+  assert.deepEqual(Core.parseTornStocks(null), {});
+  assert.deepEqual(Core.parseTornStocks({ error: { code: 2 } }), {});
+  assert.deepEqual(Core.parseTornStocks({ stocks: 'nope' }), {});
+});
+
+test('parseUserStocks reads holdings and purchases', () => {
+  const map = Core.parseUserStocks({ stocks: [
+    { id: 5, shares: 2150000, bonus: { available: false, increment: 1, progress: 3, frequency: 7 },
+      transactions: [{ id: 11, shares: 2000000, price: 1000.5, timestamp: 1700000000 }, { id: 12, shares: 150000, price: 1100, timestamp: 1710000000 }, { id: 13, shares: 0, price: 5 }] },
+    { id: 7, shares: 0, transactions: [] },
+  ] });
+  assert.deepEqual(Object.keys(map), ['5']);
+  assert.equal(map[5].shares, 2150000);
+  assert.equal(map[5].increment, 1);
+  assert.deepEqual(map[5].transactions, [
+    { shares: 2000000, price: 1000.5, timestamp: 1700000000 },
+    { shares: 150000, price: 1100, timestamp: 1710000000 },
+  ]);
+});
+
+test('parseUserStocks returns an empty map for junk', () => {
+  assert.deepEqual(Core.parseUserStocks(undefined), {});
+  assert.deepEqual(Core.parseUserStocks({ stocks: [null, 4, { id: 3 }] }), {});
+});
+
+test('parseHistory reads chart points and drops bad rows', () => {
+  const pts = Core.parseHistory({ stocks: { id: 5, chart: { performance: {}, history: [
+    { price: 100.5, change: 0.1, timestamp: 1700000000 },
+    { price: 'x', timestamp: 1700000060 },
+    { price: 101, timestamp: null },
+    { price: 102, change: 0, timestamp: 1700000120 },
+  ] } } });
+  assert.deepEqual(pts, [{ timestamp: 1700000000, price: 100.5 }, { timestamp: 1700000120, price: 102 }]);
+  assert.deepEqual(Core.parseHistory({}), []);
+  assert.deepEqual(Core.parseHistory({ stocks: { chart: {} } }), []);
+});
+
+// ---------------------------------------------------------------- history upkeep
+
+test('historyNeed asks for the year chart first', () => {
+  assert.equal(Core.historyNeed({}, 20500, {}, 20500 * DAY), 'year');
+});
+
+test('historyNeed asks for the month chart when recent days are missing', () => {
+  const today = 20500;
+  const store = storeFrom(today - 1, Array.from({ length: 300 }, () => 100));
+  delete store[today - 4];
+  const meta = { year: today * DAY - 3600 };
+  assert.equal(Core.historyNeed(store, today, meta, today * DAY), 'month');
+});
+
+test('historyNeed is quiet when the last 30 days are complete', () => {
+  const today = 20500;
+  const store = storeFrom(today - 1, Array.from({ length: 300 }, () => 100));
+  assert.equal(Core.historyNeed(store, today, { year: today * DAY - 3600 }, today * DAY), null);
+});
+
+test('historyNeed does not hammer the API when a chart is sparse', () => {
+  const today = 20500;
+  const now = today * DAY;
+  const sparse = storeFrom(today - 1, [100, 100, 100]);
+  assert.equal(Core.historyNeed(sparse, today, { year: now - 3600 }, now), 'month');
+  assert.equal(Core.historyNeed(sparse, today, { year: now - 3600, month: now - 3600 }, now), null);
+  assert.equal(Core.historyNeed(sparse, today, { year: now - 3600, month: now - 7 * 3600 }, now), 'month');
+  assert.equal(Core.historyNeed(sparse, today, { year: now - 8 * DAY, month: now - 3600 }, now), 'year');
+});
+
+// ---------------------------------------------------------------- pacing and keys
+
+test('allowApiCall caps calls at 30 a minute', () => {
+  let hist = [];
+  const t0 = 1000000;
+  for (let i = 0; i < 30; i++) {
+    const g = Core.allowApiCall(hist, t0 + i);
+    assert.equal(g.ok, true);
+    hist = g.history;
+  }
+  assert.equal(Core.allowApiCall(hist, t0 + 31).ok, false);
+  assert.equal(Core.allowApiCall(hist, t0 + 60001).ok, true);
+});
+
+test('shouldDropKey matches the Torn codes that mean the key is dead', () => {
+  [1, 2, 10, 13, 18].forEach((c) => assert.equal(Core.shouldDropKey(c), true));
+  [5, 7, 16, 17, undefined].forEach((c) => assert.equal(Core.shouldDropKey(c), false));
+});
+
+test('keyLooksValid accepts 16 letters and digits only', () => {
+  assert.equal(Core.keyLooksValid('AbCdEfGh12345678'), true);
+  assert.equal(Core.keyLooksValid('###PDA-APIKEY###'), false);
+  assert.equal(Core.keyLooksValid('short'), false);
+  assert.equal(Core.keyLooksValid(null), false);
+});
+
+// ---------------------------------------------------------------- stock rows
+
+function rowEl(id, logoSrc) {
+  return {
+    getAttribute: (n) => (n === 'id' ? id : null),
+    querySelector: (sel) => (logoSrc && /img/.test(sel) ? { getAttribute: (n) => (n === 'src' ? logoSrc : null) } : null),
+  };
+}
+
+test('rowStockId reads the numeric row id', () => {
+  assert.equal(Core.rowStockId(rowEl('25'), {}), 25);
+});
+
+test('rowStockId falls back to the logo acronym', () => {
+  assert.equal(Core.rowStockId(rowEl('', '/images/v2/stock-market/logos/FHG.svg'), { FHG: 5 }), 5);
+  assert.equal(Core.rowStockId(rowEl(null, '/images/v2/stock-market/logos/ZZZ.svg'), { FHG: 5 }), null);
+});
+
+test('rowStockId returns null for something that is not a stock row', () => {
+  assert.equal(Core.rowStockId(rowEl('stockmarketroot'), {}), null);
+  assert.equal(Core.rowStockId(null, {}), null);
+});

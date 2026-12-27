@@ -18,6 +18,7 @@ const scripts = [
   { file: 'gk-company-desk.user.js', name: 'Grassy Knoll Company Desk', version: '4.7.2' },
   { file: 'gk-oc-assistant.user.js', name: 'Grassy Knoll OC Assistant', version: '1.4.2' },
   { file: 'gk-war-targets.user.js', name: 'Grassy Knoll War Targets', version: '2.0.5' },
+  { file: 'marlin.user.js', name: 'Marlin', version: '1.0.0' },
 ];
 
 function loadCore(file) {
