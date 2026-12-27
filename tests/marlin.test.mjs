@@ -1,0 +1,305 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import test from 'node:test';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const require = createRequire(import.meta.url);
+const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+const Core = require(path.join(root, 'marlin.user.js'));
+
+const DAY = 86400;
+const near = (a, b, tol) => assert.ok(Math.abs(a - b) <= tol, a + ' not within ' + tol + ' of ' + b);
+
+// A store with one close per day for `days` days ending on `today`.
+function storeFrom(today, closes) {
+  const store = {};
+  closes.forEach((p, i) => {
+    const d = today - (closes.length - 1 - i);
+    store[d] = [d * DAY + 3600, p];
+  });
+  return store;
+}
+
+function flatThenSpike(n, base, last) {
+  const out = [];
+  for (let i = 0; i < n - 1; i++) out.push(base + (i % 2 ? 0.5 : -0.5));
+  out.push(last);
+  return out;
+}
+
+const SETTINGS = Core.mergeSettings(null);
+const STOCK = { id: 5, acronym: 'FHG', name: 'Feathery Hotels Group', price: 110, requirement: 1000000, passive: false };
+
+// ---------------------------------------------------------------- model
+
+test('model constants match the design table', () => {
+  assert.equal(Core.VERSION, '1.0.0');
+  assert.deepEqual(Core.MODEL[3], { a: -0.1664, b: 0.1975, c0: 0.000665, k: -0.1274 });
+  assert.deepEqual(Core.MODEL[7], { a: -0.2479, b: 0.2958, c0: 0.001494, k: -0.2678 });
+  assert.deepEqual(Core.MODEL[14], { a: -0.3477, b: 0.3156, c0: 0.002677, k: -0.3726 });
+  assert.equal(Core.SELL_FEE, 0.001);
+  assert.deepEqual(Core.SENSITIVITY, { aggressive: 1, balanced: 1.5, patient: 2 });
+});
+
+test('forecast gives the fitted odds at z = +2 and z = -2 over 7 days', () => {
+  near(Core.forecast({ z: 2, gap: 0.02 }, 7).pDown, 0.585, 0.005);
+  near(Core.forecast({ z: -2, gap: -0.02 }, 7).pDown, 0.302, 0.005);
+});
+
+test('forecast expects a spike to give some of the gap back', () => {
+  const f = Core.forecast({ z: 2, gap: 0.02 }, 7);
+  near(f.expReturn, 0.001494 - 0.2678 * 0.02, 1e-9);
+  assert.ok(f.expReturn < 0);
+});
+
+test('signal measures the last close against the 30-day window', () => {
+  const closes = flatThenSpike(30, 100, 104);
+  const s = Core.signal(closes);
+  assert.equal(s.n, 30);
+  assert.ok(s.z > 3, 'a 4% spike over a flat month is far above normal');
+  near(s.gap, (104 - s.mean) / 104, 1e-12);
+});
+
+test('signal is null with fewer than 20 daily closes', () => {
+  assert.equal(Core.signal(flatThenSpike(19, 100, 104)), null);
+  assert.notEqual(Core.signal(flatThenSpike(20, 100, 104)), null);
+});
+
+test('signal is zero, not NaN, when the price never moved', () => {
+  const s = Core.signal(new Array(30).fill(250));
+  assert.equal(s.z, 0);
+  assert.equal(s.gap, 0);
+});
+
+test('signal ignores non-numeric and non-positive closes', () => {
+  const closes = flatThenSpike(30, 100, 104).concat([NaN, 0, -3, null]);
+  assert.equal(Core.signal(closes).n, 30);
+});
+
+// ---------------------------------------------------------------- history
+
+test('mergeDaily keeps one close per UTC day, the latest point winning', () => {
+  const d = 20000;
+  const points = [
+    { timestamp: d * DAY + 7200, price: 101 },
+    { timestamp: d * DAY + 60, price: 100 },
+    { timestamp: d * DAY + 86399, price: 103 },
+    { timestamp: d * DAY + 86399, price: 103 },
+    { timestamp: (d + 1) * DAY, price: 105 },
+  ];
+  const store = Core.mergeDaily({}, points);
+  assert.deepEqual(store[d], [d * DAY + 86399, 103]);
+  assert.deepEqual(store[d + 1], [(d + 1) * DAY, 105]);
+  assert.equal(Object.keys(store).length, 2);
+});
+
+test('mergeDaily does not let an older point overwrite a newer stored close', () => {
+  const d = 20000;
+  const store = Core.mergeDaily({ [d]: [d * DAY + 5000, 99] }, [{ timestamp: d * DAY + 100, price: 50 }]);
+  assert.deepEqual(store[d], [d * DAY + 5000, 99]);
+});
+
+test('mergeDaily accepts weekly points, bad rows and prunes to the keep window', () => {
+  const today = 21000;
+  const points = [];
+  for (let d = today - 700; d <= today; d += 7) points.push({ timestamp: d * DAY, price: 100 });
+  points.push(null, { timestamp: 'x', price: 1 }, { timestamp: today * DAY, price: -4 });
+  const store = Core.mergeDaily({}, points);
+  const days = Object.keys(store).map(Number);
+  assert.ok(Math.min(...days) >= today - Core.HIST_KEEP_DAYS);
+  assert.ok(days.every((x) => store[x][1] > 0));
+});
+
+test('windowCloses returns the last 30 days in order with the live price as today', () => {
+  const today = 20500;
+  const store = storeFrom(today, Array.from({ length: 45 }, (_, i) => 100 + i));
+  const w = Core.windowCloses(store, today, 999);
+  assert.equal(w.length, 30);
+  assert.equal(w[0], 100 + 15);
+  assert.equal(w[29], 999);
+});
+
+test('windowCloses skips missing days', () => {
+  const today = 20500;
+  const store = storeFrom(today, Array.from({ length: 30 }, () => 100));
+  delete store[today - 3];
+  delete store[today - 9];
+  assert.equal(Core.windowCloses(store, today, 100).length, 28);
+});
+
+test('trackRecord counts how often a high reading was followed by a lower price', () => {
+  // 40 quiet days, a spike, then back down: the spike day is the only high reading.
+  const today = 20600;
+  const closes = [];
+  for (let i = 0; i < 40; i++) closes.push(100 + (i % 2 ? 0.2 : -0.2));
+  closes.push(106);
+  for (let i = 0; i < 10; i++) closes.push(100);
+  const rec = Core.trackRecord(storeFrom(today, closes), 1.5, 7);
+  assert.ok(rec.n >= 1);
+  assert.equal(rec.hits, rec.n);
+});
+
+test('trackRecord reports nothing when there is no history', () => {
+  assert.deepEqual(Core.trackRecord({}, 1.5, 7), { hits: 0, n: 0 });
+});
+
+// ---------------------------------------------------------------- holdings
+
+test('protectedShares keeps the shares needed for the increments held', () => {
+  assert.equal(Core.protectedShares(3000000, 1000000, false), 3000000);
+  assert.equal(Core.protectedShares(2999999, 1000000, false), 1000000);
+  assert.equal(Core.protectedShares(7500000, 1000000, false), 7000000);
+  assert.equal(Core.protectedShares(999999, 1000000, false), 0);
+  assert.equal(Core.protectedShares(1000000, 1000000, false), 1000000);
+});
+
+test('protectedShares keeps a single block for passive stocks', () => {
+  assert.equal(Core.protectedShares(5000000, 1000000, true), 1000000);
+  assert.equal(Core.protectedShares(900000, 1000000, true), 0);
+});
+
+test('protectedShares is zero without a usable requirement', () => {
+  assert.equal(Core.protectedShares(5000, 0, false), 0);
+  assert.equal(Core.protectedShares(5000, undefined, false), 0);
+});
+
+test('lotPlan sells the cheapest purchases first and nets the 0.1% fee', () => {
+  const plan = Core.lotPlan([
+    { shares: 100, price: 90, timestamp: 2 },
+    { shares: 100, price: 80, timestamp: 1 },
+  ], 100, 150);
+  assert.equal(plan.shares, 150);
+  near(plan.proceeds, 150 * 99.9, 1e-6);
+  near(plan.profit, 100 * (99.9 - 80) + 50 * (99.9 - 90), 1e-6);
+  assert.deepEqual(plan.lots.map((l) => [l.shares, l.price]), [[100, 80], [50, 90]]);
+});
+
+test('lotPlan never includes a purchase that would sell at a loss', () => {
+  const plan = Core.lotPlan([
+    { shares: 100, price: 120, timestamp: 1 },
+    { shares: 100, price: 99.95, timestamp: 2 },
+    { shares: 40, price: 70, timestamp: 3 },
+  ], 100, 1000);
+  assert.equal(plan.shares, 40);
+  assert.equal(plan.lots.length, 1);
+});
+
+test('lotPlan returns nothing when no shares may be sold', () => {
+  assert.equal(Core.lotPlan([{ shares: 10, price: 1, timestamp: 1 }], 100, 0).shares, 0);
+  assert.equal(Core.lotPlan(null, 100, 50).shares, 0);
+});
+
+// ---------------------------------------------------------------- verdicts
+
+const HIGH = { z: 2.2, gap: 0.02, mean: 107.8, sd: 1, n: 30 };
+const NEARLY = { z: 1.2, gap: 0.01, mean: 108.9, sd: 1, n: 30 };
+const MID = { z: 0.1, gap: 0.001, mean: 109.9, sd: 1, n: 30 };
+const LOW = { z: -1.8, gap: -0.02, mean: 112.2, sd: 1, n: 30 };
+
+test('advise says SELL for profitable shares above the block when the price is high', () => {
+  const a = Core.advise(STOCK, { shares: 1150000, transactions: [{ shares: 1150000, price: 80, timestamp: 1 }] }, HIGH, SETTINGS);
+  assert.equal(a.verdict, 'SELL');
+  assert.equal(a.level, 'HIGH');
+  assert.equal(a.protectedShares, 1000000);
+  assert.equal(a.shares, 150000);
+  near(a.profit, 150000 * (110 * 0.999 - 80), 1e-3);
+  assert.match(a.text, /SELL 150,000/);
+  assert.match(a.text, /chance lower in 7d/);
+});
+
+test('advise never offers a benefit block while protection is on', () => {
+  const a = Core.advise(STOCK, { shares: 1000000, transactions: [{ shares: 1000000, price: 50, timestamp: 1 }] }, HIGH, SETTINGS);
+  assert.equal(a.verdict, 'HOLD');
+  assert.equal(a.shares, 0);
+  assert.match(a.text, /block protected/);
+});
+
+test('advise offers the block, flagged, when protection is switched off', () => {
+  const s = Core.mergeSettings({ protectBlocks: false });
+  const a = Core.advise(STOCK, { shares: 1000000, transactions: [{ shares: 1000000, price: 50, timestamp: 1 }] }, HIGH, s);
+  assert.equal(a.verdict, 'SELL');
+  assert.equal(a.shares, 1000000);
+  assert.equal(a.breaksBlock, true);
+  assert.match(a.text, /breaks benefit block/);
+});
+
+test('advise says WAIT rather than sell at a loss', () => {
+  const a = Core.advise(STOCK, { shares: 5000, transactions: [{ shares: 5000, price: 130, timestamp: 1 }] }, HIGH, SETTINGS);
+  assert.equal(a.verdict, 'WAIT');
+  assert.equal(a.shares, 0);
+});
+
+test('advise says WATCH within half a step of the sell threshold', () => {
+  const a = Core.advise(STOCK, { shares: 5000, transactions: [{ shares: 5000, price: 80, timestamp: 1 }] }, NEARLY, SETTINGS);
+  assert.equal(a.verdict, 'WATCH');
+});
+
+test('sensitivity moves the sell threshold', () => {
+  const h = { shares: 5000, transactions: [{ shares: 5000, price: 80, timestamp: 1 }] };
+  assert.equal(Core.advise(STOCK, h, NEARLY, Core.mergeSettings({ sensitivity: 'aggressive' })).verdict, 'SELL');
+  assert.equal(Core.advise(STOCK, h, HIGH, Core.mergeSettings({ sensitivity: 'patient' })).verdict, 'SELL');
+  assert.equal(Core.advise(STOCK, h, { z: 1.7, gap: 0.015 }, Core.mergeSettings({ sensitivity: 'patient' })).verdict, 'WATCH');
+});
+
+test('advise says HOLD in the middle and WAIT with recovery odds when low', () => {
+  const h = { shares: 5000, transactions: [{ shares: 5000, price: 80, timestamp: 1 }] };
+  assert.equal(Core.advise(STOCK, h, MID, SETTINGS).verdict, 'HOLD');
+  const low = Core.advise(STOCK, h, LOW, SETTINGS);
+  assert.equal(low.verdict, 'WAIT');
+  assert.equal(low.level, 'LOW');
+  assert.match(low.text, /chance higher in 7d/);
+});
+
+test('advise never says SELL without enough history', () => {
+  const a = Core.advise(STOCK, { shares: 5000, transactions: [{ shares: 5000, price: 1, timestamp: 1 }] }, null, SETTINGS);
+  assert.equal(a.verdict, 'NODATA');
+  assert.equal(a.shares, 0);
+  assert.match(a.text, /history/i);
+});
+
+test('advise reports the level for a stock you do not hold', () => {
+  const a = Core.advise(STOCK, null, HIGH, SETTINGS);
+  assert.equal(a.verdict, 'NONE');
+  assert.equal(a.level, 'HIGH');
+  assert.equal(a.shares, 0);
+});
+
+test('advise still gives a sell signal when purchase records are missing', () => {
+  const a = Core.advise(STOCK, { shares: 5000, transactions: [] }, HIGH, SETTINGS);
+  assert.equal(a.verdict, 'SELL');
+  assert.equal(a.shares, 5000);
+  assert.equal(a.profit, null);
+  assert.match(a.text, /profit unknown/);
+});
+
+test('rankAdvice puts SELL first by profit, then WATCH, then the rest', () => {
+  const list = [
+    { verdict: 'HOLD', profit: 0, value: 9e9, id: 1 },
+    { verdict: 'WATCH', profit: 5, value: 1, id: 2 },
+    { verdict: 'SELL', profit: 10, value: 1, id: 3 },
+    { verdict: 'SELL', profit: 99, value: 1, id: 4 },
+    { verdict: 'WAIT', profit: 0, value: 5, id: 5 },
+  ];
+  assert.deepEqual(Core.rankAdvice(list).map((a) => a.id), [4, 3, 2, 1, 5]);
+});
+
+// ---------------------------------------------------------------- settings and formatting
+
+test('mergeSettings falls back to safe defaults', () => {
+  assert.deepEqual(Core.mergeSettings(null), { sensitivity: 'balanced', protectBlocks: true, rowBadges: true });
+  assert.deepEqual(Core.mergeSettings({ sensitivity: 'yolo', protectBlocks: 'no', rowBadges: false }),
+    { sensitivity: 'balanced', protectBlocks: true, rowBadges: false });
+});
+
+test('formatters read like Torn money', () => {
+  assert.equal(Core.fmtMoney(4200000), '$4.2m');
+  assert.equal(Core.fmtMoney(2500000000), '$2.50b');
+  assert.equal(Core.fmtMoney(1500), '$1.5k');
+  assert.equal(Core.fmtMoney(950), '$950');
+  assert.equal(Core.fmtMoney(-4200000), '-$4.2m');
+  assert.equal(Core.fmtShares(150000), '150,000');
+  assert.equal(Core.fmtPct(0.624), '62%');
+  assert.equal(Core.fmtPct(-0.0025, 2), '-0.25%');
+});
