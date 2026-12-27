@@ -58,6 +58,8 @@ node --check mug-desk.user.js
 node --test tests/mug-desk.test.mjs
 ```
 
+**Deepwater NPC Loot** (`deepwater-npc-loot.user.js`) — Install: [deepwater-npc-loot.user.js](https://raw.githubusercontent.com/ogchigs/torn-scripts/main/deepwater-npc-loot.user.js)
+
 ## Marlin - Torn Stock Desk
 
 `marlin.user.js` is a sell advisor for the Torn stock market, for Torn PDA and desktop Tampermonkey / Violentmonkey. Version 1.0.0 only advises: it never clicks, fills in a box or trades. It reads prices and your holdings from the Torn API and nothing from the page except which stock each row belongs to.
