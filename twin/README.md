@@ -140,7 +140,7 @@ Angler calls `api.torn.com` for Torn data. It does not click, attack, or submit 
 
 ## 1.9.0 changes
 
-- Renamed from TWIN to **Angler** by Deepwater Services, matching the ocean theme used by Orca, Barracuda, and Shark.
+- Renamed from TWIN to **Angler** by Deepwater Services, matching the ocean theme used by Orca and Shark.
 - The userscript file stays `twin.user.js`, and `@updateURL` / `@downloadURL` still point at that file, so Tampermonkey and Torn PDA installs keep auto-updating.
 - Panel titles, Settings, menu commands, status text, and diagnostics now say Angler.
 - Existing `twin_*` storage keys are unchanged, so the saved API key, settings, cache, and saved targets stay in place.
