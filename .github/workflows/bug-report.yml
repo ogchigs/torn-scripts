@@ -36,4 +36,5 @@ jobs:
           node --check gk-company-desk.user.js
           node --check gk-oc-assistant.user.js
           node --check gk-war-targets.user.js
-          node --test tests/bug-report.test.mjs
+          node --check deepwater-npc-loot.user.js
+          node --test tests/bug-report.test.mjs tests/deepwater-npc-loot.test.mjs

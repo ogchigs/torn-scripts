@@ -550,10 +550,53 @@ export function recordAlertFeed(feed, alert, now, maxItems = FEED_MAX_ITEMS, max
 }
 
 /**
- * Merge Torn PDA ignore / mug reports so Discord stops alerting on those players.
- * Writes both the spec names (`rejects`, `cooldowns`) and the tick maps (`rejected`, `cooldown`).
+ * Clamp a client-supplied mug timestamp so it cannot sit in the future and
+ * lock a target on cooldown indefinitely. Missing or invalid values become `now`.
  */
-export function applyClientSync(state, payload, now) {
+export function clampMuggedAt(muggedAt, now) {
+  const t = Math.max(0, Math.floor(Number(now) || 0));
+  const at = Math.floor(Number(muggedAt));
+  if (!Number.isFinite(at) || at <= 0) return t;
+  return Math.min(at, t);
+}
+
+function asUserRejects(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  Object.keys(raw).forEach((playerId) => {
+    const id = parseTargetId(playerId);
+    if (!id) return;
+    out[id] = asTimeMap(raw[playerId]);
+  });
+  return out;
+}
+
+export function userIgnoreMap(state, playerId) {
+  const id = parseTargetId(playerId);
+  if (!id || !state || typeof state !== 'object') return {};
+  const all = asUserRejects(state.userRejects);
+  return asTimeMap(all[id]);
+}
+
+export function isUserIgnored(state, playerId, targetId, now, ttlSec) {
+  return isRejected(userIgnoreMap(state, playerId), targetId, now, ttlSec);
+}
+
+export function filterFeedForUser(feed, state, playerId, now, ttlSec = CLIENT_REJECT_TTL_SEC) {
+  const rows = Array.isArray(feed) ? feed : [];
+  if (!parseTargetId(playerId)) return rows.slice();
+  return rows.filter((row) => {
+    const targetId = row && (row.playerId != null ? row.playerId : row.id);
+    return !isUserIgnored(state, playerId, targetId, now, ttlSec);
+  });
+}
+
+/**
+ * Merge client ignore / mug reports.
+ * Ignores are stored per subscriber player ID so one user cannot hide a target
+ * from Discord or from every other subscriber. Mug timestamps are clamped to now.
+ */
+export function applyClientSync(state, payload, now, playerId) {
   const next = state && typeof state === 'object' ? state : emptyState();
   const body = payload && typeof payload === 'object' ? payload : {};
   const t = Math.max(0, Math.floor(Number(now) || 0));
@@ -561,16 +604,19 @@ export function applyClientSync(state, payload, now) {
   next.rejects = asTimeMap(next.rejects);
   next.cooldown = asTimeMap(next.cooldown);
   next.cooldowns = asTimeMap(next.cooldowns);
+  next.userRejects = asUserRejects(next.userRejects);
 
   const ignoreId = parseTargetId(body.ignoreId);
-  if (ignoreId) {
-    next.rejected[ignoreId] = t;
-    next.rejects[ignoreId] = t;
+  const ownerId = parseTargetId(playerId);
+  if (ignoreId && ownerId) {
+    const mine = asTimeMap(next.userRejects[ownerId]);
+    mine[ignoreId] = t;
+    next.userRejects[ownerId] = mine;
   }
 
   const muggedId = parseTargetId(body.muggedId);
   if (muggedId) {
-    const muggedAt = Math.max(0, Math.floor(Number(body.muggedAt) || t));
+    const muggedAt = clampMuggedAt(body.muggedAt, t);
     next.cooldowns[muggedId] = muggedAt;
     next.cooldown[muggedId] = muggedAt;
   }
@@ -612,6 +658,79 @@ export function checkFeedAuth(request, env, requireToken) {
   return { ok: false, status: 401, error: 'Unauthorized' };
 }
 
+export const EXCHANGE_INTERVAL_SEC = 300;
+export const EXCHANGE_BACKOFF_STEPS_SEC = [300, 600, 1200, 1800];
+export const PAYMENT_SYNC_COOLDOWN_SEC = 300;
+export const PAYMENT_ERROR5_BACKOFF_STEPS_SEC = [300, 600, 1200, 1800];
+export const AUTH_VERIFY_COOLDOWN_SEC = 15;
+export const AUTH_REFRESH_COOLDOWN_SEC = 20;
+
+export function emptyExchangeHealth() {
+  return {
+    lastOkAt: 0,
+    lastError: '',
+    nextRetryAt: 0,
+    failCount: 0,
+  };
+}
+
+export function hydrateExchangeHealth(raw) {
+  const base = emptyExchangeHealth();
+  if (!raw || typeof raw !== 'object') return base;
+  base.lastOkAt = Math.max(0, Math.floor(Number(raw.lastOkAt) || 0));
+  base.lastError = cleanText(raw.lastError, 140);
+  base.nextRetryAt = Math.max(0, Math.floor(Number(raw.nextRetryAt) || 0));
+  base.failCount = Math.max(0, Math.floor(Number(raw.failCount) || 0));
+  return base;
+}
+
+export function exchangeApiKey(env) {
+  const dedicated = env && env.EXCHANGE_TORN_API_KEY != null ? String(env.EXCHANGE_TORN_API_KEY).trim() : '';
+  if (dedicated) return dedicated;
+  return env && env.TORN_API_KEY != null ? String(env.TORN_API_KEY).trim() : '';
+}
+
+export function exchangeBackoffSec(failCount) {
+  const n = Math.max(1, Math.floor(Number(failCount) || 1));
+  const idx = Math.min(EXCHANGE_BACKOFF_STEPS_SEC.length, n) - 1;
+  return EXCHANGE_BACKOFF_STEPS_SEC[idx];
+}
+
+export function shouldFetchExchange(state, now) {
+  const t = Math.max(0, Math.floor(Number(now) || 0));
+  const health = hydrateExchangeHealth(state && state.exchangeHealth);
+  if (health.nextRetryAt && t < health.nextRetryAt) return false;
+  const last = Math.max(0, Number(state && state.lastExchangeAt) || 0);
+  return t - last >= EXCHANGE_INTERVAL_SEC;
+}
+
+export function recordExchangeOk(state, now) {
+  const next = state && typeof state === 'object' ? state : emptyState();
+  const t = Math.max(0, Math.floor(Number(now) || 0));
+  next.lastExchangeAt = t;
+  next.exchangeHealth = {
+    lastOkAt: t,
+    lastError: '',
+    nextRetryAt: 0,
+    failCount: 0,
+  };
+  return next;
+}
+
+export function recordExchangeError(state, now, error) {
+  const next = state && typeof state === 'object' ? state : emptyState();
+  const t = Math.max(0, Math.floor(Number(now) || 0));
+  const prev = hydrateExchangeHealth(next.exchangeHealth);
+  const failCount = prev.failCount + 1;
+  next.exchangeHealth = {
+    lastOkAt: prev.lastOkAt,
+    lastError: cleanText(error, 140) || 'Torn Exchange request failed',
+    nextRetryAt: t + exchangeBackoffSec(failCount),
+    failCount,
+  };
+  return next;
+}
+
 export function emptyState() {
   return {
     cursor: 0,
@@ -621,7 +740,9 @@ export function emptyState() {
     rejects: {},
     cooldown: {},
     cooldowns: {},
+    userRejects: {},
     lastExchangeAt: 0,
+    exchangeHealth: emptyExchangeHealth(),
     traders: [],
     alertFeed: [],
     lastTickAt: 0,
@@ -633,6 +754,8 @@ export function hydrateState(raw) {
   if (!raw || typeof raw !== 'object') return base;
   base.cursor = Math.max(0, Math.floor(Number(raw.cursor) || 0));
   base.lastExchangeAt = Math.max(0, Number(raw.lastExchangeAt) || 0);
+  base.exchangeHealth = hydrateExchangeHealth(raw.exchangeHealth);
+  base.userRejects = asUserRejects(raw.userRejects);
   base.lastTickAt = Math.max(0, Number(raw.lastTickAt) || 0);
   base.traders = Array.isArray(raw.traders) ? raw.traders.map(parseTargetId).filter(Boolean) : [];
   base.rejected = asTimeMap(raw.rejected);
@@ -676,6 +799,9 @@ export function emptyBillingState() {
     lastPaymentError: '',
     lastPaymentErrorAt: 0,
     lastPaymentAlertAt: 0,
+    paymentBackoffUntil: 0,
+    paymentFailCount: 0,
+    authLimits: { verifyIp: {}, verifyKey: {}, refreshIp: {}, refreshToken: {} },
   };
 }
 
@@ -704,6 +830,9 @@ export function hydrateBillingState(raw) {
     : {};
   base.lastPaymentCheckAt = Math.max(0, Math.floor(Number(raw.lastPaymentCheckAt) || 0));
   base.lastPaymentOkAt = Math.max(0, Math.floor(Number(raw.lastPaymentOkAt) || 0));
+  base.paymentBackoffUntil = Math.max(0, Math.floor(Number(raw.paymentBackoffUntil) || 0));
+  base.paymentFailCount = Math.max(0, Math.floor(Number(raw.paymentFailCount) || 0));
+  base.authLimits = hydrateAuthLimits(raw.authLimits);
   base.lastPaymentError = cleanText(raw.lastPaymentError, PAYMENT_ERROR_MAX);
   if (base.lastPaymentError) {
     base.lastPaymentErrorAt = Math.max(0, Math.floor(Number(raw.lastPaymentErrorAt) || 0));
@@ -760,7 +889,111 @@ export function recordPaymentSyncOk(billingState, now) {
   state.lastPaymentError = '';
   state.lastPaymentErrorAt = 0;
   state.lastPaymentAlertAt = 0;
+  state.paymentBackoffUntil = 0;
+  state.paymentFailCount = 0;
   return state;
+}
+
+export function paymentError5BackoffSec(failCount) {
+  const n = Math.max(1, Math.floor(Number(failCount) || 1));
+  const idx = Math.min(PAYMENT_ERROR5_BACKOFF_STEPS_SEC.length, n) - 1;
+  return PAYMENT_ERROR5_BACKOFF_STEPS_SEC[idx];
+}
+
+export function recordPaymentRateLimit(billingState, now) {
+  const state = hydrateBillingState(billingState);
+  const t = Math.max(0, Math.floor(Number(now) || 0));
+  state.paymentFailCount = Math.max(0, Math.floor(Number(state.paymentFailCount) || 0)) + 1;
+  state.paymentBackoffUntil = t + paymentError5BackoffSec(state.paymentFailCount);
+  return state;
+}
+
+/**
+ * Live Torn log=4103 calls stay at least PAYMENT_SYNC_COOLDOWN_SEC apart.
+ * Admin force may skip that cooldown, but never the error-5 backoff window.
+ * `/auth/status?refresh=1` must pass forceAdmin false.
+ */
+export function shouldSyncPayments(billingState, now, opts) {
+  const state = hydrateBillingState(billingState);
+  const t = Math.max(0, Math.floor(Number(now) || 0));
+  const forceAdmin = !!(opts && opts.forceAdmin);
+  if (state.paymentBackoffUntil && t < state.paymentBackoffUntil) return false;
+  if (forceAdmin) return true;
+  if (state.lastPaymentCheckAt && t - state.lastPaymentCheckAt < PAYMENT_SYNC_COOLDOWN_SEC) return false;
+  return true;
+}
+
+function asLimitMap(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  Object.keys(raw).forEach((key) => {
+    const at = Math.max(0, Math.floor(Number(raw[key]) || 0));
+    if (!key || !at) return;
+    out[String(key)] = at;
+  });
+  return out;
+}
+
+export function hydrateAuthLimits(raw) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  return {
+    verifyIp: asLimitMap(src.verifyIp),
+    verifyKey: asLimitMap(src.verifyKey),
+    refreshIp: asLimitMap(src.refreshIp),
+    refreshToken: asLimitMap(src.refreshToken),
+  };
+}
+
+export function takeRateLimit(bucket, key, now, windowSec) {
+  const map = asLimitMap(bucket);
+  const id = String(key || '').trim();
+  const t = Math.max(0, Math.floor(Number(now) || 0));
+  const window = Math.max(1, Math.floor(Number(windowSec) || 1));
+  if (!id) return { ok: true, retryAt: 0, bucket: map };
+  const prev = Number(map[id]) || 0;
+  if (prev && t - prev < window) {
+    return { ok: false, retryAt: prev + window, bucket: map };
+  }
+  const next = Object.assign({}, map);
+  next[id] = t;
+  Object.keys(next).forEach((k) => {
+    if (t - Number(next[k]) > 3600) delete next[k];
+  });
+  return { ok: true, retryAt: 0, bucket: next };
+}
+
+export function hashSecret(value) {
+  const s = String(value || '');
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0;
+  return h.toString(36);
+}
+
+export function sessionIsActive(session, now, ttlSec = SESSION_TTL_SEC) {
+  if (!session || typeof session !== 'object') return false;
+  const playerId = parseTargetId(session.playerId);
+  const issuedAt = Math.max(0, Math.floor(Number(session.issuedAt) || 0));
+  if (!playerId || !issuedAt) return false;
+  const t = Math.max(0, Math.floor(Number(now) || 0));
+  const ttl = Math.max(0, Number(ttlSec) || SESSION_TTL_SEC);
+  if (ttl > 0 && t - issuedAt >= ttl) return false;
+  return true;
+}
+
+export function replacePlayerSession(sessions, playerId, token, row, now) {
+  const id = parseTargetId(playerId);
+  const next = pruneSessions(sessions, now);
+  if (!id || !token) return next;
+  Object.keys(next).forEach((existing) => {
+    if (next[existing] && String(next[existing].playerId) === String(id)) delete next[existing];
+  });
+  const issuedAt = Math.max(0, Math.floor(Number(row && row.issuedAt) || Number(now) || 0));
+  next[token] = {
+    playerId: id,
+    name: cleanText(row && row.name, 40),
+    issuedAt,
+  };
+  return pruneSessions(next, now);
 }
 
 export function shouldSendPaymentAlert(billingState, now, intervalSec = PAYMENT_ALERT_INTERVAL_SEC) {
@@ -1086,8 +1319,15 @@ export function pruneSessions(sessions, now, ttlSec = SESSION_TTL_SEC, cap = SES
     });
   });
   kept.sort((a, b) => b.issuedAt - a.issuedAt);
+  const seenPlayers = new Set();
+  const unique = [];
+  kept.forEach((row) => {
+    if (seenPlayers.has(row.playerId)) return;
+    seenPlayers.add(row.playerId);
+    unique.push(row);
+  });
   const out = {};
-  kept.slice(0, limit).forEach((row) => {
+  unique.slice(0, limit).forEach((row) => {
     out[row.token] = { playerId: row.playerId, name: row.name, issuedAt: row.issuedAt };
   });
   return out;

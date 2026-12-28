@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Barracuda
 // @namespace    mug-desk
-// @version      1.5.13
+// @version      1.5.14
 // @description  Personal mugging helper for Torn: a small target watchlist with hospital countdowns, an Item Market highlighter, a profit log, Russian Roulette and Hold'em exit alerts, and the 24/7 Barracuda Radar feed. Uses only your own Limited Access API key. Never attacks or clicks for you.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/ogchigs/torn-scripts/main/mug-desk.user.js
@@ -22,7 +22,6 @@
 // @connect      ffscouter.com
 // @connect      mug-radar-worker.grassyknoll.workers.dev
 // @connect      deepwater-discord-bot.grassyknoll.workers.dev
-// @connect      workers.dev
 // ==/UserScript==
 
 // Compliance notes
@@ -55,7 +54,7 @@
   // CORE: pure logic, no browser access (tested in Node)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.5.13';
+    const VERSION = '1.5.14';
     const LIMITS = {
       callsPerMinute: 40,
       windowMs: 60000,
@@ -2012,7 +2011,7 @@
     const BUG_REPORT_DISCORD_HOST = 'deepwater-discord-bot.grassyknoll.workers.dev';
 
     function applyBugWhatHappened(report, description, secrets) {
-      const text = redactBugText(description == null ? '' : String(description), secrets).trim();
+      const text = redactBugText(description == null ? '' : String(description), secrets).trim().slice(0, 1000);
       const line = 'What happened: ' + (text || '(describe briefly here)');
       const raw = String(report || '');
       if (/^What happened: .*$/m.test(raw)) return raw.replace(/^What happened: .*$/m, line);
@@ -2021,8 +2020,8 @@
 
     function buildBugReportPayload(input, secrets) {
       const i = input && typeof input === 'object' ? input : {};
-      const description = redactBugText(i.description == null ? '' : String(i.description), secrets).trim().slice(0, 2000);
-      const diagnostics = redactBugText(i.diagnostics == null ? '' : String(i.diagnostics), secrets);
+      const description = redactBugText(i.description == null ? '' : String(i.description), secrets).trim().slice(0, 1000);
+      const diagnostics = redactBugText(i.diagnostics == null ? '' : String(i.diagnostics), secrets).slice(0, 8000);
       const payload = {
         script: String(i.script || ''),
         version: String(i.version || ''),
@@ -2444,8 +2443,18 @@
       what.id = whatId;
       what.setAttribute('aria-label', 'What happened?');
       what.setAttribute('placeholder', 'Optional. Short description.');
+      what.setAttribute('maxlength', '1000');
+      what.maxLength = 1000;
       what.rows = 3;
-      what.style.cssText = 'box-sizing:border-box;width:100%;min-height:64px;max-height:120px;margin:0 0 8px;padding:8px;font:14px/1.35 system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;background:#10161b;color:#e8eef1;border:1px solid #4a5f6e;border-radius:8px;resize:vertical;';
+      what.style.cssText = 'box-sizing:border-box;width:100%;min-height:64px;max-height:120px;margin:0 0 4px;padding:8px;font:14px/1.35 system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;background:#10161b;color:#e8eef1;border:1px solid #4a5f6e;border-radius:8px;resize:vertical;';
+      var whatCount = document.createElement('div');
+      whatCount.setAttribute('aria-live', 'polite');
+      whatCount.style.cssText = 'margin:0 0 8px;font-size:12px;color:#9bb0bd;';
+      function refreshWhatCount() {
+        whatCount.textContent = String(what.value.length) + ' / 1000';
+      }
+      refreshWhatCount();
+      what.addEventListener('input', refreshWhatCount);
       var area = document.createElement('textarea');
       area.readOnly = true;
       area.value = report;
@@ -2513,6 +2522,7 @@
       box.appendChild(note);
       box.appendChild(whatLabel);
       box.appendChild(what);
+      box.appendChild(whatCount);
       box.appendChild(area);
       box.appendChild(row);
       modal.appendChild(box);
@@ -2750,7 +2760,7 @@
     stashKey: 'mugdesk:bugReport',
     secrets: function () {
       const s = getSettings();
-      return [apiKey(), store.get('key', ''), PDA_KEY, s.workerToken];
+      return [apiKey(), store.get('key', ''), PDA_KEY, s.workerToken, ffKey(), store.get('ffKey', ''), getSessionToken()];
     },
     keyConfigured: function () { return !!apiKey(); },
     state: function () {

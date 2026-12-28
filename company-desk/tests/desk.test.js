@@ -194,12 +194,12 @@ test('bug report helpers redact secrets and point at OGChigs mail', () => {
   const key = 'AbCdEfGhIjKlMnOp';
   const report = t.formatBugReport({
     script: 'Grassy Knoll Company Desk',
-    version: '4.7.2',
+    version: '4.7.3',
     url: 'https://www.torn.com/companies.php?key=' + key,
     key_configured: true,
     state: { tab: 'Today' },
   }, [key]);
-  assert.match(report, /\[BUG REPORT\] Grassy Knoll Company Desk v4\.7\.2/);
+  assert.match(report, /\[BUG REPORT\] Grassy Knoll Company Desk v4\.7\.3/);
   assert.equal(report.includes(key), false);
   const ring = t.createBugRing();
   for (let i = 0; i < 28; i++) ring.push({ message: 'e' + i });

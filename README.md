@@ -12,7 +12,7 @@ node --test tests/bug-report.test.mjs
 
 ## Angler — Torn Warrants & Arrests
 
-`twin.user.js` is Angler, the Deepwater Services warrant and arrest helper (formerly TWIN). Version 1.9.5 estimates Detective Agency wanted rewards on Advanced Search, player profiles, and attack pages. Saved-target **Attack** links use Torn's current `page.php?sid=attack` address. The filename stays `twin.user.js` so existing Tampermonkey and Torn PDA installs keep auto-updating. Saved API keys and settings stay on the existing `twin_*` storage keys. On Tampermonkey, click **API Key** or **Set Torn API Key**, or use the Tampermonkey menu item **Set Torn API Key**. A Public key is enough. Torn PDA can still inject its key automatically.
+`twin.user.js` is Angler, the Deepwater Services warrant and arrest helper (formerly TWIN). Version 1.9.6 estimates Detective Agency wanted rewards on Advanced Search, player profiles, and attack pages. Saved-target **Attack** links use Torn's current `page.php?sid=attack` address. The filename stays `twin.user.js` so existing Tampermonkey and Torn PDA installs keep auto-updating. Saved API keys and settings stay on the existing `twin_*` storage keys. On Tampermonkey, click **API Key** or **Set Torn API Key**, or use the Tampermonkey menu item **Set Torn API Key**. A Public key is enough. Torn PDA can still inject its key automatically.
 
 Install: [twin.user.js](https://raw.githubusercontent.com/ogchigs/torn-scripts/main/twin.user.js)
 
@@ -25,7 +25,7 @@ node twin/test-model.mjs
 
 ## Shark - Torn Poker HUD
 
-`poker-hud.user.js` is a strictly read-only Texas Hold'em HUD for Torn PDA and desktop Tampermonkey / Violentmonkey. Version 2.3.3 keeps every read on the visible table DOM. Shark does not use the Torn API and does not need an API key. The only network call is an optional bug report you send yourself.
+`poker-hud.user.js` is a strictly read-only Texas Hold'em HUD for Torn PDA and desktop Tampermonkey / Violentmonkey. Version 2.3.4 keeps every read on the visible table DOM. Shark does not use the Torn API and does not need an API key. The only network call is an optional bug report you send yourself.
 
 - Live win equity, pot odds, clean outs, SPR, and a color-coded FOLD / CHECK / CALL / RAISE pill
 - Optional on-screen glow on Torn's matching action button for the current Shark recommendation
@@ -49,7 +49,7 @@ node --test tests/poker-hud.test.mjs
 
 ## Barracuda
 
-`mug-desk.user.js` is the personal mugging helper. Version 1.5.13 watches Russian Roulette and Hold'em tables from the open page only, then shows a one-tap Attack banner with FFScouter battle-stat estimates. Attack links use Torn's current `page.php?sid=attack` address. On Tampermonkey, open Barracuda and click **API Key** or **Set Torn API Key**, or use the Tampermonkey menu item **Set Torn API Key**. Barracuda needs a Limited Access key. Torn PDA can still inject its key automatically. Attack and Profile stay ordinary links you tap yourself. Switching Hold'em rooms resets the exit monitor so a table change does not fire cash-out alerts. Radar access is paid by sending Xanax to OGChigs [2133812] with the message Barracuda. Settings shows subscription status, remaining time, expiry, and Xanax credited.
+`mug-desk.user.js` is the personal mugging helper. Version 1.5.14 watches Russian Roulette and Hold'em tables from the open page only, then shows a one-tap Attack banner with FFScouter battle-stat estimates. Attack links use Torn's current `page.php?sid=attack` address. On Tampermonkey, open Barracuda and click **API Key** or **Set Torn API Key**, or use the Tampermonkey menu item **Set Torn API Key**. Barracuda needs a Limited Access key. Torn PDA can still inject its key automatically. Attack and Profile stay ordinary links you tap yourself. Switching Hold'em rooms resets the exit monitor so a table change does not fire cash-out alerts. Radar access is paid by sending Xanax to OGChigs [2133812] with the message Barracuda. Settings shows subscription status, remaining time, expiry, and Xanax credited.
 
 Tests:
 
@@ -62,7 +62,7 @@ node --test tests/mug-desk.test.mjs
 
 ## Marlin - Torn Stock Desk
 
-`marlin.user.js` is a buy and sell advisor for the Torn stock market, for Torn PDA and desktop Tampermonkey / Violentmonkey. Version 1.1.0 only advises: it never clicks, types or trades on the stock market. (The shared Report a bug flow can prefill your own bug report in Torn Mail after you tap Open Torn Mail.) Public prices and daily history come from Orca when that feed is fresh; otherwise Marlin falls back to the Torn API. Your holdings and cash stay on your device and are never sent to Orca.
+`marlin.user.js` is a buy and sell advisor for the Torn stock market, for Torn PDA and desktop Tampermonkey / Violentmonkey. Version 1.1.1 only advises: it never clicks, types or trades on the stock market. (The shared Report a bug flow can prefill your own bug report in Torn Mail after you tap Open Torn Mail.) Public prices and daily history come from Orca when that feed is fresh; otherwise Marlin falls back to the Torn API. Your holdings and cash stay on your device and are never sent to Orca.
 
 - A badge above every row on the stock market page: **Buy**, **Sell**, **Take Profit**, **Watch**, or **Hold**, plus a one-line reason
 - Marlin only runs on Torn's stock market page (`page.php?sid=stocks`). A **Marlin** button there shows sell and buy counts (for example `2S / 3B`). It opens a panel with:

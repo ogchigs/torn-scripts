@@ -35,7 +35,7 @@ const STOCK = { id: 5, acronym: 'FHG', name: 'Feathery Hotels Group', price: 110
 // ---------------------------------------------------------------- model
 
 test('model constants match the design table', () => {
-  assert.equal(Core.VERSION, '1.1.0');
+  assert.equal(Core.VERSION, '1.1.1');
   assert.equal(Core.HIST_SEED_DAYS, 180);
   assert.deepEqual(Core.MODEL[3], { a: -0.1664, b: 0.1975, c0: 0.000665, k: -0.1274 });
   assert.deepEqual(Core.MODEL[7], { a: -0.2479, b: 0.2958, c0: 0.001494, k: -0.2678 });
@@ -663,7 +663,7 @@ test('source has no smart quotes for Torn PDA to rewrite', () => {
 });
 
 test('header installs and updates from main and declares its hosts', () => {
-  assert.match(header, /@version\s+1\.1\.0/);
+  assert.match(header, /@version\s+1\.1\.1/);
   assert.match(header, /@updateURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/marlin\.user\.js/);
   assert.match(header, /@downloadURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/marlin\.user\.js/);
   assert.match(header, /@match\s+https:\/\/www\.torn\.com\/page\.php\?sid=stocks\*/);
@@ -772,6 +772,12 @@ test('buyAdvice ranks a dip with positive net 14-day gain and flags a falling kn
   const knife = Core.buyAdvice({ id: 13, acronym: 'TCP', name: 'TCP', price: 90, change1y: -0.08 }, { z: -2, gap: -0.02, mean: 102, sd: 1, n: 30 }, { held: 0 });
   assert.equal(knife.fallingKnife, true);
   assert.equal(knife.badge, false);
+  assert.match(Core.fallingKnifeText(-0.08), /Falling knife/);
+  assert.match(Core.fallingKnifeText(-0.05), /Down over 1y/);
+  assert.equal(Core.fallingKnifeText(-0.04), '');
+  const held = Core.buyAdvice({ id: 13, acronym: 'TCP', name: 'TCP', price: 100, change1y: 0.04 }, { z: -2, gap: -0.02, mean: 102, sd: 1, n: 30 }, { held: 2500 });
+  assert.equal(held.held, 2500);
+  assert.equal(held.badge, false);
   const flat = Core.buyAdvice({ id: 5, acronym: 'FHG', name: 'FHG', price: 110 }, { z: 2, gap: 0.03, mean: 107, sd: 1, n: 30 }, { held: 0 });
   assert.equal(flat.buyOk, false);
 });
@@ -822,6 +828,28 @@ test('sellTriggerPrice is the price where z reaches the sell level', () => {
   near(Core.sellTriggerPrice({ mean: 100, sd: 2 }, 1.5), 103, 1e-12);
 });
 
+test('resolveSellTrigger honours sensitivity even when Orca sent a balanced trigger', () => {
+  const sig = { mean: 100, sd: 2, z: 0.5 };
+  const stock = { sellTriggerPrice: 103 };
+  near(Core.resolveSellTrigger(stock, sig, Core.SENSITIVITY.aggressive), 102, 1e-12);
+  near(Core.resolveSellTrigger(stock, sig, Core.SENSITIVITY.balanced), 103, 1e-12);
+  near(Core.resolveSellTrigger(stock, sig, Core.SENSITIVITY.patient), 104, 1e-12);
+  near(Core.buyAdvice({ id: 5, acronym: 'FHG', price: 110, sellTriggerPrice: 103 }, sig, { settings: { sensitivity: 'patient' } }).sellTrigger, 104, 1e-12);
+  near(Core.advise({ id: 5, acronym: 'FHG', name: 'FHG', price: 110, sellTriggerPrice: 103 }, { shares: 1000, transactions: [] }, sig, Core.mergeSettings({ sensitivity: 'aggressive' })).sellTrigger, 102, 1e-12);
+});
+
+test('cash cache is tagged to the key that fetched it and cash retries back off', () => {
+  const tagA = Core.keyTag('AAAAAAAAAAAAAAAA');
+  const tagB = Core.keyTag('BBBBBBBBBBBBBBBB');
+  assert.equal(Core.cashCacheForKey({ cash: 50, cashAt: 9, cashTag: tagA }, tagA).cash, 50);
+  assert.equal(Core.cashCacheForKey({ cash: 50, cashAt: 9, cashTag: tagA }, tagB), null);
+  assert.equal(Core.cashCacheForKey({ cash: 50, cashAt: 9 }, tagA), null);
+  assert.equal(Core.cashRetryDelayMs(1), 10000);
+  assert.equal(Core.cashRetryDelayMs(2), 20000);
+  assert.equal(Core.cashRetryDelayMs(3), 40000);
+  assert.equal(Core.cashRetryDelayMs(8), 300000);
+});
+
 test('rotationHint suggests a better buy when a holding is flat', () => {
   const hint = Core.rotationHint(
     { id: 1, held: 100, z: 0.1, forecasts: { 14: { expReturn: 0.0005 } } },
@@ -846,6 +874,14 @@ test('source keeps holdings local and never sends the Torn key to Orca', () => {
   assert.doesNotMatch(source, /orcafortorn\.com[^'"\n]*key=/);
   assert.match(source, /Buy list/);
   assert.match(source, /Copy shares/);
+  assert.match(source, /Buy list and budget split are paused until fresh prices arrive/);
+  assert.match(source, /You already hold/);
+  assert.match(source, /cashTag/);
+  assert.match(source, /cashRetryDelayMs/);
+  assert.match(source, /resolveSellTrigger/);
+  assert.match(source, /fallingKnifeText/);
+  assert.match(source, /maxlength', '1000'|maxLength = 1000/);
+  assert.match(source, /slice\(0, 8000\)/);
   assert.match(source, /Jump to stock/);
   assert.match(source, /skipTornHistory/);
   assert.doesNotMatch(source, /state\.feed === 'orca' && state\.orcaHistAt/);

@@ -4,7 +4,7 @@
   "type": "module",
   "description": "Zero-dependency Cloudflare Worker that watches Torn bazaar sales and posts Barracuda mug alerts.",
   "scripts": {
-    "test": "node --test test/core.test.js",
+    "test": "node --test test/*.js",
     "check": "node --check src/core.js && node --check src/index.js"
   }
 }
