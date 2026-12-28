@@ -12,7 +12,6 @@ const DISCORD_URL = 'https://deepwater-discord-bot.grassyknoll.workers.dev/api/b
 const DISCORD_HOST = 'deepwater-discord-bot.grassyknoll.workers.dev';
 
 const scripts = [
-  { file: 'mug-desk.user.js', name: 'Barracuda', version: '1.5.14' },
   { file: 'poker-hud.user.js', name: 'Shark', version: '2.3.4' },
   { file: 'twin.user.js', name: 'Angler', version: '1.9.6' },
   { file: 'gk-company-desk.user.js', name: 'Grassy Knoll Company Desk', version: '4.7.3' },
@@ -278,17 +277,6 @@ for (const script of scripts) {
     assert.match(network.message, /Copy diagnostics or Open Torn Mail/);
   });
 }
-
-test('Barracuda bug reporting stays isolated from other Deepwater scripts', () => {
-  const src = sourceOf('mug-desk.user.js');
-  assert.doesNotMatch(src, /Orca/);
-  assert.doesNotMatch(src, /orca/);
-  assert.match(src, /Report a bug/);
-  assert.match(src, /Send to Discord/);
-  assert.match(src, /ffKey\(\)/);
-  assert.match(src, /getSessionToken\(\)/);
-  assert.doesNotMatch(src, /@connect\s+workers\.dev/);
-});
 
 test('Shark bug reporting stays a poker HUD with no Torn API calls', () => {
   const src = sourceOf('poker-hud.user.js');

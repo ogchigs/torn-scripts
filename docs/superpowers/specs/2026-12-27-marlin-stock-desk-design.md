@@ -72,7 +72,7 @@ plays out over days, not minutes.
 
 ## How it is built (my calls)
 
-- Follows Angler, Barracuda and Shark: one IIFE, a pure `Core` exported to Node for tests, GM_* with localStorage fallback, the Torn PDA key placeholder, the shared Report a bug flow.
+- Follows Angler and Shark: one IIFE, a pure `Core` exported to Node for tests, GM_* with localStorage fallback, the Torn PDA key placeholder, the shared Report a bug flow.
 - Transport: GM_xmlhttpRequest, then PDA_httpGet, then fetch.
 - Panel and launcher live in a shadow root. Row strips are inserted before each stock row and re-synced by a debounced observer.
 - Name: Marlin. Storage keys use the `marlin_` prefix.
