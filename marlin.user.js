@@ -873,6 +873,16 @@
       };
     }
 
+    // True when the last 30 days already have enough closes for Core.signal.
+    function recentClosesReady(store, today) {
+      return windowCloses(store, today).length >= MIN_DAYS;
+    }
+
+    // Skip Torn chart downloads for a stock only when Orca already supplied a usable 30-day window.
+    function skipTornHistory(store, today, feed) {
+      return feed === 'orca' && recentClosesReady(store, today);
+    }
+
     // ---- pacing and keys ----
     function allowApiCall(history, nowMs) {
       const recent = (Array.isArray(history) ? history : []).filter(function (t) { return nowMs - t < API_WINDOW_MS; });
@@ -1192,7 +1202,7 @@
       avgCost, netProfitPct, blockApr, parseBudget, signalFromOrca, orcaHasStocks, orcaFeedOk,
       parseOrcaStocks, parseOrcaHistory, parseUserMoney, buyAdvice, rankBuys, allocateBudget,
       rotationHint, plainAction, historyStatus,
-      parseTornStocks, parseUserStocks, parseHistory, historyNeed,
+      parseTornStocks, parseUserStocks, parseHistory, historyNeed, recentClosesReady, skipTornHistory,
       allowApiCall, shouldDropKey, keyTag, keyLooksValid, isStockMarketUrl, rowStockId,
       BUG_REPORT_XID, BUG_REPORT_MAIL_URL, BUG_REPORT_RING_MAX, BUG_REPORT_STASH_MS,
       BUG_REPORT_DISCORD_URL, BUG_REPORT_DISCORD_HOST,
@@ -1983,8 +1993,11 @@
         points.push({ timestamp: row[0], price: row[1] });
       });
       cur.d = Core.mergeDaily(cur.d, points);
-      cur.year = Math.floor(Date.now() / 1000);
-      cur.month = cur.year;
+      // A thin Orca backfill (even 1 day) must not look like a finished Torn year/month fetch.
+      if (Core.recentClosesReady(cur.d, Core.dayOf(Math.floor(Date.now() / 1000)))) {
+        cur.year = Math.floor(Date.now() / 1000);
+        cur.month = cur.year;
+      }
     });
     state.histRev++;
     histDirty = true;
@@ -2091,6 +2104,7 @@
     ids.forEach(function (id) {
       const h = state.hist[id] || {};
       if (h.retryAt > nowMs) return;
+      if (Core.skipTornHistory(h.d, today, state.feed)) return;
       const need = Core.historyNeed(h.d, today, h, nowSec);
       if (need) out.push({ id: id, need: need });
     });
@@ -2099,7 +2113,6 @@
 
   function pumpHistory() {
     if (busy.orca || !state.feed) return;
-    if (state.feed === 'orca' && state.orcaHistAt) return;
     if (busy.hist || document.visibilityState !== 'visible' || !getApiKey()) return;
     if (Date.now() - lastHistCall < 2500) return;
     const queue = historyQueue();

@@ -536,6 +536,37 @@ try {
     await s.context.close();
   }
 
+  // ------------------------------------------------------------ S: thin Orca history still falls back to Torn charts
+  {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const s = await scenario(browser, {
+      orca: (route) => {
+        const url = new URL(route.request().url());
+        const cors = { 'access-control-allow-origin': '*', 'content-type': 'application/json' };
+        if (url.pathname === '/api/stocks') {
+          return route.fulfill({ status: 200, headers: cors, body: JSON.stringify({
+            ok: true, updatedAt: nowSec, source: 'orca',
+            stocks: fixture.map((x) => ({
+              id: x.id, acronym: x.acronym, name: x.name, price: last(x),
+              benefit: { type: x.passive ? 'passive' : 'active', frequency: 7, requirement: x.requirement, description: x.benefit, blockCost: last(x) * x.requirement, cashValue: null, annualYield: null },
+            })),
+          }) });
+        }
+        if (url.pathname === '/api/stocks/history') {
+          const stocks = {};
+          fixture.forEach((x) => { stocks[x.id] = [[today, last(x)]]; });
+          return route.fulfill({ status: 200, headers: cors, body: JSON.stringify({ ok: true, updatedAt: nowSec, days: 365, stocks }) });
+        }
+        return route.fulfill({ status: 404, headers: cors, body: '{}' });
+      },
+    });
+    await s.advance(20000);
+    const hist = s.calls.filter((c) => /^\/v2\/torn\/\d+\/stocks$/.test(c.path));
+    check('S one-day Orca history still downloads Torn charts', hist.length > 0, hist.length);
+    check('S no script errors', s.errors.length === 0, s.errors);
+    await s.context.close();
+  }
+
   // ------------------------------------------------------------ R: Marlin stays off every page except the stock market
   {
     const s = await scenario(browser, {});

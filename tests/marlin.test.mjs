@@ -538,6 +538,21 @@ test('historyStatus reports partial history and a waiting retry', () => {
   assert.equal(Core.historyStatus(storeFrom(today, Array.from({ length: 30 }, () => 100)), today, {}, 1000).ready, true);
 });
 
+test('thin Orca history does not suppress Torn chart fallback until 20 recent closes exist', () => {
+  const today = 20500;
+  const thin = Core.parseOrcaHistory({ ok: true, stocks: { 13: [[today, 551.2]] } });
+  assert.equal(Object.keys(thin[13].d).length, 1);
+  assert.equal(Core.recentClosesReady(thin[13].d, today), false);
+  assert.equal(Core.skipTornHistory(thin[13].d, today, 'orca'), false);
+  assert.equal(Core.historyNeed(thin[13].d, today, {}, today * DAY), 'year');
+
+  const ready = storeFrom(today, Array.from({ length: 20 }, () => 100));
+  assert.equal(Core.recentClosesReady(ready, today), true);
+  assert.equal(Core.skipTornHistory(ready, today, 'orca'), true);
+  assert.equal(Core.skipTornHistory(ready, today, 'torn'), false);
+  assert.equal(Core.skipTornHistory(thin[13].d, today, 'torn'), false);
+});
+
 // ---------------------------------------------------------------- pacing and keys
 
 test('allowApiCall caps calls at 30 a minute', () => {
@@ -832,4 +847,6 @@ test('source keeps holdings local and never sends the Torn key to Orca', () => {
   assert.match(source, /Buy list/);
   assert.match(source, /Copy shares/);
   assert.match(source, /Jump to stock/);
+  assert.match(source, /skipTornHistory/);
+  assert.doesNotMatch(source, /state\.feed === 'orca' && state\.orcaHistAt/);
 });
