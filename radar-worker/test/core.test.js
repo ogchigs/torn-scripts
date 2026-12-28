@@ -14,8 +14,22 @@ import {
   listingsToMap,
   recordAlertFeed,
   applyClientSync,
+  clampMuggedAt,
   checkFeedAuth,
   emptyState,
+  exchangeApiKey,
+  exchangeBackoffSec,
+  filterFeedForUser,
+  recordExchangeError,
+  recordExchangeOk,
+  replacePlayerSession,
+  sessionIsActive,
+  shouldFetchExchange,
+  shouldSyncPayments,
+  takeRateLimit,
+  recordPaymentRateLimit,
+  pruneSessions,
+  SESSION_TTL_SEC,
   extractXanaxReceipts,
   matchesBarracudaMessage,
   applyXanaxPayments,
@@ -456,10 +470,22 @@ describe('recordAlertFeed', () => {
 describe('applyClientSync', () => {
   const now = 1_700_000_000;
 
-  it('records a 24h reject for ignoreId', () => {
+  it('records a 24h ignore for the calling player only', () => {
+    const state = applyClientSync(emptyState(), { ignoreId: '111' }, now, '555');
+    assert.equal(state.userRejects['555']['111'], now);
+    assert.equal(state.rejects['111'], undefined);
+    assert.equal(state.rejected['111'], undefined);
+    const other = applyClientSync(state, { ignoreId: '222' }, now, '777');
+    assert.equal(other.userRejects['555']['111'], now);
+    assert.equal(other.userRejects['777']['222'], now);
+    assert.equal(other.userRejects['777']['111'], undefined);
+  });
+
+  it('does not write a global ignore when the subscriber id is missing', () => {
     const state = applyClientSync(emptyState(), { ignoreId: '111' }, now);
-    assert.equal(state.rejects['111'], now);
-    assert.equal(state.rejected['111'], now);
+    assert.deepEqual(state.userRejects, {});
+    assert.deepEqual(state.rejects, {});
+    assert.deepEqual(state.rejected, {});
   });
 
   it('records a 12h cooldown for muggedId using muggedAt when given', () => {
@@ -468,13 +494,32 @@ describe('applyClientSync', () => {
     assert.equal(state.cooldown['222'], now - 30);
   });
 
+  it('clamps a future muggedAt to now so a target cannot stay locked', () => {
+    const state = applyClientSync(emptyState(), { muggedId: '222', muggedAt: now + 86400 * 30 }, now);
+    assert.equal(state.cooldowns['222'], now);
+    assert.equal(state.cooldown['222'], now);
+    assert.equal(clampMuggedAt(now + 10, now), now);
+    assert.equal(clampMuggedAt(now - 10, now), now - 10);
+  });
+
+  it('filters /feed rows using only that subscriber ignore list', () => {
+    const state = applyClientSync(emptyState(), { ignoreId: '111' }, now, '555');
+    const feed = [
+      { playerId: '111', createdAt: now },
+      { playerId: '222', createdAt: now },
+    ];
+    assert.deepEqual(filterFeedForUser(feed, state, '555', now).map((row) => row.playerId), ['222']);
+    assert.deepEqual(filterFeedForUser(feed, state, '777', now).map((row) => row.playerId), ['111', '222']);
+  });
+
   it('ignores invalid ids and leaves other state alone', () => {
     const start = emptyState();
     start.cursor = 3;
-    const state = applyClientSync(start, { ignoreId: 'nope', muggedId: '' }, now);
+    const state = applyClientSync(start, { ignoreId: 'nope', muggedId: '' }, now, '555');
     assert.equal(state.cursor, 3);
     assert.deepEqual(state.rejects, {});
     assert.deepEqual(state.cooldowns, {});
+    assert.deepEqual(state.userRejects, {});
   });
 });
 
@@ -803,5 +848,102 @@ describe('payment sync health fields', () => {
     assert.equal(recovered.lastPaymentError, '');
     assert.equal(recovered.lastPaymentOkAt, now + 30);
     assert.equal(shouldSendPaymentAlert(recovered, now + 40), false);
+  });
+});
+
+describe('exchange backoff and key selection', () => {
+  const now = 1_700_000_000;
+
+  it('prefers EXCHANGE_TORN_API_KEY and falls back to TORN_API_KEY', () => {
+    assert.equal(exchangeApiKey({ EXCHANGE_TORN_API_KEY: 'public-key', TORN_API_KEY: 'full-key' }), 'public-key');
+    assert.equal(exchangeApiKey({ TORN_API_KEY: 'full-key' }), 'full-key');
+    assert.equal(exchangeApiKey({}), '');
+  });
+
+  it('backs off 5m, 10m, 20m, then caps at 30m after failures', () => {
+    assert.equal(exchangeBackoffSec(1), 300);
+    assert.equal(exchangeBackoffSec(2), 600);
+    assert.equal(exchangeBackoffSec(3), 1200);
+    assert.equal(exchangeBackoffSec(4), 1800);
+    assert.equal(exchangeBackoffSec(9), 1800);
+
+    let state = emptyState();
+    assert.equal(shouldFetchExchange(state, now), true);
+    state = recordExchangeError(state, now, 'HTTP 503');
+    assert.equal(state.exchangeHealth.lastError, 'HTTP 503');
+    assert.equal(state.exchangeHealth.nextRetryAt, now + 300);
+    assert.equal(shouldFetchExchange(state, now + 60), false);
+    assert.equal(shouldFetchExchange(state, now + 300), true);
+
+    state = recordExchangeError(state, now + 300, 'non-JSON');
+    assert.equal(state.exchangeHealth.nextRetryAt, now + 300 + 600);
+    state = recordExchangeOk(state, now + 1000);
+    assert.equal(state.exchangeHealth.lastError, '');
+    assert.equal(state.exchangeHealth.failCount, 0);
+    assert.equal(state.lastExchangeAt, now + 1000);
+    assert.equal(shouldFetchExchange(state, now + 1000 + 299), false);
+    assert.equal(shouldFetchExchange(state, now + 1000 + 300), true);
+  });
+});
+
+describe('payment sync cooldown, error 5 backoff, and auth limits', () => {
+  const now = 1_700_000_000;
+
+  it('keeps live log=4103 calls at least 5 minutes apart unless admin forces', () => {
+    const recent = emptyBillingState();
+    recent.lastPaymentCheckAt = now - 60;
+    assert.equal(shouldSyncPayments(recent, now, { forceAdmin: false }), false);
+    assert.equal(shouldSyncPayments(recent, now, { forceAdmin: true }), true);
+    recent.lastPaymentCheckAt = now - 300;
+    assert.equal(shouldSyncPayments(recent, now, { forceAdmin: false }), true);
+  });
+
+  it('never lets refresh bypass an error-5 backoff window', () => {
+    let billing = recordPaymentRateLimit(emptyBillingState(), now);
+    assert.equal(billing.paymentBackoffUntil, now + 300);
+    billing.lastPaymentCheckAt = now - 1000;
+    assert.equal(shouldSyncPayments(billing, now + 10, { forceAdmin: false }), false);
+    assert.equal(shouldSyncPayments(billing, now + 10, { forceAdmin: true }), false);
+    assert.equal(shouldSyncPayments(billing, now + 300, { forceAdmin: false }), true);
+  });
+
+  it('rate-limits repeated verify or refresh keys inside the cooldown', () => {
+    const first = takeRateLimit({}, '1.2.3.4', now, 15);
+    assert.equal(first.ok, true);
+    const second = takeRateLimit(first.bucket, '1.2.3.4', now + 5, 15);
+    assert.equal(second.ok, false);
+    assert.equal(second.retryAt, now + 15);
+    const later = takeRateLimit(first.bucket, '1.2.3.4', now + 15, 15);
+    assert.equal(later.ok, true);
+  });
+});
+
+describe('sessions expire and stay unique per player', () => {
+  const now = 1_700_000_000;
+
+  it('rejects a session once the 30-day TTL has elapsed', () => {
+    const session = { playerId: '111', name: 'A', issuedAt: now };
+    assert.equal(sessionIsActive(session, now + SESSION_TTL_SEC - 1), true);
+    assert.equal(sessionIsActive(session, now + SESSION_TTL_SEC), false);
+    assert.equal(sessionIsActive(null, now), false);
+  });
+
+  it('keeps only the newest session for a player and drops expired rows', () => {
+    const sessions = {
+      old: { playerId: '111', name: 'A', issuedAt: now - 10 },
+      other: { playerId: '222', name: 'B', issuedAt: now - 5 },
+      stale: { playerId: '333', name: 'C', issuedAt: now - SESSION_TTL_SEC },
+    };
+    const next = replacePlayerSession(sessions, '111', 'fresh', { name: 'A', issuedAt: now }, now);
+    assert.equal(next.old, undefined);
+    assert.equal(next.fresh.playerId, '111');
+    assert.equal(next.other.playerId, '222');
+    assert.equal(next.stale, undefined);
+    const pruned = pruneSessions({
+      a: { playerId: '111', name: 'A', issuedAt: now - 20 },
+      b: { playerId: '111', name: 'A', issuedAt: now - 1 },
+    }, now);
+    assert.equal(Object.keys(pruned).length, 1);
+    assert.equal(pruned.b.playerId, '111');
   });
 });

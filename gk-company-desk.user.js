@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Grassy Knoll Company Desk
 // @namespace    grassyknoll.company.desk
-// @version      4.7.2
+// @version      4.7.3
 // @description  Grassy Knoll [14821] only: a daily company brief for directors (staff, hiring, stock, prices, advertising, train sales and debts) and public company info for members. Official Torn API reads only; you make every change in Torn.
 // @author       Grassy Knoll (faction 14821)
 // @license      MIT
@@ -190,7 +190,7 @@ var advisor=null,MAIL_KEY='gk-company-desk:mail';
   const BUG_REPORT_DISCORD_HOST = 'deepwater-discord-bot.grassyknoll.workers.dev';
 
   function applyBugWhatHappened(report, description, secrets) {
-    const text = redactBugText(description == null ? '' : String(description), secrets).trim();
+    const text = redactBugText(description == null ? '' : String(description), secrets).trim().slice(0, 1000);
     const line = 'What happened: ' + (text || '(describe briefly here)');
     const raw = String(report || '');
     if (/^What happened: .*$/m.test(raw)) return raw.replace(/^What happened: .*$/m, line);
@@ -199,8 +199,8 @@ var advisor=null,MAIL_KEY='gk-company-desk:mail';
 
   function buildBugReportPayload(input, secrets) {
     const i = input && typeof input === 'object' ? input : {};
-    const description = redactBugText(i.description == null ? '' : String(i.description), secrets).trim().slice(0, 2000);
-    const diagnostics = redactBugText(i.diagnostics == null ? '' : String(i.diagnostics), secrets);
+    const description = redactBugText(i.description == null ? '' : String(i.description), secrets).trim().slice(0, 1000);
+    const diagnostics = redactBugText(i.diagnostics == null ? '' : String(i.diagnostics), secrets).slice(0, 8000);
     const payload = {
       script: String(i.script || ''),
       version: String(i.version || ''),
@@ -523,8 +523,18 @@ var advisor=null,MAIL_KEY='gk-company-desk:mail';
       what.id = whatId;
       what.setAttribute('aria-label', 'What happened?');
       what.setAttribute('placeholder', 'Optional. Short description.');
+      what.setAttribute('maxlength', '1000');
+      what.maxLength = 1000;
       what.rows = 3;
-      what.style.cssText = 'box-sizing:border-box;width:100%;min-height:64px;max-height:120px;margin:0 0 8px;padding:8px;font:14px/1.35 system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;background:#10161b;color:#e8eef1;border:1px solid #4a5f6e;border-radius:8px;resize:vertical;';
+      what.style.cssText = 'box-sizing:border-box;width:100%;min-height:64px;max-height:120px;margin:0 0 4px;padding:8px;font:14px/1.35 system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;background:#10161b;color:#e8eef1;border:1px solid #4a5f6e;border-radius:8px;resize:vertical;';
+      var whatCount = document.createElement('div');
+      whatCount.setAttribute('aria-live', 'polite');
+      whatCount.style.cssText = 'margin:0 0 8px;font-size:12px;color:#9bb0bd;';
+      function refreshWhatCount() {
+        whatCount.textContent = String(what.value.length) + ' / 1000';
+      }
+      refreshWhatCount();
+      what.addEventListener('input', refreshWhatCount);
       var area = document.createElement('textarea');
       area.readOnly = true;
       area.value = report;
@@ -592,6 +602,7 @@ var advisor=null,MAIL_KEY='gk-company-desk:mail';
       box.appendChild(note);
       box.appendChild(whatLabel);
       box.appendChild(what);
+      box.appendChild(whatCount);
       box.appendChild(area);
       box.appendChild(row);
       modal.appendChild(box);
@@ -661,7 +672,7 @@ var advisor=null,MAIL_KEY='gk-company-desk:mail';
       core: bugReportCore,
       id: 'gk-company',
       name: 'Grassy Knoll Company Desk',
-      version: '4.7.2',
+      version: '4.7.3',
       stashKey: 'gk-company-desk:bugReport',
       secrets: function () {
         var secrets = [];
@@ -685,7 +696,7 @@ var advisor=null,MAIL_KEY='gk-company-desk:mail';
 
 function makeAdvisor(){
 // An industry has no defaults until its type has been selected from Torn's catalogue.
-const VERSION='4.7.2',GK=14821, own=(o,k)=>Object.prototype.hasOwnProperty.call(o||{},k), dict=()=>Object.create(null);
+const VERSION='4.7.3',GK=14821, own=(o,k)=>Object.prototype.hasOwnProperty.call(o||{},k), dict=()=>Object.create(null);
 let catalogOK=false;
 let category={name:'Unknown',products:dict(),roles:dict(),abilities:dict(),gains:dict(),tied:dict(),specials:[]},TYPE=null,P=category.products,R=category.roles;
 function number(v){if(typeof v!=='number'&&!(typeof v==='string'&&/^\d+(?:\.\d+)?$/.test(v.trim())))return null;const n=Number(v);return Number.isFinite(n)&&n>=0?n:null;}
@@ -2019,7 +2030,7 @@ return {open,background,bugSecrets:function(){return [key,savedKey,PDA_KEY];},bu
   }
   function ensureButton() {
     if(!document.body||document.getElementById('gk-company-launch'))return;
-    var b=el('button',{id:'gk-company-launch',type:'button',title:'Tap to open; drag to move. GK Company Desk v4.7.2','aria-label':'Open Company Desk. Drag to reposition.',text:'GK Co.'});
+    var b=el('button',{id:'gk-company-launch',type:'button',title:'Tap to open; drag to move. GK Company Desk v4.7.3','aria-label':'Open Company Desk. Drag to reposition.',text:'GK Co.'});
     b.style.cssText='position:fixed!important;left:50%!important;top:50%!important;right:auto!important;bottom:auto!important;transform:translate(-50%,-50%)!important;z-index:2147483645!important;display:block!important;visibility:visible!important;opacity:1!important;pointer-events:auto!important;touch-action:none!important;user-select:none!important;-webkit-user-select:none!important;-webkit-touch-callout:none!important;cursor:grab!important;background:#102b2b!important;color:#eef8f4!important;padding:11px 16px!important;min-height:44px!important;max-width:90vw!important;box-sizing:border-box!important;border:1px solid #4c8a5a!important;border-radius:8px!important;font:600 14px Arial,sans-serif!important;';
     wireDrag(b);document.body.appendChild(b);
     if(position===null)position=readPosition();

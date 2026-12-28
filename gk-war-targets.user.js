@@ -1,7 +1,9 @@
 // ==UserScript==
 // @name         Grassy Knoll War Targets
 // @namespace    grassy-knoll-14821
-// @version      2.0.5
+// @version      2.0.6
+// @updateURL    https://raw.githubusercontent.com/ogchigs/torn-scripts/main/gk-war-targets.user.js
+// @downloadURL  https://raw.githubusercontent.com/ogchigs/torn-scripts/main/gk-war-targets.user.js
 // @description  Grassy Knoll [14821] only: reads the leaders' war plan from Grassy Knoll HQ (or a CSV you import) and colour-codes ranked-war targets for you by estimated fair fight and win chance. Display only. Talks to api.torn.com and Grassy Knoll HQ, plus Discord only when you send a bug report.
 // @author       Grassy Knoll (faction 14821)
 // @license      MIT
@@ -33,7 +35,7 @@
 //     (Torn allows 100), and stop if Torn says the key is bad (error codes 1, 2, 10, 13, 18).
 //   * The key is sent in the Authorization header, never in a URL, and never logged.
 //   * Fails closed: nothing is shown unless Torn confirms you are in faction 14821.
-//   * No remote code, no @updateURL, no notifications, no sounds, nothing for background tabs.
+//   * No remote code, no notifications, no sounds, nothing for background tabs.
 //   * Bug reports go to Discord only when you tap Send.
 //   * Endpoints (all GET): api.torn.com/v2 user/faction, user/basic, user/battlestats (needs a
 //     Limited Access key; otherwise enter your total stats by hand), faction/wars and
@@ -51,7 +53,7 @@
   // =====================================================================
   const Core = (function () {
     const FACTION_ID = 14821;
-    const VERSION = '2.0.5';
+    const VERSION = '2.0.6';
     const HQ_ORIGIN = 'https://grassy-knoll-hq.grassyknoll.workers.dev';
     const HQ_PLAN_PATH = '/api/script/war-plan';
     const API_LIMIT = 20;                        // self-imposed cap, well under Torn's 100/min/user
@@ -742,7 +744,7 @@
     const BUG_REPORT_DISCORD_HOST = 'deepwater-discord-bot.grassyknoll.workers.dev';
 
     function applyBugWhatHappened(report, description, secrets) {
-      const text = redactBugText(description == null ? '' : String(description), secrets).trim();
+      const text = redactBugText(description == null ? '' : String(description), secrets).trim().slice(0, 1000);
       const line = 'What happened: ' + (text || '(describe briefly here)');
       const raw = String(report || '');
       if (/^What happened: .*$/m.test(raw)) return raw.replace(/^What happened: .*$/m, line);
@@ -751,8 +753,8 @@
 
     function buildBugReportPayload(input, secrets) {
       const i = input && typeof input === 'object' ? input : {};
-      const description = redactBugText(i.description == null ? '' : String(i.description), secrets).trim().slice(0, 2000);
-      const diagnostics = redactBugText(i.diagnostics == null ? '' : String(i.diagnostics), secrets);
+      const description = redactBugText(i.description == null ? '' : String(i.description), secrets).trim().slice(0, 1000);
+      const diagnostics = redactBugText(i.diagnostics == null ? '' : String(i.diagnostics), secrets).slice(0, 8000);
       const payload = {
         script: String(i.script || ''),
         version: String(i.version || ''),
@@ -1113,8 +1115,18 @@
       what.id = whatId;
       what.setAttribute('aria-label', 'What happened?');
       what.setAttribute('placeholder', 'Optional. Short description.');
+      what.setAttribute('maxlength', '1000');
+      what.maxLength = 1000;
       what.rows = 3;
-      what.style.cssText = 'box-sizing:border-box;width:100%;min-height:64px;max-height:120px;margin:0 0 8px;padding:8px;font:14px/1.35 system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;background:#10161b;color:#e8eef1;border:1px solid #4a5f6e;border-radius:8px;resize:vertical;';
+      what.style.cssText = 'box-sizing:border-box;width:100%;min-height:64px;max-height:120px;margin:0 0 4px;padding:8px;font:14px/1.35 system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;background:#10161b;color:#e8eef1;border:1px solid #4a5f6e;border-radius:8px;resize:vertical;';
+      var whatCount = document.createElement('div');
+      whatCount.setAttribute('aria-live', 'polite');
+      whatCount.style.cssText = 'margin:0 0 8px;font-size:12px;color:#9bb0bd;';
+      function refreshWhatCount() {
+        whatCount.textContent = String(what.value.length) + ' / 1000';
+      }
+      refreshWhatCount();
+      what.addEventListener('input', refreshWhatCount);
       var area = document.createElement('textarea');
       area.readOnly = true;
       area.value = report;
@@ -1182,6 +1194,7 @@
       box.appendChild(note);
       box.appendChild(whatLabel);
       box.appendChild(what);
+      box.appendChild(whatCount);
       box.appendChild(area);
       box.appendChild(row);
       modal.appendChild(box);

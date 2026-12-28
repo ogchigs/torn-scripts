@@ -2,7 +2,7 @@
 
 Lightweight 24/7 Cloudflare Worker that watches Weav3r bazaar snapshots and Torn Exchange traders, scores mug targets, and posts Discord alerts. Zero runtime npm dependencies.
 
-The cron fires every minute. Each tick rotates `ITEMS_PER_TICK` items from `WATCH_ITEMS` so Weav3r stays under its 10 requests/minute/IP limit. Torn profile and job lookups are capped per tick to stay under the 100 calls/minute API limit. Xanax subscription payments are checked at most every 2 minutes.
+The cron fires every minute. Each tick rotates `ITEMS_PER_TICK` items from `WATCH_ITEMS` so Weav3r stays under its 10 requests/minute/IP limit. Torn profile and job lookups are capped per tick to stay under the 100 calls/minute API limit. Xanax subscription payments are checked at most every 5 minutes. Torn Exchange is polled at most every 5 minutes and backs off 5 → 10 → 20 → 30 minutes after a failure.
 
 The Worker name stays `mug-radar-worker` so the live URL, KV namespace, and secrets remain unchanged.
 
@@ -54,11 +54,13 @@ Optional:
 npx wrangler secret put FFSCOUTER_KEY
 npx wrangler secret put ADMIN_TOKEN
 npx wrangler secret put FEED_TOKEN
+npx wrangler secret put EXCHANGE_TORN_API_KEY
 ```
 
 | Secret | Required | Purpose |
 | --- | --- | --- |
-| `TORN_API_KEY` | yes | Torn profile/job lookups, Torn Exchange, and Xanax payment logs |
+| `TORN_API_KEY` | yes | Torn profile/job lookups and Xanax payment logs. Used for Torn Exchange only when `EXCHANGE_TORN_API_KEY` is unset |
+| `EXCHANGE_TORN_API_KEY` | no | Separate Public Torn key for Torn Exchange `active_traders`. Prefer this so Exchange traffic does not share the Full Access payment key |
 | `DISCORD_WEBHOOK_URL` | yes | Alert destination |
 | `FFSCOUTER_KEY` | no | Batch Fair Fight / battle-stat estimates |
 | `ADMIN_TOKEN` | no | Protects `POST /test` and `/admin/*`. If unset, those routes return 403. Also accepted by `/feed` and `/sync` |
@@ -79,11 +81,11 @@ Cloudflare Workers Builds: set the root directory to `radar-worker`, leave the b
 
 After deploy:
 
-- `GET /health` reports `service: "barracuda"` plus whether the Torn key, Discord webhook, KV binding, and FFScouter key are present, plus `feedItems`, `feedToken`, `paymentSyncOk`, `lastPaymentOkAt`, and a safe `paymentSyncError`.
-- `POST /auth/verify` with `{ "tornKey": "..." }` returns a session token and license status, including `totalXanax`, `expiresAt`, `daysLeft`, and `paymentSyncOk`.
-- `GET /license`, `GET /auth/status`, and `GET /billing/status` read `Authorization: Bearer <token>` or `?token=` and return the current license. `?refresh=1` forces a Xanax payment check.
+- `GET /health` reports `service: "barracuda"` plus whether the Torn key, Discord webhook, KV binding, and FFScouter key are present, plus `feedItems`, `feedToken`, `paymentSyncOk`, `lastPaymentOkAt`, a safe `paymentSyncError`, and `exchangeHealth` (`lastOkAt`, `lastError`, `nextRetryAt`).
+- `POST /auth/verify` with `{ "tornKey": "..." }` returns a session token and license status, including `totalXanax`, `expiresAt`, `daysLeft`, and `paymentSyncOk`. The route is rate-limited per IP and per key, and each Torn player ID keeps at most one active session.
+- `GET /license`, `GET /auth/status`, and `GET /billing/status` read `Authorization: Bearer <token>` or `?token=` and return the current license. Sessions expire after 30 days on every authenticated request. `?refresh=1` asks for a Xanax payment check but still honors the 5-minute payment cooldown and is itself rate-limited.
 - `GET /feed` returns the live alert list Barracuda polls for in-game pings. Optional `?since=<unixSec>` keeps only newer rows. When `REQUIRE_SUBSCRIPTION=true`, send a valid session token, `FEED_TOKEN`, or `ADMIN_TOKEN`. Unpaid callers get HTTP 402.
-- `POST /sync` accepts `{ ignoreId?, muggedId?, muggedAt? }` so Discord skips a player who was ignored (24h) or just mugged (12h). Same auth as `/feed`.
+- `POST /sync` accepts `{ ignoreId?, muggedId?, muggedAt? }`. Ignores are stored per subscriber so one user cannot hide a target from everyone else. `muggedAt` is clamped to now. Same auth as `/feed`.
 - `POST /test` with `Authorization: Bearer <ADMIN_TOKEN>` sends a sample Barracuda embed.
 - `GET /admin/subscribers`, `POST /admin/grant`, and `POST /admin/revoke` require `ADMIN_TOKEN`.
 
@@ -108,7 +110,7 @@ curl -X POST https://mug-radar-worker.<your-subdomain>.workers.dev/test \
 
 ```bash
 node --check src/core.js src/index.js
-node --test test/core.test.js
+node --test test/*.js
 ```
 
 ## Behaviour notes
@@ -118,7 +120,7 @@ node --test test/core.test.js
 - Own faction `14821`, Clothing Store employees (`HIDE_CLOTHING=true`), `MAX_FF`, and `MAX_LEVEL` are skipped and cached for `REJECT_TTL_SEC` (24h).
 - The same target is not alerted again until `ALERT_COOLDOWN_SEC` (30 min) has passed.
 - Qualifying Discord alerts are also stored in `alertFeed` (up to 25 rows, 30 minutes) for `GET /feed`.
-- Barracuda can `POST /sync` an ignore or mug so the Worker stops alerting on that player.
+- Barracuda can `POST /sync` an ignore or mug. Ignores hide that player from the ignoring subscriber's `/feed` for 24h. A mug starts a 12h cooldown, and a future `muggedAt` is clamped to now.
 - Mug 2.0 range uses `MUG_MERITS` and `PLUNDER_PCT`. Clothing Store cuts the estimate to 25%.
 - Barracuda Radar costs `PRICE_XANAX` Xanax every `PERIOD_DAYS` days, paid to `OWNER_NAME` [`OWNER_ID`]. Send the Xanax with the message `Barracuda` (common misspellings also credit). Blank messages, unrelated gifts, and other product names are ignored. Owner `2133812` is always licensed.
 - Payment sync reads Torn v2 item-receive logs (`/v2/user/log?log=4103`). If that check fails, the Worker records the error, exposes `paymentSyncOk: false`, and sends a Discord alert at most once every 6 hours. Radar keeps running. Torn error 16 means `TORN_API_KEY` on `mug-radar-worker` needs a Full Access key.

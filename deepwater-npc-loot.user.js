@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Deepwater NPC Loot
 // @namespace    https://github.com/ogchigs/torn-scripts
-// @version      1.0.0
+// @version      1.0.1
 // @description  Live synced NPC Loot timers, in-game alerts, and pop-up attack menu for Torn City.
 // @author       OGChigs
 // @match        https://www.torn.com/*
@@ -28,7 +28,7 @@
   // CORE: pure helpers (also loaded by the Node verification test)
   // =====================================================================
   var Core = (function () {
-    var VERSION = '1.0.0';
+    var VERSION = '1.0.1';
     var SCRIPT_NAME = 'Deepwater NPC Loot';
     var FEED_URL = 'https://deepwater-discord-bot.grassyknoll.workers.dev/api/npc-loot/public';
     var BUG_REPORT_URL = 'https://deepwater-discord-bot.grassyknoll.workers.dev/api/bug-report';
@@ -61,7 +61,7 @@
     }
 
     function attackUrl(id) {
-      return 'https://www.torn.com/loader.php?sid=attack&user2ID=' + Number(id);
+      return 'https://www.torn.com/page.php?sid=attack&user2ID=' + Number(id);
     }
     function profileUrl(id) {
       return 'https://www.torn.com/profiles.php?XID=' + Number(id);

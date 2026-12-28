@@ -18,6 +18,10 @@ Directors: read the [director guide](GUIDE.md).
 
 Offline tests prove the logic does what it says. They do not prove every Torn industry returns the fields we expect. Use **Reports → Diagnostics** on a live company for that. It lists which fields arrived, with no names, IDs or money, so it is safe to paste in faction chat.
 
+## 4.7.3 changes
+
+- Bug reports cap the **What happened?** note at 1,000 characters and diagnostics at 8,000 characters so Discord accepts the payload.
+
 ## 4.7.2 changes
 
 - **Report a bug** can send redacted diagnostics to Discord in one tap. Copy and Torn Mail remain as fallbacks. Company field diagnostics in Reports are unchanged.

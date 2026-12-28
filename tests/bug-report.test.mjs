@@ -12,13 +12,13 @@ const DISCORD_URL = 'https://deepwater-discord-bot.grassyknoll.workers.dev/api/b
 const DISCORD_HOST = 'deepwater-discord-bot.grassyknoll.workers.dev';
 
 const scripts = [
-  { file: 'mug-desk.user.js', name: 'Barracuda', version: '1.5.13' },
-  { file: 'poker-hud.user.js', name: 'Shark', version: '2.3.3' },
-  { file: 'twin.user.js', name: 'Angler', version: '1.9.5' },
-  { file: 'gk-company-desk.user.js', name: 'Grassy Knoll Company Desk', version: '4.7.2' },
-  { file: 'gk-oc-assistant.user.js', name: 'Grassy Knoll OC Assistant', version: '1.4.2' },
-  { file: 'gk-war-targets.user.js', name: 'Grassy Knoll War Targets', version: '2.0.5' },
-  { file: 'marlin.user.js', name: 'Marlin', version: '1.1.0' },
+  { file: 'mug-desk.user.js', name: 'Barracuda', version: '1.5.14' },
+  { file: 'poker-hud.user.js', name: 'Shark', version: '2.3.4' },
+  { file: 'twin.user.js', name: 'Angler', version: '1.9.6' },
+  { file: 'gk-company-desk.user.js', name: 'Grassy Knoll Company Desk', version: '4.7.3' },
+  { file: 'gk-oc-assistant.user.js', name: 'Grassy Knoll OC Assistant', version: '1.4.3' },
+  { file: 'gk-war-targets.user.js', name: 'Grassy Knoll War Targets', version: '2.0.6' },
+  { file: 'marlin.user.js', name: 'Marlin', version: '1.1.1' },
 ];
 
 function loadCore(file) {
@@ -179,6 +179,21 @@ for (const script of scripts) {
     assert.deepEqual(Object.keys(payload).sort(), ['description', 'diagnostics', 'player', 'script', 'version']);
   });
 
+  test(script.name + ' caps description at 1000 and diagnostics at 8000', () => {
+    const Core = loadCore(script.file);
+    const src = sourceOf(script.file);
+    const payload = Core.buildBugReportPayload({
+      script: script.name,
+      version: script.version,
+      description: 'D'.repeat(1500),
+      diagnostics: 'G'.repeat(9000),
+    }, []);
+    assert.equal(payload.description.length, 1000);
+    assert.equal(payload.diagnostics.length, 8000);
+    assert.match(src, /maxlength['"]?\s*[:=]\s*['"]1000['"]|maxLength = 1000/);
+    assert.match(src, /\/ 1000/);
+  });
+
   test(script.name + ' treats Discord 200 as success and 429 as a fallback error', () => {
     const Core = loadCore(script.file);
     const ok = Core.interpretBugReportResponse(200, JSON.stringify({ ok: true, reportId: 'BUG-ABC123', messageId: '99' }));
@@ -270,6 +285,9 @@ test('Barracuda bug reporting stays isolated from other Deepwater scripts', () =
   assert.doesNotMatch(src, /orca/);
   assert.match(src, /Report a bug/);
   assert.match(src, /Send to Discord/);
+  assert.match(src, /ffKey\(\)/);
+  assert.match(src, /getSessionToken\(\)/);
+  assert.doesNotMatch(src, /@connect\s+workers\.dev/);
 });
 
 test('Shark bug reporting stays a poker HUD with no Torn API calls', () => {

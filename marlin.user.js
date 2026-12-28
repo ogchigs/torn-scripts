@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Marlin - Torn Stock Desk
 // @namespace    marlin
-// @version      1.1.0
+// @version      1.1.1
 // @description  Deepwater Services stock desk for Torn: buy and sell advice from public prices, with profit after the 0.1% fee. Advice only, never trades.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/ogchigs/torn-scripts/main/marlin.user.js
@@ -47,7 +47,7 @@
   // CORE: pure model, holdings maths and verdicts (Node-tested)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.1.0';
+    const VERSION = '1.1.1';
     const DAY_SEC = 86400;
     const WINDOW = 30;            // days in the "normal range" window
     const MIN_DAYS = 20;          // daily closes needed inside the window for a signal
@@ -307,6 +307,30 @@
       return mean + z * sd;
     }
 
+    // Always honour the player's sensitivity. Orca's sellTriggerPrice is balanced-only.
+    function resolveSellTrigger(stock, sig, sellZ) {
+      const local = sellTriggerPrice(sig, sellZ);
+      if (local > 0) return local;
+      const remote = num(stock && stock.sellTriggerPrice);
+      return remote > 0 ? remote : null;
+    }
+
+    function cashRetryDelayMs(failCount) {
+      const n = Math.max(1, Math.floor(Number(failCount) || 1));
+      return Math.min(5 * 60 * 1000, 10000 * Math.pow(2, n - 1));
+    }
+
+    function cashCacheForKey(cache, tag) {
+      const c = cache && typeof cache === 'object' ? cache : {};
+      if (!tag || c.cash == null || c.cashTag !== tag) return null;
+      return { cash: c.cash, cashAt: Number(c.cashAt) || 0, cashTag: tag };
+    }
+
+    function fallingKnifeText(change1y) {
+      if (!isFallingKnife(change1y)) return '';
+      return 'Falling knife · Down over 1y · price is ' + fmtPct(Math.abs(num(change1y)), 1) + ' below a year ago';
+    }
+
     function closeOnOrBefore(store, day) {
       const src = isPlainObject(store) ? store : {};
       for (let d = day; d >= day - 14; d--) {
@@ -465,12 +489,14 @@
       const apr = blockApr(st);
       const buyOk = !!(sig && net14 != null && net14 > 0);
       const sellZ = SENSITIVITY[(x.settings && x.settings.sensitivity) || 'balanced'] || 1.5;
-      const trigger = (num(st.sellTriggerPrice) > 0 ? num(st.sellTriggerPrice) : sellTriggerPrice(sig, sellZ));
+      const trigger = resolveSellTrigger(st, sig, sellZ);
+      const held = Math.max(0, Math.floor(num(x.held)) || 0);
       return {
         id: st.id,
         acronym: st.acronym || '',
         name: st.name || '',
         price: price,
+        held: held,
         z: sig ? sig.z : null,
         net14: net14,
         net7: net7,
@@ -481,7 +507,7 @@
         fallingKnife: falling,
         downYear: falling,
         buyOk: buyOk,
-        badge: buyOk && !falling && !(x.held > 0),
+        badge: buyOk && !falling && !(held > 0),
         apr: apr,
         cashDip: !!(apr != null && apr >= HIGH_APR && sig && sig.z <= -LEVEL_Z),
         sellTrigger: trigger,
@@ -575,7 +601,7 @@
       const f7 = forecast(sig, 7);
       const f14 = forecast(sig, 14);
       const sellZ = SENSITIVITY[cfg.sensitivity];
-      const trigger = num(st.sellTriggerPrice) > 0 ? num(st.sellTriggerPrice) : sellTriggerPrice(sig, sellZ);
+      const trigger = resolveSellTrigger(st, sig, sellZ);
       const out = {
         id: st.id, acronym: st.acronym || '', name: st.name || '', price: price,
         verdict: 'NONE', level: levelOf(sig), z: sig ? sig.z : null,
@@ -1058,7 +1084,7 @@
     const BUG_REPORT_DISCORD_HOST = 'deepwater-discord-bot.grassyknoll.workers.dev';
 
     function applyBugWhatHappened(report, description, secrets) {
-      const text = redactBugText(description == null ? '' : String(description), secrets).trim();
+      const text = redactBugText(description == null ? '' : String(description), secrets).trim().slice(0, 1000);
       const line = 'What happened: ' + (text || '(describe briefly here)');
       const raw = String(report || '');
       if (/^What happened: .*$/m.test(raw)) return raw.replace(/^What happened: .*$/m, line);
@@ -1067,8 +1093,8 @@
 
     function buildBugReportPayload(input, secrets) {
       const i = input && typeof input === 'object' ? input : {};
-      const description = redactBugText(i.description == null ? '' : String(i.description), secrets).trim().slice(0, 2000);
-      const diagnostics = redactBugText(i.diagnostics == null ? '' : String(i.diagnostics), secrets);
+      const description = redactBugText(i.description == null ? '' : String(i.description), secrets).trim().slice(0, 1000);
+      const diagnostics = redactBugText(i.diagnostics == null ? '' : String(i.diagnostics), secrets).slice(0, 8000);
       const payload = {
         script: String(i.script || ''),
         version: String(i.version || ''),
@@ -1198,7 +1224,7 @@
       API_LIMIT, API_WINDOW_MS, DROP_KEY_CODES, HIST_SEED_DAYS, YEAR_REFETCH_SEC, MONTH_REFETCH_SEC,
       ORCA_STALE_SEC, ORCA_REFRESH_MS, FALLING_KNIFE, ALLOC_CAP, FLAT_Z, PROFIT_Z_MIN, HIGH_APR, ROTATION_EDGE,
       ORCA_STOCKS_URL, ORCA_HISTORY_URL,
-      parseCashValue, netExpReturn, sellTriggerPrice, closeOnOrBefore, change1y, isFallingKnife,
+      parseCashValue, netExpReturn, sellTriggerPrice, resolveSellTrigger, cashRetryDelayMs, cashCacheForKey, fallingKnifeText, closeOnOrBefore, change1y, isFallingKnife,
       avgCost, netProfitPct, blockApr, parseBudget, signalFromOrca, orcaHasStocks, orcaFeedOk,
       parseOrcaStocks, parseOrcaHistory, parseUserMoney, buyAdvice, rankBuys, allocateBudget,
       rotationHint, plainAction, historyStatus,
@@ -1457,8 +1483,18 @@
       what.id = whatId;
       what.setAttribute('aria-label', 'What happened?');
       what.setAttribute('placeholder', 'Optional. Short description.');
+      what.setAttribute('maxlength', '1000');
+      what.maxLength = 1000;
       what.rows = 3;
-      what.style.cssText = 'box-sizing:border-box;width:100%;min-height:64px;max-height:120px;margin:0 0 8px;padding:8px;font:14px/1.35 system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;background:#10161b;color:#e8eef1;border:1px solid #4a5f6e;border-radius:8px;resize:vertical;';
+      what.style.cssText = 'box-sizing:border-box;width:100%;min-height:64px;max-height:120px;margin:0 0 4px;padding:8px;font:14px/1.35 system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;background:#10161b;color:#e8eef1;border:1px solid #4a5f6e;border-radius:8px;resize:vertical;';
+      var whatCount = document.createElement('div');
+      whatCount.setAttribute('aria-live', 'polite');
+      whatCount.style.cssText = 'margin:0 0 8px;font-size:12px;color:#9bb0bd;';
+      function refreshWhatCount() {
+        whatCount.textContent = String(what.value.length) + ' / 1000';
+      }
+      refreshWhatCount();
+      what.addEventListener('input', refreshWhatCount);
       var area = document.createElement('textarea');
       area.readOnly = true;
       area.value = report;
@@ -1526,6 +1562,7 @@
       box.appendChild(note);
       box.appendChild(whatLabel);
       box.appendChild(what);
+      box.appendChild(whatCount);
       box.appendChild(area);
       box.appendChild(row);
       modal.appendChild(box);
@@ -1601,6 +1638,8 @@
     orcaNote: '',
     cash: null,
     cashAt: 0,
+    cashRetryAt: 0,
+    cashFailCount: 0,
     user: {},            // id -> holding
     userAt: 0,
     userRetryAt: 0,
@@ -1654,6 +1693,8 @@
     const tag = Core.keyTag(getApiKey());
     const blocked = !!(n.userErr && tag && n.userErrTag === tag && now < n.userRetryAt);
     const userErr = blocked ? String(n.userErr) : '';
+    if (n.cashRetryAt) state.cashRetryAt = Math.max(state.cashRetryAt || 0, Number(n.cashRetryAt) || 0);
+    if (n.cashFailCount) state.cashFailCount = Math.max(state.cashFailCount || 0, Number(n.cashFailCount) || 0);
     const changed = wasDead !== state.pdaKeyDead || userErr !== state.userErr;
     state.userErr = userErr;
     return { net: n, changed: changed };
@@ -1690,8 +1731,12 @@
     state.userAt = 0;
     state.userRetryAt = 0;
     state.tornRetryAt = 0;
-    patchNet({ userErr: '', userErrTag: '', userRetryAt: 0, tornRetryAt: 0 });
-    updateCache(function (c) { c.user = {}; c.userAt = 0; c.userTag = ''; });
+    state.cash = null;
+    state.cashAt = 0;
+    state.cashRetryAt = 0;
+    state.cashFailCount = 0;
+    patchNet({ userErr: '', userErrTag: '', userRetryAt: 0, tornRetryAt: 0, cashRetryAt: 0, cashFailCount: 0 });
+    updateCache(function (c) { c.user = {}; c.userAt = 0; c.userTag = ''; c.cash = null; c.cashAt = 0; c.cashTag = ''; });
     recompute();
     scheduleRender();
     tick();
@@ -1763,9 +1808,15 @@
       state.orcaAt = c.orcaAt || state.orcaAt;
       changed = true;
     }
-    if (c.cash != null && c.cashAt > state.cashAt) {
-      state.cash = c.cash;
-      state.cashAt = c.cashAt;
+    const cashTag = Core.keyTag(getApiKey());
+    const taggedCash = Core.cashCacheForKey(c, cashTag);
+    if (taggedCash && taggedCash.cashAt > state.cashAt) {
+      state.cash = taggedCash.cash;
+      state.cashAt = taggedCash.cashAt;
+      changed = true;
+    } else if (state.cash != null && cashTag && c.cashTag && c.cashTag !== cashTag) {
+      state.cash = null;
+      state.cashAt = 0;
       changed = true;
     }
     const tag = Core.keyTag(getApiKey());
@@ -2071,15 +2122,24 @@
 
   function refreshCash() {
     if (busy.cash || !getApiKey()) return;
+    if (Date.now() < state.cashRetryAt) return;
     busy.cash = true;
+    const tag = Core.keyTag(getApiKey());
     apiGet('user/money').then(function (json) {
       const cash = Core.parseUserMoney(json);
       if (cash == null) throw apiError('No cash in the API response', 'EMPTY');
+      if (tag !== Core.keyTag(getApiKey())) return;
       state.cash = cash;
       state.cashAt = Date.now();
-      updateCache(function (c) { c.cash = cash; c.cashAt = state.cashAt; });
+      state.cashRetryAt = 0;
+      state.cashFailCount = 0;
+      patchNet({ cashRetryAt: 0, cashFailCount: 0 });
+      updateCache(function (c) { c.cash = cash; c.cashAt = state.cashAt; c.cashTag = tag; });
       scheduleRender();
     }).catch(function (err) {
+      state.cashFailCount = (state.cashFailCount || 0) + 1;
+      state.cashRetryAt = Date.now() + Core.cashRetryDelayMs(state.cashFailCount);
+      patchNet({ cashRetryAt: state.cashRetryAt, cashFailCount: state.cashFailCount });
       noteError('cash', err);
     }).then(function () { busy.cash = false; });
   }
@@ -2179,7 +2239,7 @@
     // Torn caches API answers for about 30 seconds, so this is as fresh as holdings get on the stock page.
     const userEvery = onStocksPage() ? 30000 : 300000;
     if (now - state.userAt >= userEvery && now >= Math.max(state.userRetryAt, net.userRetryAt || 0)) refreshUser();
-    if (state.userAt && now - state.cashAt >= 300000) refreshCash();
+    if (state.userAt && now - state.cashAt >= 300000 && now >= Math.max(state.cashRetryAt, net.cashRetryAt || 0)) refreshCash();
   }
 
   // ---- analysis ----
@@ -2663,24 +2723,28 @@
       h('div', { class: 'why', text: Core.fmtPct(b.pUp14) + ' chance higher in 14d' + Core.DOT + '+' + Core.fmtPct(b.perDay, 2) + ' expected per day' }),
       b.sellTrigger > 0 ? h('div', { class: 'why', text: 'Sell target: ' + Core.fmtPrice(b.sellTrigger) }) : null,
       b.apr != null ? h('div', { class: 'why', text: 'Block yield ' + Core.fmtPct(b.apr, 1) + ' a year' + (b.cashDip ? ' · cash block on a dip' : '') }) : null,
-      b.fallingKnife ? h('div', { class: 'flag warn', text: (b.change1y <= -0.05 ? 'Down over 1y' : 'Falling knife') + ' · price is ' + Core.fmtPct(Math.abs(b.change1y), 1) + ' below a year ago' }) : null,
+      Core.fallingKnifeText(b.change1y) ? h('div', { class: 'flag warn', text: Core.fallingKnifeText(b.change1y) }) : null,
+      b.held > 0 ? h('div', { class: 'flag', text: 'You already hold ' + Core.fmtShares(b.held) + ' shares' }) : null,
       actionButtons(b, 0),
     ]);
   }
 
   function renderBuy() {
     const out = commonNotices();
+    const pricesPaused = !!(state.priceStale && state.tornAt);
     const budgetInput = h('input', { type: 'text', name: 'budget', value: state.settings.budget || '', placeholder: 'Budget, e.g. $100m' });
     const applyBudget = function (text) {
       applySettings({ budget: text });
     };
-    out.push(h('div', { class: 'budget' }, [
-      h('button', { type: 'button', onclick: function () { applyBudget('$100m'); } }, '$100m'),
-      h('button', { type: 'button', onclick: function () { applyBudget('$500m'); } }, '$500m'),
-      h('button', { type: 'button', onclick: function () { applyBudget('$1b'); } }, '$1b'),
-      budgetInput,
-      h('button', { type: 'button', 'data-act': 'set-budget', onclick: function () { applyBudget(budgetInput.value); } }, 'Split budget'),
-    ]));
+    if (!pricesPaused) {
+      out.push(h('div', { class: 'budget' }, [
+        h('button', { type: 'button', onclick: function () { applyBudget('$100m'); } }, '$100m'),
+        h('button', { type: 'button', onclick: function () { applyBudget('$500m'); } }, '$500m'),
+        h('button', { type: 'button', onclick: function () { applyBudget('$1b'); } }, '$1b'),
+        budgetInput,
+        h('button', { type: 'button', 'data-act': 'set-budget', onclick: function () { applyBudget(budgetInput.value); } }, 'Split budget'),
+      ]));
+    }
     if (state.cash != null) out.push(h('p', { class: 'help', text: 'Cash on hand: ' + Core.fmtMoney(state.cash) + ' (kept on this device).' }));
     if (!getApiKey() && !state.tornAt) {
       out.push(h('div', { class: 'notice' }, [
@@ -2692,6 +2756,10 @@
     if (state.userErr) out.push(h('div', { class: 'notice warn', text: state.userErr + ' Buy advice still works from public prices.' }));
     if (!state.tornAt) {
       out.push(h('div', { class: 'notice', text: 'Loading prices...' }));
+      return out;
+    }
+    if (pricesPaused) {
+      out.push(h('div', { class: 'notice warn', 'data-note': 'buy-paused', text: 'Buy list and budget split are paused until fresh prices arrive.' }));
       return out;
     }
     if (!state.buys.length) {

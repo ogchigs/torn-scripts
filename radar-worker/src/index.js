@@ -8,18 +8,24 @@
 import {
   applyClientSync,
   applyXanaxPayments,
+  AUTH_REFRESH_COOLDOWN_SEC,
+  AUTH_VERIFY_COOLDOWN_SEC,
   buildDiscordPayload,
   buildPaymentSyncAlertPayload,
   checkFeedAuth,
   CLIENT_MUG_COOLDOWN_SEC,
+  CLIENT_REJECT_TTL_SEC,
   computeMugScore,
   diffWeav3rListings,
   emptyState,
+  exchangeApiKey,
   extractExchangeTraders,
   extractXanaxReceipts,
   factionIdFromProfile,
+  filterFeedForUser,
   formatPaymentSyncError,
   grantSubscription,
+  hashSecret,
   hydrateBillingState,
   hydrateState,
   isClothingStore,
@@ -36,18 +42,24 @@ import {
   readConfig,
   readRequestToken,
   recordAlertFeed,
+  recordExchangeError,
+  recordExchangeOk,
+  recordPaymentRateLimit,
   recordPaymentSyncError,
   recordPaymentSyncOk,
+  replacePlayerSession,
   revokeSubscription,
+  sessionIsActive,
+  shouldFetchExchange,
   shouldSendPaymentAlert,
   shouldSkipTarget,
+  shouldSyncPayments,
   subscriptionRequiredPayload,
+  takeRateLimit,
 } from './core.js';
 
 const STATE_KEY = 'radar-state';
 const BILLING_KEY = 'barracuda_billing';
-const EXCHANGE_INTERVAL_SEC = 300;
-const PAYMENT_INTERVAL_SEC = 120;
 const MAX_CANDIDATES_PER_TICK = 8;
 const TORN_CALL_CAP = 20;
 const WEAV3R_UA = 'Mozilla/5.0';
@@ -144,14 +156,28 @@ async function fetchWeav3r(itemId) {
 }
 
 async function fetchExchange(apiKey) {
+  if (!apiKey) return { ok: false, error: 'Torn Exchange API key is not set' };
   const url = 'https://tornexchange.com/api/active_traders?key=' + encodeURIComponent(apiKey);
-  const res = await fetch(url, { headers: { Accept: 'application/json' } });
-  const parsed = await readJson(res);
-  if (!parsed.ok || !parsed.data) {
-    console.warn('Torn Exchange active_traders returned HTTP ' + parsed.status);
-    return null;
+  try {
+    const res = await fetch(url, { headers: { Accept: 'application/json' } });
+    const parsed = await readJson(res);
+    if (!parsed.data) {
+      console.warn('Torn Exchange active_traders returned HTTP ' + parsed.status);
+      return { ok: false, error: 'Torn Exchange returned HTTP ' + parsed.status, status: parsed.status };
+    }
+    if (!parsed.ok || parsed.status >= 400) {
+      console.warn('Torn Exchange active_traders returned HTTP ' + parsed.status);
+      return { ok: false, error: 'Torn Exchange returned HTTP ' + parsed.status, status: parsed.status };
+    }
+    if (parsed.data.error || parsed.data.status === 'error') {
+      console.warn('Torn Exchange active_traders returned an error payload');
+      return { ok: false, error: 'Torn Exchange returned an error payload', status: parsed.status };
+    }
+    return { ok: true, ids: extractExchangeTraders(parsed.data) };
+  } catch (e) {
+    console.warn('Torn Exchange active_traders could not be reached');
+    return { ok: false, error: 'Could not reach Torn Exchange' };
   }
-  return extractExchangeTraders(parsed.data);
 }
 
 async function tornGet(path, apiKey) {
@@ -222,15 +248,19 @@ async function maybeAlertPaymentSync(env, state, now) {
 async function failPaymentSync(env, billing, now, info) {
   const error = formatPaymentSyncError(info);
   let state = recordPaymentSyncError(billing, error, now);
+  if (info && Number(info.tornCode) === 5) {
+    state = recordPaymentRateLimit(state, now);
+  }
   state = await maybeAlertPaymentSync(env, state, now);
   await saveBilling(env, state);
   return state;
 }
 
-async function syncXanaxPayments(env, billing, force) {
+async function syncXanaxPayments(env, billing, opts) {
   const now = nowSec();
   const state = hydrateBillingState(billing);
-  if (!force && state.lastPaymentCheckAt && now - state.lastPaymentCheckAt < PAYMENT_INTERVAL_SEC) {
+  const forceAdmin = !!(opts && opts.forceAdmin);
+  if (!shouldSyncPayments(state, now, { forceAdmin })) {
     return state;
   }
   state.lastPaymentCheckAt = now;
@@ -346,6 +376,10 @@ async function runTick(env) {
   });
   state.cooldown = pruneMap(state.cooldown, now, cfg.alertCooldownSec);
   state.cooldowns = pruneMap(state.cooldowns, now, CLIENT_MUG_COOLDOWN_SEC);
+  state.userRejects = state.userRejects && typeof state.userRejects === 'object' ? state.userRejects : {};
+  Object.keys(state.userRejects).forEach((playerId) => {
+    state.userRejects[playerId] = pruneMap(state.userRejects[playerId], now, cfg.rejectTtlSec);
+  });
   state.alertFeed = Array.isArray(state.alertFeed) ? state.alertFeed : [];
 
   const rotation = pickItemsForTick(cfg.watchItems, state.cursor, cfg.itemsPerTick);
@@ -374,9 +408,10 @@ async function runTick(env) {
     });
   }
 
-  if (now - (state.lastExchangeAt || 0) >= EXCHANGE_INTERVAL_SEC) {
-    const ids = await fetchExchange(env.TORN_API_KEY);
-    if (ids) {
+  if (shouldFetchExchange(state, now)) {
+    const fetched = await fetchExchange(exchangeApiKey(env));
+    if (fetched && fetched.ok) {
+      const ids = Array.isArray(fetched.ids) ? fetched.ids : [];
       const prev = new Set(state.traders || []);
       const baseline = !state.lastExchangeAt;
       const newcomers = baseline ? ids.slice(0, 10) : ids.filter((id) => !prev.has(id));
@@ -390,7 +425,9 @@ async function runTick(env) {
         });
       });
       state.traders = ids;
-      state.lastExchangeAt = now;
+      recordExchangeOk(state, now);
+    } else {
+      recordExchangeError(state, now, fetched && fetched.error ? fetched.error : 'Torn Exchange request failed');
     }
   }
 
@@ -520,7 +557,7 @@ async function runTick(env) {
   await saveState(env, state);
 
   try {
-    const billing = await syncXanaxPayments(env, await loadBilling(env), false);
+    const billing = await syncXanaxPayments(env, await loadBilling(env), { forceAdmin: false });
     await saveBilling(env, billing);
   } catch (e) {
     console.warn('Barracuda payment sync failed without stopping Radar.');
@@ -580,9 +617,9 @@ async function authorizeRadarAccess(request, env, requireToken) {
     const billing = await loadBilling(env);
     if (token) {
       const session = billing.sessions && billing.sessions[token];
-      if (session && session.playerId) {
+      if (sessionIsActive(session, nowSec())) {
         const license = licenseStatus(billing, session.playerId, nowSec(), billingConfig(env));
-        if (license.active) return { ok: true, status: 200, license };
+        if (license.active) return { ok: true, status: 200, license, playerId: session.playerId };
       }
     }
     return {
@@ -608,9 +645,10 @@ async function handleFeed(request, env, url) {
   const sinceRaw = url.searchParams.get('since');
   const since = sinceRaw == null || sinceRaw === '' ? null : Number(sinceRaw);
   const feed = Array.isArray(state.alertFeed) ? state.alertFeed : [];
+  const visible = filterFeedForUser(feed, state, auth.playerId, nowSec(), CLIENT_REJECT_TTL_SEC);
   const alerts = Number.isFinite(since)
-    ? feed.filter((row) => Number(row.createdAt) > since)
-    : feed;
+    ? visible.filter((row) => Number(row.createdAt) > since)
+    : visible;
   return json({
     ok: true,
     updatedAt: state.lastTickAt || 0,
@@ -632,9 +670,21 @@ async function handleSync(request, env) {
   }
   const now = nowSec();
   const state = await loadState(env);
-  applyClientSync(state, payload, now);
+  applyClientSync(state, payload, now, auth.playerId);
   await saveState(env, state);
   return json({ ok: true });
+}
+
+function clientIp(request) {
+  return String(
+    request.headers.get('CF-Connecting-IP')
+    || request.headers.get('X-Forwarded-For')
+    || '',
+  ).split(',')[0].trim();
+}
+
+function tooMany(retryAt) {
+  return json({ ok: false, error: 'Too many requests', retryAt: retryAt || 0 }, 429);
 }
 
 async function handleTest(request, env) {
@@ -699,6 +749,19 @@ async function handleAuthVerify(request, env) {
   payload.tornKey = '';
   if (!tornKey) return json({ ok: false, error: 'tornKey is required.' }, 400);
 
+  const now = nowSec();
+  let billing = await loadBilling(env);
+  billing.authLimits = billing.authLimits || { verifyIp: {}, verifyKey: {}, refreshIp: {}, refreshToken: {} };
+  const ipLimit = takeRateLimit(billing.authLimits.verifyIp, clientIp(request) || 'unknown', now, AUTH_VERIFY_COOLDOWN_SEC);
+  const keyLimit = takeRateLimit(billing.authLimits.verifyKey, hashSecret(tornKey), now, AUTH_VERIFY_COOLDOWN_SEC);
+  billing.authLimits.verifyIp = ipLimit.bucket;
+  billing.authLimits.verifyKey = keyLimit.bucket;
+  if (!ipLimit.ok || !keyLimit.ok) {
+    tornKey = '';
+    await saveBilling(env, billing);
+    return tooMany(Math.max(ipLimit.retryAt || 0, keyLimit.retryAt || 0));
+  }
+
   let profile = null;
   try {
     profile = await verifyTornKey(tornKey);
@@ -706,17 +769,20 @@ async function handleAuthVerify(request, env) {
     profile = null;
   }
   tornKey = '';
-  if (!profile) return json({ ok: false, error: 'Could not verify that Torn API key.' }, 401);
+  if (!profile) {
+    await saveBilling(env, billing);
+    return json({ ok: false, error: 'Could not verify that Torn API key.' }, 401);
+  }
 
-  const now = nowSec();
   const cfg = billingConfig(env);
-  let billing = await loadBilling(env);
-  billing = await syncXanaxPayments(env, billing, true);
+  billing = await syncXanaxPayments(env, billing, { forceAdmin: false });
   const license = licenseStatus(billing, profile.playerId, now, cfg);
 
   const token = newSessionToken();
-  billing.sessions = pruneSessions(billing.sessions, now);
-  billing.sessions[token] = { playerId: profile.playerId, name: profile.name, issuedAt: now };
+  billing.sessions = replacePlayerSession(billing.sessions, profile.playerId, token, {
+    name: profile.name,
+    issuedAt: now,
+  }, now);
   await saveBilling(env, billing);
   return json(withPaymentSync({ ok: true, token, license }, billing, !!license.owner));
 }
@@ -730,10 +796,20 @@ async function handleAuthStatus(request, env) {
   if (!token) return json({ ok: false, error: 'Unauthorized' }, 401);
   let billing = await loadBilling(env);
   const session = billing.sessions && billing.sessions[token];
-  if (!session || !session.playerId) return json({ ok: false, error: 'Unauthorized' }, 401);
+  if (!sessionIsActive(session, nowSec())) return json({ ok: false, error: 'Unauthorized' }, 401);
   const url = new URL(request.url);
   if (url.searchParams.get('refresh') === '1') {
-    billing = await syncXanaxPayments(env, billing, true);
+    const now = nowSec();
+    billing.authLimits = billing.authLimits || { verifyIp: {}, verifyKey: {}, refreshIp: {}, refreshToken: {} };
+    const ipLimit = takeRateLimit(billing.authLimits.refreshIp, clientIp(request) || 'unknown', now, AUTH_REFRESH_COOLDOWN_SEC);
+    const tokenLimit = takeRateLimit(billing.authLimits.refreshToken, hashSecret(token), now, AUTH_REFRESH_COOLDOWN_SEC);
+    billing.authLimits.refreshIp = ipLimit.bucket;
+    billing.authLimits.refreshToken = tokenLimit.bucket;
+    if (!ipLimit.ok || !tokenLimit.ok) {
+      await saveBilling(env, billing);
+      return tooMany(Math.max(ipLimit.retryAt || 0, tokenLimit.retryAt || 0));
+    }
+    billing = await syncXanaxPayments(env, billing, { forceAdmin: false });
     await saveBilling(env, billing);
   }
   const license = licenseStatus(billing, session.playerId, nowSec(), billingConfig(env));
@@ -805,6 +881,14 @@ async function handleAdminGrant(request, env) {
   return json({ ok: true, license: licenseStatus(billing, playerId, now, billingConfig(env)) });
 }
 
+async function handleAdminPaymentSync(request, env) {
+  const auth = adminAuth(request, env);
+  if (!auth.ok) return json({ ok: false, error: auth.error }, auth.status);
+  const billing = await syncXanaxPayments(env, await loadBilling(env), { forceAdmin: true });
+  await saveBilling(env, billing);
+  return json(Object.assign({ ok: true }, paymentSyncStatus(billing, { includeError: true })));
+}
+
 async function handleAdminRevoke(request, env) {
   const auth = adminAuth(request, env);
   if (!auth.ok) return json({ ok: false, error: auth.error }, auth.status);
@@ -847,6 +931,7 @@ export default {
         paymentSyncOk: pay.paymentSyncOk,
         lastPaymentOkAt: pay.lastPaymentOkAt,
         paymentSyncError: pay.paymentSyncError,
+        exchangeHealth: state.exchangeHealth || { lastOkAt: 0, lastError: '', nextRetryAt: 0 },
       });
     }
     if (request.method === 'GET' && url.pathname === '/feed') {
@@ -875,6 +960,9 @@ export default {
     }
     if (request.method === 'POST' && url.pathname === '/admin/revoke') {
       return handleAdminRevoke(request, env);
+    }
+    if (request.method === 'POST' && url.pathname === '/admin/sync-payments') {
+      return handleAdminPaymentSync(request, env);
     }
     return json({ ok: false, error: 'Not found' }, 404);
   },
