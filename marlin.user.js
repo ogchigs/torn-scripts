@@ -1,13 +1,15 @@
 // ==UserScript==
 // @name         Marlin - Torn Stock Desk
 // @namespace    marlin
-// @version      1.0.0
-// @description  Deepwater Services stock sell advisor for Torn: forecasts each stock from its own price history and tells you what to sell, how many shares, and for how much profit. Advice only, never trades.
+// @version      1.1.0
+// @description  Deepwater Services stock desk for Torn: buy and sell advice from public prices, with profit after the 0.1% fee. Advice only, never trades.
 // @author       OGChigs
 // @updateURL    https://raw.githubusercontent.com/ogchigs/torn-scripts/main/marlin.user.js
 // @downloadURL  https://raw.githubusercontent.com/ogchigs/torn-scripts/main/marlin.user.js
-// @match        https://www.torn.com/*
-// @match        https://torn.com/*
+// @match        https://www.torn.com/page.php?sid=stocks*
+// @match        https://www.torn.com/page.php?*&sid=stocks*
+// @match        https://torn.com/page.php?sid=stocks*
+// @match        https://torn.com/page.php?*&sid=stocks*
 // @run-at       document-idle
 // @noframes
 // @grant        GM_getValue
@@ -17,6 +19,7 @@
 // @grant        GM_xmlhttpRequest
 // @grant        GM_registerMenuCommand
 // @connect      api.torn.com
+// @connect      orcafortorn.com
 // @connect      deepwater-discord-bot.grassyknoll.workers.dev
 // ==/UserScript==
 //
@@ -24,9 +27,11 @@
 // The one thing it ever fills in is your own bug report, in Torn Mail, after you tap Open Torn Mail.
 //
 // Compliance notes (Torn Scripting Abuse rule + API ToS):
-//   * Data comes only from the official API (api.torn.com). No requests to the Torn website.
-//   * API calls are read-only GET, made only while the tab is visible, capped at 30 a minute,
-//     and stopped if the key is rejected.
+//   * Public prices and daily history come from Orca (orcafortorn.com) when that feed is fresh.
+//     If Orca is down, empty, or more than 5 minutes old, Marlin falls back to api.torn.com.
+//   * Your holdings and cash are read only from api.torn.com with your own key, and never sent to Orca.
+//   * No requests to the Torn website. Calls are read-only GET, made only while the tab is visible.
+//     Torn calls are capped at 30 a minute and stop if the key is rejected.
 //   * The API key and all history stay on this device. Bug reports go to Discord only when you tap Send.
 //
 // The forecast: Torn stocks drift back toward their 30-day average. Fitted on about 4 years of
@@ -42,7 +47,7 @@
   // CORE: pure model, holdings maths and verdicts (Node-tested)
   // =====================================================================
   const Core = (function () {
-    const VERSION = '1.0.0';
+    const VERSION = '1.1.0';
     const DAY_SEC = 86400;
     const WINDOW = 30;            // days in the "normal range" window
     const MIN_DAYS = 20;          // daily closes needed inside the window for a signal
@@ -62,12 +67,22 @@
     };
     const HORIZONS = [3, 7, 14];
     const DOT = ' \u00b7 ';
-    const DEFAULT_SETTINGS = { sensitivity: 'balanced', protectBlocks: true, rowBadges: true };
+    const DEFAULT_SETTINGS = { sensitivity: 'balanced', protectBlocks: true, rowBadges: true, profitTarget: 0.05, budget: '' };
     const API_LIMIT = 30;                 // self-imposed cap, well under Torn's 100 a minute
     const API_WINDOW_MS = 60 * 1000;
     // Torn error codes that mean this key must not be used again.
     const DROP_KEY_CODES = [1, 2, 10, 13, 18];
-    const HIST_SEED_DAYS = 300;           // below this many stored days, ask for the year chart
+    const HIST_SEED_DAYS = 180;           // Torn's year chart skips days and returns ~202-214 closes
+    const ORCA_STALE_SEC = 300;           // Orca feed older than 5 minutes is treated as down
+    const ORCA_REFRESH_MS = 60 * 60 * 1000;
+    const FALLING_KNIFE = 0.05;           // 5% below the price a year ago
+    const ALLOC_CAP = 0.4;                // never put more than 40% of a budget in one stock
+    const FLAT_Z = 0.4;
+    const PROFIT_Z_MIN = -0.3;
+    const HIGH_APR = 0.15;
+    const ROTATION_EDGE = 0.003;
+    const ORCA_STOCKS_URL = 'https://orcafortorn.com/api/stocks';
+    const ORCA_HISTORY_URL = 'https://orcafortorn.com/api/stocks/history?days=365';
     const YEAR_REFETCH_SEC = 7 * 86400;
     const MONTH_REFETCH_SEC = 6 * 3600;
 
@@ -83,10 +98,13 @@
     // ---- settings ----
     function mergeSettings(saved) {
       const src = isPlainObject(saved) ? saved : {};
+      const profit = num(src.profitTarget);
       return {
         sensitivity: Object.prototype.hasOwnProperty.call(SENSITIVITY, src.sensitivity) ? src.sensitivity : DEFAULT_SETTINGS.sensitivity,
         protectBlocks: typeof src.protectBlocks === 'boolean' ? src.protectBlocks : DEFAULT_SETTINGS.protectBlocks,
         rowBadges: typeof src.rowBadges === 'boolean' ? src.rowBadges : DEFAULT_SETTINGS.rowBadges,
+        profitTarget: profit > 0 && profit <= 1 ? profit : DEFAULT_SETTINGS.profitTarget,
+        budget: typeof src.budget === 'string' ? src.budget : DEFAULT_SETTINGS.budget,
       };
     }
 
@@ -267,6 +285,280 @@
         : fmtPct(1 - f.pDown) + ' chance higher in 7d';
     }
 
+    function parseCashValue(text) {
+      const m = /\$\s*([\d,]+(?:\.\d+)?)/.exec(String(text || ''));
+      if (!m) return null;
+      const n = num(String(m[1]).replace(/,/g, ''));
+      return n > 0 ? n : null;
+    }
+
+    function netExpReturn(expReturn) {
+      const v = num(expReturn);
+      return Number.isFinite(v) ? v - SELL_FEE : null;
+    }
+
+    function sellTriggerPrice(sig, sellZ) {
+      if (!sig) return null;
+      const mean = num(sig.mean);
+      const sd = num(sig.sd);
+      const z = num(sellZ);
+      if (!(mean > 0) || !Number.isFinite(z)) return null;
+      if (!(sd > 0)) return mean;
+      return mean + z * sd;
+    }
+
+    function closeOnOrBefore(store, day) {
+      const src = isPlainObject(store) ? store : {};
+      for (let d = day; d >= day - 14; d--) {
+        const row = src[d];
+        if (Array.isArray(row) && num(row[1]) > 0) return num(row[1]);
+      }
+      return null;
+    }
+
+    function change1y(store, today, price) {
+      const ago = closeOnOrBefore(store, today - 365);
+      if (!(ago > 0) || !(num(price) > 0)) return null;
+      return (num(price) - ago) / ago;
+    }
+
+    function isFallingKnife(chg) {
+      return Number.isFinite(num(chg)) && num(chg) <= -FALLING_KNIFE;
+    }
+
+    function avgCost(holding) {
+      const tx = holding && Array.isArray(holding.transactions) ? holding.transactions : [];
+      let shares = 0;
+      let cost = 0;
+      tx.forEach(function (t) {
+        if (!t || !(num(t.shares) > 0) || !(num(t.price) > 0)) return;
+        shares += num(t.shares);
+        cost += num(t.shares) * num(t.price);
+      });
+      return shares > 0 ? cost / shares : null;
+    }
+
+    function netProfitPct(price, cost) {
+      if (!(num(price) > 0) || !(num(cost) > 0)) return null;
+      return (num(price) * (1 - SELL_FEE) - num(cost)) / num(cost);
+    }
+
+    function blockApr(stock) {
+      const st = stock || {};
+      if (Number.isFinite(num(st.annualYield)) && num(st.annualYield) !== 0) return num(st.annualYield);
+      const cash = num(st.cashValue) > 0 ? num(st.cashValue) : parseCashValue(st.benefit);
+      const freq = num(st.frequency);
+      const req = num(st.requirement);
+      const price = num(st.price);
+      if (!(cash > 0) || !(freq > 0) || !(req > 0) || !(price > 0)) return null;
+      return (cash * (365 / freq)) / (req * price);
+    }
+
+    function parseBudget(text) {
+      const s = String(text || '').trim().toLowerCase().replace(/[$,\s]/g, '');
+      if (!s) return 0;
+      const m = /^(\d+(?:\.\d+)?)([kmb])?$/.exec(s);
+      if (!m) return 0;
+      const n = parseFloat(m[1]);
+      if (!(n > 0)) return 0;
+      const mul = m[2] === 'b' ? 1e9 : m[2] === 'm' ? 1e6 : m[2] === 'k' ? 1e3 : 1;
+      return n * mul;
+    }
+
+    function signalFromOrca(sig) {
+      if (!isPlainObject(sig)) return null;
+      const z = num(sig.z);
+      const mean = num(sig.mean);
+      const sd = num(sig.sd);
+      const days = Math.floor(num(sig.days));
+      if (!Number.isFinite(z) || !(mean > 0) || days < MIN_DAYS) return null;
+      const price = mean + z * (sd > 0 ? sd : 0);
+      return {
+        z: z,
+        gap: price > 0 ? (price - mean) / price : 0,
+        mean: mean,
+        sd: sd > 0 ? sd : 0,
+        n: days,
+      };
+    }
+
+    function orcaHasStocks(json) {
+      if (!json || json.ok !== true) return false;
+      if (Array.isArray(json.stocks)) return json.stocks.length > 0;
+      return isPlainObject(json.stocks) && Object.keys(json.stocks).length > 0;
+    }
+
+    function orcaFeedOk(json, nowSec) {
+      if (!orcaHasStocks(json)) return false;
+      const updated = num(json.updatedAt);
+      if (!(updated > 0)) return false;
+      return num(nowSec) - updated <= ORCA_STALE_SEC;
+    }
+
+    function parseOrcaStocks(json) {
+      const out = {};
+      const list = json && Array.isArray(json.stocks) ? json.stocks : [];
+      list.forEach(function (s) {
+        if (!s || typeof s !== 'object') return;
+        const id = Math.floor(num(s.id));
+        const price = num(s.price);
+        if (!(id > 0) || !(price > 0)) return;
+        const benefit = isPlainObject(s.benefit) ? s.benefit : {};
+        const desc = String(benefit.description || '');
+        const cash = num(benefit.cashValue) > 0 ? num(benefit.cashValue) : parseCashValue(desc);
+        out[id] = {
+          id: id,
+          name: String(s.name || ''),
+          acronym: String(s.acronym || ''),
+          price: price,
+          requirement: Math.floor(num(benefit.requirement)) || 0,
+          passive: String(benefit.type || '') === 'passive',
+          benefit: desc,
+          frequency: Math.floor(num(benefit.frequency)) || 0,
+          cashValue: cash,
+          annualYield: Number.isFinite(num(benefit.annualYield)) ? num(benefit.annualYield) : null,
+          blockCost: num(benefit.blockCost) > 0 ? num(benefit.blockCost) : null,
+          orcaSignal: isPlainObject(s.signal) ? s.signal : null,
+          change1y: Number.isFinite(num(s.signal && s.signal.change1y)) ? num(s.signal.change1y) : null,
+          sellTriggerPrice: num(s.signal && s.signal.sellTriggerPrice) > 0 ? num(s.signal.sellTriggerPrice) : null,
+        };
+      });
+      return out;
+    }
+
+    function parseOrcaHistory(json) {
+      const out = {};
+      const stocks = json && isPlainObject(json.stocks) ? json.stocks : {};
+      Object.keys(stocks).forEach(function (id) {
+        const rows = stocks[id];
+        if (!Array.isArray(rows)) return;
+        const points = [];
+        rows.forEach(function (row) {
+          if (!Array.isArray(row) || row.length < 2) return;
+          const day = Math.floor(num(row[0]));
+          const price = num(row[1]);
+          if (!(day > 0) || !(price > 0)) return;
+          points.push({ timestamp: day * DAY_SEC + 3600, price: price });
+        });
+        if (points.length) out[id] = { d: mergeDaily({}, points) };
+      });
+      return out;
+    }
+
+    function parseUserMoney(json) {
+      const m = json && (json.money || json);
+      if (!m || typeof m !== 'object') return null;
+      const wallet = num(m.wallet != null ? m.wallet : m.money_onhand);
+      return wallet >= 0 ? wallet : null;
+    }
+
+    function buyAdvice(stock, sig, extra) {
+      const st = stock || {};
+      const x = extra || {};
+      const price = num(st.price);
+      const f7 = forecast(sig, 7);
+      const f14 = forecast(sig, 14);
+      const net14 = f14 ? netExpReturn(f14.expReturn) : null;
+      const net7 = f7 ? netExpReturn(f7.expReturn) : null;
+      const chg = Number.isFinite(num(x.change1y)) ? num(x.change1y) : (Number.isFinite(num(st.change1y)) ? num(st.change1y) : null);
+      const falling = isFallingKnife(chg);
+      const apr = blockApr(st);
+      const buyOk = !!(sig && net14 != null && net14 > 0);
+      const sellZ = SENSITIVITY[(x.settings && x.settings.sensitivity) || 'balanced'] || 1.5;
+      const trigger = (num(st.sellTriggerPrice) > 0 ? num(st.sellTriggerPrice) : sellTriggerPrice(sig, sellZ));
+      return {
+        id: st.id,
+        acronym: st.acronym || '',
+        name: st.name || '',
+        price: price,
+        z: sig ? sig.z : null,
+        net14: net14,
+        net7: net7,
+        perDay: net14 != null ? net14 / 14 : null,
+        pUp7: f7 ? 1 - f7.pDown : null,
+        pUp14: f14 ? 1 - f14.pDown : null,
+        change1y: chg,
+        fallingKnife: falling,
+        downYear: falling,
+        buyOk: buyOk,
+        badge: buyOk && !falling && !(x.held > 0),
+        apr: apr,
+        cashDip: !!(apr != null && apr >= HIGH_APR && sig && sig.z <= -LEVEL_Z),
+        sellTrigger: trigger,
+        holdDays: net7 != null && net14 != null && net7 >= net14 * 0.7 ? 7 : 14,
+        forecasts: { 3: forecast(sig, 3), 7: f7, 14: f14 },
+      };
+    }
+
+    function rankBuys(list) {
+      return (Array.isArray(list) ? list.slice() : []).filter(function (b) { return b && b.buyOk; }).sort(function (a, b) {
+        return (num(b.net14) || 0) - (num(a.net14) || 0)
+          || (num(b.pUp14) || 0) - (num(a.pUp14) || 0)
+          || (num(b.perDay) || 0) - (num(a.perDay) || 0)
+          || String(a.acronym).localeCompare(String(b.acronym));
+      });
+    }
+
+    function allocateBudget(buys, budget) {
+      const cash = num(budget);
+      const picks = rankBuys(buys).filter(function (b) { return !b.fallingKnife && b.price > 0; }).slice(0, 3);
+      if (!(cash > 0) || !picks.length) return [];
+      const cap = cash * ALLOC_CAP;
+      const weights = picks.map(function (b) { return Math.max(num(b.net14) || 0, 0.0001); });
+      const sumW = weights.reduce(function (s, w) { return s + w; }, 0);
+      let alloc = picks.map(function (b, i) { return Math.min(cap, cash * weights[i] / sumW); });
+      let leftover = cash - alloc.reduce(function (s, v) { return s + v; }, 0);
+      for (let n = 0; n < 4 && leftover > 1; n++) {
+        const room = alloc.map(function (v) { return Math.max(0, cap - v); });
+        const roomSum = room.reduce(function (s, v) { return s + v; }, 0);
+        if (!(roomSum > 0)) break;
+        alloc = alloc.map(function (v, i) { return v + leftover * room[i] / roomSum; });
+        leftover = cash - alloc.reduce(function (s, v) { return s + v; }, 0);
+      }
+      return picks.map(function (b, i) {
+        const spend = Math.min(cap, alloc[i]);
+        const shares = Math.floor(spend / b.price);
+        const cost = shares * b.price;
+        const profit = shares > 0 && b.net14 != null ? cost * b.net14 : 0;
+        return {
+          id: b.id,
+          acronym: b.acronym,
+          shares: shares,
+          price: b.price,
+          spend: cost,
+          sellTrigger: b.sellTrigger,
+          profit: profit,
+          holdDays: b.holdDays,
+          net14: b.net14,
+        };
+      }).filter(function (row) { return row.shares > 0; });
+    }
+
+    function rotationHint(holdingAdvice, buys) {
+      const a = holdingAdvice || {};
+      if (!(a.held > 0) || a.z == null || Math.abs(a.z) >= FLAT_Z) return '';
+      const f14 = a.forecasts && a.forecasts[14];
+      const heldNet = f14 ? netExpReturn(f14.expReturn) : 0;
+      if (heldNet != null && heldNet > 0.002) return '';
+      const top = rankBuys(buys).filter(function (b) { return !b.fallingKnife && b.id !== a.id; })[0];
+      if (!top || top.net14 == null) return '';
+      const edge = top.net14 - (heldNet || 0) - SELL_FEE;
+      if (!(edge >= ROTATION_EDGE)) return '';
+      return 'Consider rotating into ' + top.acronym + ' (+' + fmtPct(edge, 1) + ' net edge)';
+    }
+
+    function plainAction(a) {
+      const v = a && a.verdict;
+      if (v === 'SELL' || v === 'BLOCK_SELL') return 'Sell';
+      if (v === 'TAKE_PROFIT') return 'Take Profit';
+      if (v === 'BUY') return 'Buy';
+      if (v === 'WATCH') return 'Watch';
+      if (v === 'HOLD' || v === 'WAIT' || v === 'NONE') return 'Hold';
+      if (v === 'STALE') return 'Paused';
+      if (v === 'NODATA') return 'Loading';
+      return 'Hold';
+    }
+
     function levelOf(sig) {
       if (!sig) return 'NA';
       if (sig.z >= LEVEL_Z) return 'HIGH';
@@ -281,20 +573,34 @@
       const price = num(st.price);
       const held = holding ? Math.max(0, Math.floor(num(holding.shares)) || 0) : 0;
       const f7 = forecast(sig, 7);
+      const f14 = forecast(sig, 14);
+      const sellZ = SENSITIVITY[cfg.sensitivity];
+      const trigger = num(st.sellTriggerPrice) > 0 ? num(st.sellTriggerPrice) : sellTriggerPrice(sig, sellZ);
       const out = {
         id: st.id, acronym: st.acronym || '', name: st.name || '', price: price,
         verdict: 'NONE', level: levelOf(sig), z: sig ? sig.z : null,
         held: held, value: held * (price > 0 ? price : 0),
         shares: 0, profit: 0, proceeds: 0, lots: [],
-        protectedShares: 0, sellable: 0, breaksBlock: false,
+        protectedShares: 0, sellable: 0, breaksBlock: false, blockProfit: null,
         pDown7: f7 ? f7.pDown : null,
-        forecasts: { 3: forecast(sig, 3), 7: f7, 14: forecast(sig, 14) },
+        forecasts: { 3: forecast(sig, 3), 7: f7, 14: f14 },
+        sellTrigger: trigger,
+        sellTriggerPct: trigger > 0 && price > 0 ? (trigger - price) / price : null,
+        net14: f14 ? netExpReturn(f14.expReturn) : null,
+        rotation: '',
         text: '',
       };
       const odds = oddsText(f7);
+      const buy = buyAdvice(st, sig, { settings: cfg, held: held, change1y: st.change1y });
+      out.buy = buy;
 
       if (!(held > 0)) {
-        out.text = sig ? odds : 'Building price history';
+        if (buy.badge) {
+          out.verdict = 'BUY';
+          out.text = 'BUY' + DOT + '+' + fmtPct(buy.net14, 1) + ' net est. in 14d' + DOT + fmtPct(buy.pUp7) + ' chance higher';
+        } else {
+          out.text = sig ? odds : 'Building price history';
+        }
         return out;
       }
 
@@ -314,12 +620,34 @@
       const costKnown = tx.length > 0;
       const plan = lotPlan(tx, price, out.sellable);
       const canSell = out.sellable > 0 && (costKnown ? plan.shares > 0 : true);
-      const sellZ = SENSITIVITY[cfg.sensitivity];
+      const cost = avgCost(holding);
+      const gainPct = netProfitPct(price, cost);
+      const blockPlan = lotPlan(tx, price, held);
+
+      function fillPlan(usePlan, sharesFallback) {
+        if (costKnown) {
+          out.shares = usePlan.shares;
+          out.profit = usePlan.profit;
+          out.proceeds = usePlan.proceeds;
+          out.lots = usePlan.lots;
+        } else {
+          out.shares = sharesFallback;
+          out.profit = null;
+          out.proceeds = sharesFallback * price * (1 - SELL_FEE);
+        }
+      }
 
       function holdOrWait() {
         if (out.sellable <= 0) {
-          out.verdict = 'HOLD';
-          out.text = 'HOLD' + DOT + 'block protected';
+          const blockProfit = costKnown ? blockPlan.profit : (gainPct != null && gainPct > 0 && cost != null ? held * (price * (1 - SELL_FEE) - cost) : null);
+          out.blockProfit = blockProfit;
+          if (sig.z >= sellZ && blockProfit != null && blockProfit > 0) {
+            out.verdict = 'BLOCK_SELL';
+            out.text = 'SELL SIGNAL' + DOT + 'block protected (+' + fmtMoney(blockProfit) + ' profit)';
+          } else {
+            out.verdict = 'HOLD';
+            out.text = 'HOLD' + DOT + 'block protected';
+          }
         } else if (sig.z <= -LEVEL_Z) {
           out.verdict = 'WAIT';
           out.text = 'WAIT' + DOT + odds;
@@ -334,27 +662,21 @@
 
       if (sig.z >= sellZ && canSell) {
         out.verdict = 'SELL';
-        if (costKnown) {
-          out.shares = plan.shares;
-          out.profit = plan.profit;
-          out.proceeds = plan.proceeds;
-          out.lots = plan.lots;
-        } else {
-          out.shares = out.sellable;
-          out.profit = null;
-          out.proceeds = out.sellable * price * (1 - SELL_FEE);
-        }
+        fillPlan(plan, out.sellable);
         out.breaksBlock = protectedShares(held - out.shares, st.requirement, st.passive) < blockNow;
         out.text = 'SELL ' + fmtShares(out.shares) + DOT
           + (out.profit == null ? 'profit unknown' : '+' + fmtMoney(out.profit) + ' profit')
           + DOT + odds + (out.breaksBlock ? DOT + 'breaks benefit block' : '');
       } else if (sig.z >= sellZ - WATCH_MARGIN && sig.z < sellZ && canSell) {
         out.verdict = 'WATCH';
-        out.shares = costKnown ? plan.shares : out.sellable;
-        out.profit = costKnown ? plan.profit : null;
-        out.proceeds = costKnown ? plan.proceeds : out.sellable * price * (1 - SELL_FEE);
-        out.lots = plan.lots;
-        out.text = 'WATCH' + DOT + 'nearly high' + DOT + odds;
+        fillPlan(plan, out.sellable);
+        out.text = 'WATCH' + DOT + 'nearly at sell level' + DOT + odds;
+      } else if (canSell && gainPct != null && gainPct >= cfg.profitTarget && sig.z >= PROFIT_Z_MIN) {
+        out.verdict = 'TAKE_PROFIT';
+        fillPlan(plan, out.sellable);
+        out.text = 'TAKE PROFIT' + DOT + 'SELL ' + fmtShares(out.shares) + DOT
+          + (out.profit == null ? 'profit unknown' : '+' + fmtMoney(out.profit) + ' profit')
+          + DOT + '+' + fmtPct(gainPct, 1) + ' net';
       } else {
         holdOrWait();
       }
@@ -362,12 +684,12 @@
     }
 
     function rankAdvice(list) {
-      const order = { SELL: 0, WATCH: 1 };
+      const order = { SELL: 0, TAKE_PROFIT: 0, BLOCK_SELL: 0, WATCH: 1 };
       return (Array.isArray(list) ? list.slice() : []).sort(function (a, b) {
         const oa = Object.prototype.hasOwnProperty.call(order, a.verdict) ? order[a.verdict] : 2;
         const ob = Object.prototype.hasOwnProperty.call(order, b.verdict) ? order[b.verdict] : 2;
         if (oa !== ob) return oa - ob;
-        if (oa < 2) return (num(b.profit) || 0) - (num(a.profit) || 0);
+        if (oa < 2) return (num(b.profit) || num(b.blockProfit) || 0) - (num(a.profit) || num(a.blockProfit) || 0);
         return (num(b.value) || 0) - (num(a.value) || 0);
       });
     }
@@ -400,7 +722,7 @@
       if (priceAge > PRICE_STALE_MS) {
         pause('prices', (Number.isFinite(priceAge) ? 'Prices are ' + ageText(priceAge) + ' old' : 'Prices are out of date') + DOT + 'advice paused');
         a.level = 'NA';
-      } else if (a.held > 0 && (a.verdict === 'SELL' || a.verdict === 'WATCH') && holdAge > HOLD_STALE_MS) {
+      } else if (a.held > 0 && (a.verdict === 'SELL' || a.verdict === 'WATCH' || a.verdict === 'TAKE_PROFIT' || a.verdict === 'BLOCK_SELL') && holdAge > HOLD_STALE_MS) {
         pause('holdings', (Number.isFinite(holdAge) ? 'Holdings are ' + ageText(holdAge) + ' old' : 'Holdings are out of date') + DOT + 'advice paused');
       }
       return a;
@@ -462,6 +784,7 @@
         const price = num(s.market && s.market.price);
         if (!(id > 0) || !(price > 0)) return;
         const bonus = isPlainObject(s.bonus) ? s.bonus : {};
+        const benefit = String(bonus.description || '');
         out[id] = {
           id: id,
           name: String(s.name || ''),
@@ -469,7 +792,9 @@
           price: price,
           requirement: Math.floor(num(bonus.requirement)) || 0,
           passive: !!bonus.passive,
-          benefit: String(bonus.description || ''),
+          benefit: benefit,
+          frequency: Math.floor(num(bonus.frequency)) || 0,
+          cashValue: parseCashValue(benefit),
         };
       });
       return out;
@@ -530,6 +855,24 @@
       return null;
     }
 
+    // How complete a stock's stored history is, and whether a retry is waiting.
+    function historyStatus(store, today, meta, nowMs) {
+      const src = isPlainObject(store) ? store : {};
+      const m = isPlainObject(meta) ? meta : {};
+      const days = windowCloses(src, today).length;
+      const stored = Object.keys(src).length;
+      const retryAt = num(m.retryAt);
+      const waiting = retryAt > num(nowMs);
+      return {
+        days: days,
+        stored: stored,
+        ready: days >= MIN_DAYS,
+        partial: stored > 0 && days < MIN_DAYS,
+        retrying: waiting,
+        retryAt: waiting ? retryAt : 0,
+      };
+    }
+
     // ---- pacing and keys ----
     function allowApiCall(history, nowMs) {
       const recent = (Array.isArray(history) ? history : []).filter(function (t) { return nowMs - t < API_WINDOW_MS; });
@@ -557,6 +900,19 @@
 
     // ---- stock rows on the stock market page ----
     // Torn gives each row its stock id as the element id. The logo file name is the fallback.
+    // True only for Torn's stock market page, including extra query params or a hash.
+    function isStockMarketUrl(href) {
+      try {
+        const u = new URL(String(href || ''), 'https://www.torn.com/');
+        const host = String(u.hostname || '').toLowerCase();
+        if (host !== 'www.torn.com' && host !== 'torn.com') return false;
+        if (!/\/page\.php$/i.test(u.pathname || '')) return false;
+        return u.searchParams.get('sid') === 'stocks';
+      } catch (e) {
+        return false;
+      }
+    }
+
     function rowStockId(el, acronymMap) {
       if (!el || typeof el.getAttribute !== 'function') return null;
       const raw = el.getAttribute('id');
@@ -830,8 +1186,14 @@
       protectedShares, lotPlan, oddsText, levelOf, advise, rankAdvice,
       PRICE_STALE_MS, HOLD_STALE_MS, HIST_FALLBACK_DAYS, ageText, applyFreshness, closeChanged, mergeHist, trimHist,
       API_LIMIT, API_WINDOW_MS, DROP_KEY_CODES, HIST_SEED_DAYS, YEAR_REFETCH_SEC, MONTH_REFETCH_SEC,
+      ORCA_STALE_SEC, ORCA_REFRESH_MS, FALLING_KNIFE, ALLOC_CAP, FLAT_Z, PROFIT_Z_MIN, HIGH_APR, ROTATION_EDGE,
+      ORCA_STOCKS_URL, ORCA_HISTORY_URL,
+      parseCashValue, netExpReturn, sellTriggerPrice, closeOnOrBefore, change1y, isFallingKnife,
+      avgCost, netProfitPct, blockApr, parseBudget, signalFromOrca, orcaHasStocks, orcaFeedOk,
+      parseOrcaStocks, parseOrcaHistory, parseUserMoney, buyAdvice, rankBuys, allocateBudget,
+      rotationHint, plainAction, historyStatus,
       parseTornStocks, parseUserStocks, parseHistory, historyNeed,
-      allowApiCall, shouldDropKey, keyTag, keyLooksValid, rowStockId,
+      allowApiCall, shouldDropKey, keyTag, keyLooksValid, isStockMarketUrl, rowStockId,
       BUG_REPORT_XID, BUG_REPORT_MAIL_URL, BUG_REPORT_RING_MAX, BUG_REPORT_STASH_MS,
       BUG_REPORT_DISCORD_URL, BUG_REPORT_DISCORD_HOST,
       redactBugText, redactBugUrl, createBugRing, formatBugReport, isFreshBugStash, isBugMailCompose,
@@ -846,6 +1208,7 @@
   // BROWSER PART
   // =====================================================================
   try { if (window.top !== window.self) return; } catch (eTop) { return; }
+  try { if (!Core.isStockMarketUrl(String(location.href || ''))) return; } catch (ePage) { return; }
   if (window.__marlinLoaded) return;
   window.__marlinLoaded = true;
 
@@ -1217,10 +1580,17 @@
 
   const state = {
     settings: Core.mergeSettings(store.get('marlin_settings', null)),
-    ui: Object.assign({ open: false, tab: 'sell', x: null, y: null }, store.get('marlin_ui', null) || {}),
+    ui: Object.assign({ open: false, tab: 'buy', x: null, y: null }, store.get('marlin_ui', null) || {}),
     torn: {},            // id -> stock
     tornAt: 0,
     tornRetryAt: 0,
+    feed: '',            // 'orca' or 'torn'
+    orcaAt: 0,
+    orcaHistAt: 0,
+    orcaRetryAt: 0,
+    orcaNote: '',
+    cash: null,
+    cashAt: 0,
     user: {},            // id -> holding
     userAt: 0,
     userRetryAt: 0,
@@ -1230,8 +1600,13 @@
     histLoadedAt: 0,
     all: [],             // advice for every stock, highest first
     held: [],            // advice for held stocks, ranked
+    buys: [],            // buy list, best first
+    alloc: [],
     byId: {},
     sellCount: 0,
+    buyCount: 0,
+    histNote: '',
+    sortAll: 'buys',
     records: { rev: -1, sellZ: 0, map: {} },
     freshSig: '',
     priceStale: '',      // '' or how old the prices are, e.g. '9 h'
@@ -1242,7 +1617,7 @@
     lastError: '',
     focusId: null,
   };
-  const busy = { torn: false, user: false, hist: false };
+  const busy = { torn: false, user: false, hist: false, orca: false, cash: false };
   let lastHistCall = 0;
   let lastHistSave = 0;
   let histDirty = false;
@@ -1332,6 +1707,8 @@
         held: Object.keys(state.user).length,
         with_signal: withSignal,
         sell_count: state.sellCount,
+        buy_count: state.buyCount,
+        feed: state.feed || '',
         torn_age_s: state.tornAt ? Math.round((Date.now() - state.tornAt) / 1000) : -1,
         user_age_s: state.userAt ? Math.round((Date.now() - state.userAt) / 1000) : -1,
         user_error: state.userErr || '',
@@ -1372,6 +1749,13 @@
     if (c.torn && c.tornAt > state.tornAt) {
       state.torn = c.torn;
       state.tornAt = c.tornAt;
+      state.feed = c.feed || state.feed;
+      state.orcaAt = c.orcaAt || state.orcaAt;
+      changed = true;
+    }
+    if (c.cash != null && c.cashAt > state.cashAt) {
+      state.cash = c.cash;
+      state.cashAt = c.cashAt;
       changed = true;
     }
     const tag = Core.keyTag(getApiKey());
@@ -1437,7 +1821,7 @@
     });
   }
 
-  // ---- network: api.torn.com only, GET only ----
+  // ---- network: Orca public feed, then api.torn.com, GET only ----
   function apiError(msg, code) { const e = new Error(msg); e.code = code; return e; }
 
   function httpGet(url, headers) {
@@ -1471,7 +1855,7 @@
     });
   }
 
-  const API_PATH = /^(torn\/stocks|user\/stocks|torn\/\d{1,4}\/stocks)$/;
+  const API_PATH = /^(torn\/stocks|user\/stocks|user\/money|torn\/\d{1,4}\/stocks)$/;
 
   function apiGet(path, params) {
     const key = getApiKey();
@@ -1540,25 +1924,107 @@
     });
   }
 
+  function applyStockMap(map, feed, at) {
+    state.torn = map;
+    state.tornAt = at;
+    state.feed = feed;
+    absorbLivePrices();
+    updateCache(function (c) {
+      c.torn = map;
+      c.tornAt = at;
+      c.feed = feed;
+      c.orcaAt = state.orcaAt;
+    });
+    saveHist(false);
+    recompute();
+    scheduleRender();
+  }
+
   function refreshTorn() {
     if (busy.torn) return;
     busy.torn = true;
     apiGet('torn/stocks').then(function (json) {
       const map = Core.parseTornStocks(json);
       if (!Object.keys(map).length) throw apiError('No stocks in the API response', 'EMPTY');
-      state.torn = map;
-      state.tornAt = Date.now();
-      absorbLivePrices();
-      updateCache(function (c) { c.torn = map; c.tornAt = state.tornAt; });
-      saveHist(false);
-      recompute();
-      scheduleRender();
+      applyStockMap(map, 'torn', Date.now());
     }).catch(function (err) {
       state.tornRetryAt = Date.now() + 30000;
       patchNet({ tornRetryAt: state.tornRetryAt });
       noteError('prices', err);
       scheduleRender();
     }).then(function () { busy.torn = false; });
+  }
+
+  function orcaGet(url) {
+    if (document.visibilityState !== 'visible') return Promise.reject(apiError('Tab not visible', 'HIDDEN'));
+    return httpGet(url, { Accept: 'application/json' }).then(function (res) {
+      let json;
+      try { json = JSON.parse(res.text || '{}'); } catch (e) { json = null; }
+      try {
+        bugReporter.recordRequest({
+          path: url.replace('https://orcafortorn.com', ''),
+          status: res.status,
+          message: json ? '' : 'Bad JSON',
+        });
+      } catch (e2) { /* ignore */ }
+      if (res.status === 404 || res.status < 200 || res.status >= 300) throw apiError('Orca HTTP ' + res.status, 'ORCA');
+      if (!json) throw apiError('Bad Orca response', 'BAD_JSON');
+      return json;
+    });
+  }
+
+  function applyOrcaHistory(json) {
+    const parsed = Core.parseOrcaHistory(json);
+    Object.keys(parsed).forEach(function (id) {
+      const cur = state.hist[id] || (state.hist[id] = { d: {} });
+      const points = [];
+      Object.keys(parsed[id].d).forEach(function (day) {
+        const row = parsed[id].d[day];
+        points.push({ timestamp: row[0], price: row[1] });
+      });
+      cur.d = Core.mergeDaily(cur.d, points);
+      cur.year = Math.floor(Date.now() / 1000);
+      cur.month = cur.year;
+    });
+    state.histRev++;
+    histDirty = true;
+    saveHist(true);
+  }
+
+  function fallbackToTorn(reason) {
+    state.feed = state.feed === 'orca' ? 'torn' : (state.feed || 'torn');
+    state.orcaNote = reason || 'Using Torn prices directly.';
+    state.orcaRetryAt = Date.now() + 60000;
+    if (getApiKey() && (!state.tornAt || state.feed !== 'orca')) refreshTorn();
+    scheduleRender();
+  }
+
+  function refreshOrca() {
+    if (busy.orca) return;
+    busy.orca = true;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const needHist = !state.orcaHistAt || Date.now() - state.orcaHistAt >= Core.ORCA_REFRESH_MS;
+    orcaGet(Core.ORCA_STOCKS_URL).then(function (json) {
+      if (!Core.orcaFeedOk(json, nowSec)) throw apiError('Orca feed is empty or out of date', 'ORCA');
+      const map = Core.parseOrcaStocks(json);
+      if (!Object.keys(map).length) throw apiError('No stocks in the Orca response', 'EMPTY');
+      const done = function () {
+        state.orcaAt = Date.now();
+        state.orcaNote = '';
+        applyStockMap(map, 'orca', Date.now());
+      };
+      if (!needHist) { done(); return; }
+      return orcaGet(Core.ORCA_HISTORY_URL).then(function (histJson) {
+        if (histJson && histJson.ok === true && histJson.stocks) {
+          applyOrcaHistory(histJson);
+          state.orcaHistAt = Date.now();
+        }
+        done();
+      }, function () { done(); });
+    }).catch(function (err) {
+      noteError('orca', err);
+      fallbackToTorn('Orca is unavailable, using Torn prices directly.');
+    }).then(function () { busy.orca = false; });
   }
 
   function refreshUser() {
@@ -1590,6 +2056,21 @@
     }).then(function () { busy.user = false; });
   }
 
+  function refreshCash() {
+    if (busy.cash || !getApiKey()) return;
+    busy.cash = true;
+    apiGet('user/money').then(function (json) {
+      const cash = Core.parseUserMoney(json);
+      if (cash == null) throw apiError('No cash in the API response', 'EMPTY');
+      state.cash = cash;
+      state.cashAt = Date.now();
+      updateCache(function (c) { c.cash = cash; c.cashAt = state.cashAt; });
+      scheduleRender();
+    }).catch(function (err) {
+      noteError('cash', err);
+    }).then(function () { busy.cash = false; });
+  }
+
   // Only one tab fills history at a time.
   function claimPump() {
     const now = Date.now();
@@ -1617,6 +2098,8 @@
   }
 
   function pumpHistory() {
+    if (busy.orca || !state.feed) return;
+    if (state.feed === 'orca' && state.orcaHistAt) return;
     if (busy.hist || document.visibilityState !== 'visible' || !getApiKey()) return;
     if (Date.now() - lastHistCall < 2500) return;
     const queue = historyQueue();
@@ -1637,13 +2120,27 @@
       scheduleRender();
     }).catch(function (err) {
       const code = err && err.code;
-      if (!(code === 'HIDDEN' || code === 'NO_KEY' || code === 'BACKOFF' || code === 'LIMIT')) h.retryAt = Date.now() + 10 * 60 * 1000;
+      if (!(code === 'HIDDEN' || code === 'NO_KEY' || code === 'BACKOFF' || code === 'LIMIT')) {
+        h.retryAt = Date.now() + (code === 5 ? 60 * 1000 : 2 * 60 * 1000);
+      }
       noteError('history', err);
+      recompute();
+      scheduleRender();
     }).then(function () { busy.hist = false; });
   }
 
   function onStocksPage() {
-    try { return /[?&]sid=stocks\b/i.test(String(location.search || '')); } catch (e) { return false; }
+    try { return Core.isStockMarketUrl(String(location.href || '')); } catch (e) { return false; }
+  }
+
+  function hideIfLeftStocks() {
+    if (onStocksPage()) return false;
+    if (host && host.parentNode) host.parentNode.removeChild(host);
+    host = null;
+    Array.prototype.forEach.call(document.querySelectorAll('.marlin-strip'), function (s) {
+      if (s.parentNode) s.parentNode.removeChild(s);
+    });
+    return true;
   }
 
   function freshnessSig() {
@@ -1654,18 +2151,22 @@
   }
 
   function tick() {
+    if (hideIfLeftStocks()) return;
     if (document.visibilityState !== 'visible') return;
     const synced = syncNet();
     // Advice is re-checked on every tick, with or without a key: data that has aged is paused, not left on screen.
     if (loadCache() || synced.changed || freshnessSig() !== state.freshSig) { recompute(); scheduleRender(); }
-    if (!getApiKey()) return;
     const now = Date.now();
+    if (now - state.orcaAt >= 60000 && now >= state.orcaRetryAt) refreshOrca();
+    const orcaLive = state.feed === 'orca' && state.orcaAt && now - state.orcaAt < Core.PRICE_STALE_MS;
+    if (!getApiKey()) return;
     const net = synced.net;
     if (now < net.backoffUntil) return;
-    if (now - state.tornAt >= 60000 && now >= Math.max(state.tornRetryAt, net.tornRetryAt || 0)) refreshTorn();
+    if (!orcaLive && now - state.tornAt >= 60000 && now >= Math.max(state.tornRetryAt, net.tornRetryAt || 0)) refreshTorn();
     // Torn caches API answers for about 30 seconds, so this is as fresh as holdings get on the stock page.
     const userEvery = onStocksPage() ? 30000 : 300000;
     if (now - state.userAt >= userEvery && now >= Math.max(state.userRetryAt, net.userRetryAt || 0)) refreshUser();
+    if (state.userAt && now - state.cashAt >= 300000) refreshCash();
   }
 
   // ---- analysis ----
@@ -1678,28 +2179,55 @@
     state.priceStale = priceAge > Core.PRICE_STALE_MS ? (Number.isFinite(priceAge) ? Core.ageText(priceAge) : 'long') : '';
     const all = [];
     const byId = {};
+    const buys = [];
+    let ready = 0;
+    let retrying = 0;
     Object.keys(state.torn).forEach(function (id) {
       const stock = state.torn[id];
-      const closes = Core.windowCloses((state.hist[id] || {}).d, today, stock.price);
-      const sig = Core.signal(closes);
+      const hist = state.hist[id] || {};
+      const closes = Core.windowCloses(hist.d, today, stock.price);
+      let sig = Core.signal(closes);
+      if (!sig && stock.orcaSignal) sig = Core.signalFromOrca(stock.orcaSignal);
+      const chg = Core.change1y(hist.d, today, stock.price);
+      if (chg != null) stock.change1y = chg;
+      const status = Core.historyStatus(hist.d, today, hist, nowMs);
+      if (status.ready) ready++;
+      if (status.retrying || status.partial) retrying++;
       const adv = Core.applyFreshness(Core.advise(stock, state.user[id] || null, sig, state.settings), priceAge, holdAge);
+      if (adv.verdict === 'NODATA' && (status.retrying || status.partial)) {
+        adv.text = status.retrying ? 'Price history incomplete, retrying' : 'Price history incomplete (' + status.days + ' of ' + Core.MIN_DAYS + ' days)';
+      }
       adv.days = closes.length;
       adv.mean = sig ? sig.mean : null;
       adv.benefit = stock.benefit;
       adv.requirement = stock.requirement;
       adv.passive = stock.passive;
+      adv.frequency = stock.frequency;
+      adv.apr = Core.blockApr(stock);
+      adv.change1y = stock.change1y;
+      adv.fallingKnife = Core.isFallingKnife(stock.change1y);
       all.push(adv);
       byId[id] = adv;
+      buys.push(Core.buyAdvice(stock, sig, { settings: state.settings, held: adv.held, change1y: stock.change1y }));
     });
-    all.sort(function (a, b) {
-      const za = a.z == null ? -Infinity : a.z;
-      const zb = b.z == null ? -Infinity : b.z;
-      return zb - za || String(a.acronym).localeCompare(String(b.acronym));
+    const rankedBuys = Core.rankBuys(buys);
+    all.forEach(function (a) {
+      if (a.held > 0 && a.verdict !== 'STALE') a.rotation = Core.rotationHint(a, rankedBuys);
     });
     state.all = all;
     state.byId = byId;
+    state.buys = rankedBuys;
     state.held = Core.rankAdvice(all.filter(function (a) { return a.held > 0; }));
-    state.sellCount = state.held.filter(function (a) { return a.verdict === 'SELL'; }).length;
+    state.sellCount = state.held.filter(function (a) { return a.verdict === 'SELL' || a.verdict === 'TAKE_PROFIT' || a.verdict === 'BLOCK_SELL'; }).length;
+    state.buyCount = all.filter(function (a) { return a.verdict === 'BUY'; }).length;
+    state.alloc = Core.allocateBudget(rankedBuys, Core.parseBudget(state.settings.budget) || state.cash || 0);
+    if (ready < all.length && all.length) {
+      state.histNote = retrying
+        ? 'Price history is incomplete for ' + (all.length - ready) + ' stocks. Retrying.'
+        : 'Building price history: ' + ready + ' of ' + all.length + ' stocks ready.';
+    } else {
+      state.histNote = '';
+    }
   }
 
   // Worked out only when the All stocks tab shows it: a year of closes per stock is too much for every page load.
@@ -1787,8 +2315,17 @@
     '.summary { margin: 0 0 10px; color: #93a4b1; }',
     '.summary b { color: #e8eef2; }',
     '.card { margin: 0 0 10px; padding: 10px 12px; border-radius: 10px; background: #18222b; border: 1px solid #2b3a47; border-left: 4px solid #44525e; }',
-    '.card[data-verdict="SELL"] { border-left-color: #29c48a; background: #13261f; }',
+    '.card[data-verdict="SELL"], .card[data-verdict="TAKE_PROFIT"], .card[data-verdict="BLOCK_SELL"] { border-left-color: #29c48a; background: #13261f; }',
+    '.card[data-verdict="BUY"] { border-left-color: #4ea1ff; background: #13202c; }',
     '.card[data-verdict="WATCH"] { border-left-color: #e0a83a; }',
+    '.feed { flex: none; padding: 1px 7px; border-radius: 9px; border: 1px solid #3a4b59; color: #93a4b1; font-size: 10px; font-weight: 700; }',
+    '.flag.warn { color: #f1d9a6; }',
+    '.card .act.buy { color: #4ea1ff; }',
+    '.mini { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }',
+    '.mini button, .mini a { min-height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid #3a4b59; background: #18222b; color: #e8eef2; font-weight: 600; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; }',
+    '.budget { display: flex; gap: 6px; flex-wrap: wrap; margin: 0 0 10px; }',
+    '.budget button { min-height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid #3a4b59; background: #18222b; color: #e8eef2; cursor: pointer; }',
+    '.budget input { flex: 1; min-width: 120px; }',
     '.top { display: flex; align-items: baseline; gap: 8px; }',
     '.acr { font-weight: 700; font-size: 14px; }',
     '.nm { flex: 1; min-width: 0; color: #93a4b1; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }',
@@ -1845,7 +2382,8 @@
   const STRIP_CSS = [
     '.marlin-strip { display: flex; align-items: center; gap: 8px; min-height: 24px; padding: 4px 10px; box-sizing: border-box; background: #141d25; color: #dfe7ec;',
     '  border-left: 3px solid #44525e; font: 12px/1.3 Arial, Helvetica, sans-serif; cursor: pointer; text-align: left; }',
-    '.marlin-strip[data-verdict="SELL"] { border-left-color: #29c48a; background: #12261f; }',
+    '.marlin-strip[data-verdict="SELL"], .marlin-strip[data-verdict="TAKE_PROFIT"], .marlin-strip[data-verdict="BLOCK_SELL"] { border-left-color: #29c48a; background: #12261f; }',
+    '.marlin-strip[data-verdict="BUY"] { border-left-color: #4ea1ff; background: #12202c; }',
     '.marlin-strip[data-verdict="WATCH"] { border-left-color: #e0a83a; }',
     '.marlin-strip[data-verdict="WAIT"] { border-left-color: #6f9bd1; }',
     '.marlin-strip[data-verdict="NONE"], .marlin-strip[data-verdict="NODATA"], .marlin-strip[data-verdict="STALE"] { color: #a9b6c0; }',
@@ -1854,16 +2392,36 @@
     '.marlin-strip .marlin-lv[data-level="LOW"] { color: #7fb0ea; border-color: #3f5f86; }',
     '.marlin-strip .marlin-tx { flex: 1; min-width: 0; }',
     '.marlin-strip .marlin-tx b { color: #e8eef2; }',
-    '.marlin-strip[data-verdict="SELL"] .marlin-tx b { color: #29c48a; }',
+    '.marlin-strip[data-verdict="SELL"] .marlin-tx b, .marlin-strip[data-verdict="TAKE_PROFIT"] .marlin-tx b, .marlin-strip[data-verdict="BLOCK_SELL"] .marlin-tx b { color: #29c48a; }',
+    '.marlin-strip[data-verdict="BUY"] .marlin-tx b { color: #4ea1ff; }',
     '.marlin-strip[data-verdict="WATCH"] .marlin-tx b { color: #e0a83a; }',
   ].join('\n');
 
   function levelLabel(a, withZ) {
-    if (a.level === 'NA') return '...';
-    const z = withZ && a.z != null ? ' ' + (a.z >= 0 ? '+' : '') + a.z.toFixed(1) : '';
-    if (a.level === 'HIGH') return 'HIGH ' + ARROW_UP + z;
-    if (a.level === 'LOW') return 'LOW ' + ARROW_DOWN + z;
-    return 'MID' + z;
+    if (a.verdict === 'STALE') return 'Paused';
+    if (a.verdict === 'NODATA' || a.level === 'NA') return 'Loading';
+    const plain = Core.plainAction(a);
+    if (!withZ || a.z == null) return plain;
+    return plain + ' ' + (a.z >= 0 ? '+' : '') + a.z.toFixed(1);
+  }
+
+  function feedLabel() {
+    return state.feed === 'orca' ? 'Orca' : (state.tornAt ? 'Torn direct' : '');
+  }
+
+  function copyText(text) {
+    const value = String(text == null ? '' : text);
+    try {
+      if (typeof GM_setClipboard === 'function') { GM_setClipboard(value, 'text'); return; }
+    } catch (e) { /* fall through */ }
+    try { if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(value); } catch (e2) { /* ignore */ }
+  }
+
+  function actionButtons(a, shares) {
+    return h('div', { class: 'mini' }, [
+      shares > 0 ? h('button', { type: 'button', 'data-act': 'copy-shares', onclick: function () { copyText(String(Math.round(shares))); } }, 'Copy shares') : null,
+      h('button', { type: 'button', 'data-act': 'jump-stock', onclick: function () { openPanel('all', a.id); } }, 'Jump to stock'),
+    ]);
   }
 
   function saveUi() {
@@ -1924,7 +2482,7 @@
     launcherEl.addEventListener('click', function (ev) {
       ev.preventDefault();
       if (dragged) { dragged = false; return; }
-      if (state.ui.open) closePanel(); else openPanel(state.ui.tab || 'sell');
+      if (state.ui.open) closePanel(); else openPanel(state.ui.tab || 'buy');
     });
   }
 
@@ -1936,7 +2494,7 @@
     root.appendChild(h('style', { text: PANEL_CSS }));
 
     countEl = h('span', { class: 'count', 'data-zero': true, text: '0' });
-    launcherEl = h('button', { class: 'launcher', type: 'button', 'aria-label': 'Open Marlin stock desk' }, [h('span', { text: 'Marlin' }), countEl]);
+    launcherEl = h('button', { class: 'launcher', type: 'button', 'aria-label': 'Open Marlin stock desk' }, [h('span', { class: 'launch-label', text: 'Marlin' }), countEl]);
     wireLauncherDrag();
 
     statusEl = h('span', { class: 'status' });
@@ -1948,9 +2506,10 @@
       h('header', null, [
         h('span', { class: 'title' }, [h('span', { text: 'Marlin' }), ' Stock Desk']),
         statusEl,
+        h('span', { class: 'feed', 'data-feed': '' }),
         h('button', { class: 'close', type: 'button', 'aria-label': 'Close', onclick: function () { closePanel(); } }, TIMES),
       ]),
-      h('nav', { role: 'tablist' }, [tab('sell', 'Sell list'), tab('all', 'All stocks'), tab('settings', 'Settings')]),
+      h('nav', { role: 'tablist' }, [tab('buy', 'Buy list'), tab('sell', 'Sell list'), tab('all', 'All stocks'), tab('settings', 'Settings')]),
       bodyEl,
     ]);
     root.appendChild(launcherEl);
@@ -1963,13 +2522,13 @@
     placeLauncher();
     window.addEventListener('resize', placeLauncher);
     setInterval(watchRows, 1000);
-    if (state.ui.open) openPanel(state.ui.tab || 'sell');
+    if (state.ui.open) openPanel(state.ui.tab || 'buy');
   }
 
   function openPanel(tabId, focusId) {
     if (!panelEl) return;
     state.ui.open = true;
-    state.ui.tab = tabId === 'all' || tabId === 'settings' ? tabId : 'sell';
+    state.ui.tab = tabId === 'all' || tabId === 'settings' || tabId === 'buy' || tabId === 'sell' ? tabId : 'sell';
     if (focusId != null) { state.focusId = focusId; openIds[focusId] = true; }
     panelEl.hidden = false;
     launcherEl.setAttribute('data-open', '');
@@ -1989,7 +2548,7 @@
 
   function statusText() {
     if (!getApiKey()) return 'No API key';
-    if (!state.tornAt) return state.lastError ? 'Waiting for Torn' : 'Loading prices';
+    if (!state.tornAt) return state.lastError ? 'Waiting for prices' : 'Loading prices';
     if (state.priceStale) return 'Prices ' + state.priceStale + ' old';
     let ready = 0;
     state.all.forEach(function (a) { if (a.z != null) ready++; });
@@ -2014,11 +2573,13 @@
       out.push(h('div', { class: 'notice warn', 'data-note': 'stale', text: 'Your holdings were last read ' + Core.ageText(Date.now() - state.userAt) + ' ago. Sell advice is paused until they refresh.' }));
     }
     if (state.storageNote) out.push(h('div', { class: 'notice', 'data-note': 'storage', text: state.storageNote }));
+    if (state.orcaNote) out.push(h('div', { class: 'notice', 'data-note': 'feed', text: state.orcaNote }));
+    if (state.histNote) out.push(h('div', { class: 'notice', 'data-note': 'history', text: state.histNote }));
     return out;
   }
 
   function levelChip(a, withZ) {
-    return h('span', { class: 'lv', 'data-level': a.level, text: levelLabel(a, withZ) });
+    return h('span', { class: 'lv', 'data-level': a.level, 'data-action': Core.plainAction(a), text: levelLabel(a, withZ) });
   }
 
   function forecastLine(a) {
@@ -2040,9 +2601,19 @@
     return h('div', { class: 'lots' }, rows);
   }
 
+  function sellTargetLine(a) {
+    if (!(a.sellTrigger > 0)) return '';
+    const pct = a.sellTriggerPct;
+    return 'Sell target: ' + Core.fmtPrice(a.sellTrigger) + (pct == null ? '' : ' (' + (pct >= 0 ? '+' : '') + Core.fmtPct(pct, 1) + ')');
+  }
+
   function sellCard(a) {
-    const isSell = a.verdict === 'SELL';
+    const isSell = a.verdict === 'SELL' || a.verdict === 'TAKE_PROFIT';
+    const isBlock = a.verdict === 'BLOCK_SELL';
     const profit = a.profit == null ? 'profit unknown (no purchase records)' : null;
+    const title = a.verdict === 'TAKE_PROFIT' ? 'Take Profit · sell ' + Core.fmtShares(a.shares) + ' shares'
+      : (isSell ? 'Sell ' + Core.fmtShares(a.shares) + ' shares'
+        : (isBlock ? a.text : 'Watch · nearly at your sell level'));
     return h('div', { class: 'card', 'data-stock': a.id, 'data-verdict': a.verdict }, [
       h('div', { class: 'top' }, [
         h('span', { class: 'acr', text: a.acronym }),
@@ -2050,22 +2621,93 @@
         h('span', { class: 'px', text: Core.fmtPrice(a.price) }),
         levelChip(a, false),
       ]),
-      h('div', { class: 'act', text: isSell ? 'SELL ' + Core.fmtShares(a.shares) + ' shares' : 'WATCH' + Core.DOT + 'nearly at your sell level' }),
-      h('div', { class: 'money' }, isSell
-        ? [profit ? profit : h('b', { text: '+' + Core.fmtMoney(a.profit) + ' profit' }), Core.DOT + Core.fmtMoney(a.proceeds) + ' after fee']
-        : ['If it gets there: ' + Core.fmtShares(a.shares) + ' shares' + (a.profit == null ? '' : ', about +' + Core.fmtMoney(a.profit) + ' profit')]),
+      h('div', { class: 'act', text: title }),
+      isBlock
+        ? h('div', { class: 'money', text: 'The benefit block is protected. You can still sell if you choose to break it.' })
+        : h('div', { class: 'money' }, isSell
+          ? [profit ? profit : h('b', { text: '+' + Core.fmtMoney(a.profit) + ' profit' }), Core.DOT + Core.fmtMoney(a.proceeds) + ' after fee']
+          : ['If it gets there: ' + Core.fmtShares(a.shares) + ' shares' + (a.profit == null ? '' : ', about +' + Core.fmtMoney(a.profit) + ' profit')]),
       h('div', { class: 'why', text: forecastLine(a) }),
+      sellTargetLine(a) ? h('div', { class: 'why', text: sellTargetLine(a) }) : null,
+      a.rotation ? h('div', { class: 'flag', text: a.rotation }) : null,
       a.breaksBlock ? h('div', { class: 'flag', text: 'This sale breaks a benefit block.' }) : null,
       isSell ? lotRows(a) : null,
       isSell ? h('div', { class: 'asof', text: 'Holdings read at ' + clock(state.userAt) + Core.DOT + 'after you sell, wait for this to update before selling more' }) : null,
+      actionButtons(a, a.shares),
     ]);
   }
 
+  function buyCard(b) {
+    const reason = 'Buy · +' + Core.fmtPct(b.net14, 1) + ' net est. in 14d · ' + Core.fmtPct(b.pUp7) + ' chance higher';
+    return h('div', { class: 'card', 'data-stock': b.id, 'data-verdict': 'BUY' }, [
+      h('div', { class: 'top' }, [
+        h('span', { class: 'acr', text: b.acronym }),
+        h('span', { class: 'nm', text: b.name }),
+        h('span', { class: 'px', text: Core.fmtPrice(b.price) }),
+        h('span', { class: 'lv', 'data-action': 'Buy', text: 'Buy' }),
+      ]),
+      h('div', { class: 'act buy', text: reason }),
+      h('div', { class: 'why', text: Core.fmtPct(b.pUp14) + ' chance higher in 14d' + Core.DOT + '+' + Core.fmtPct(b.perDay, 2) + ' expected per day' }),
+      b.sellTrigger > 0 ? h('div', { class: 'why', text: 'Sell target: ' + Core.fmtPrice(b.sellTrigger) }) : null,
+      b.apr != null ? h('div', { class: 'why', text: 'Block yield ' + Core.fmtPct(b.apr, 1) + ' a year' + (b.cashDip ? ' · cash block on a dip' : '') }) : null,
+      b.fallingKnife ? h('div', { class: 'flag warn', text: (b.change1y <= -0.05 ? 'Down over 1y' : 'Falling knife') + ' · price is ' + Core.fmtPct(Math.abs(b.change1y), 1) + ' below a year ago' }) : null,
+      actionButtons(b, 0),
+    ]);
+  }
+
+  function renderBuy() {
+    const out = commonNotices();
+    const budgetInput = h('input', { type: 'text', name: 'budget', value: state.settings.budget || '', placeholder: 'Budget, e.g. $100m' });
+    const applyBudget = function (text) {
+      applySettings({ budget: text });
+    };
+    out.push(h('div', { class: 'budget' }, [
+      h('button', { type: 'button', onclick: function () { applyBudget('$100m'); } }, '$100m'),
+      h('button', { type: 'button', onclick: function () { applyBudget('$500m'); } }, '$500m'),
+      h('button', { type: 'button', onclick: function () { applyBudget('$1b'); } }, '$1b'),
+      budgetInput,
+      h('button', { type: 'button', 'data-act': 'set-budget', onclick: function () { applyBudget(budgetInput.value); } }, 'Split budget'),
+    ]));
+    if (state.cash != null) out.push(h('p', { class: 'help', text: 'Cash on hand: ' + Core.fmtMoney(state.cash) + ' (kept on this device).' }));
+    if (!getApiKey() && !state.tornAt) {
+      out.push(h('div', { class: 'notice' }, [
+        'Add your Torn API key to load prices and holdings. ',
+        h('div', { class: 'btns' }, [h('button', { class: 'btn primary', type: 'button', onclick: function () { openPanel('settings'); } }, 'Open Settings')]),
+      ]));
+      return out;
+    }
+    if (state.userErr) out.push(h('div', { class: 'notice warn', text: state.userErr + ' Buy advice still works from public prices.' }));
+    if (!state.tornAt) {
+      out.push(h('div', { class: 'notice', text: 'Loading prices...' }));
+      return out;
+    }
+    if (!state.buys.length) {
+      out.push(h('div', { class: 'notice', text: 'No buy right now. Marlin only lists stocks whose expected 14-day gain still beats the 0.1% sell fee.' }));
+      return out;
+    }
+    if (state.alloc.length) {
+      out.push(h('h3', { text: 'Suggested split' }));
+      state.alloc.forEach(function (row) {
+        out.push(h('div', { class: 'card', 'data-stock': row.id, 'data-verdict': 'BUY' }, [
+          h('div', { class: 'top' }, [h('span', { class: 'acr', text: row.acronym }), h('span', { class: 'px', text: Core.fmtPrice(row.price) })]),
+          h('div', { class: 'act buy', text: 'Buy ' + Core.fmtShares(row.shares) + ' shares' }),
+          h('div', { class: 'why', text: Core.fmtMoney(row.spend) + Core.DOT + 'sell target ' + Core.fmtPrice(row.sellTrigger) + Core.DOT + 'about +' + Core.fmtMoney(row.profit) + ' net · hold ' + row.holdDays + 'd' }),
+          actionButtons(row, row.shares),
+        ]));
+      });
+    }
+    out.push(h('h3', { text: 'Best buys' }));
+    state.buys.forEach(function (b) { out.push(buyCard(b)); });
+    out.push(h('p', { class: 'foot', text: 'Advice only: you place every trade yourself. A falling stock can keep falling even when it looks cheap.' }));
+    return out;
+  }
+
   function restRow(a) {
+    const extra = [a.text, sellTargetLine(a), a.rotation].filter(Boolean).join(Core.DOT);
     return h('div', { class: 'rest-row', 'data-stock': a.id, 'data-verdict': a.verdict }, [
       h('span', { class: 'acr', text: a.acronym }),
       levelChip(a, false),
-      h('span', { class: 'tx', text: a.text }),
+      h('span', { class: 'tx', text: extra }),
       h('span', { class: 'val', text: Core.fmtMoney(a.value) }),
     ]);
   }
@@ -2084,9 +2726,9 @@
       out.push(h('div', { class: 'notice', text: state.lastError ? 'Could not reach the Torn API yet. Retrying.' : 'Loading prices...' }));
       return out;
     }
-    const sells = state.held.filter(function (a) { return a.verdict === 'SELL'; });
+    const sells = state.held.filter(function (a) { return a.verdict === 'SELL' || a.verdict === 'TAKE_PROFIT' || a.verdict === 'BLOCK_SELL'; });
     const watches = state.held.filter(function (a) { return a.verdict === 'WATCH'; });
-    const rest = state.held.filter(function (a) { return a.verdict !== 'SELL' && a.verdict !== 'WATCH'; });
+    const rest = state.held.filter(function (a) { return a.verdict !== 'SELL' && a.verdict !== 'WATCH' && a.verdict !== 'TAKE_PROFIT' && a.verdict !== 'BLOCK_SELL'; });
     let total = 0;
     let profit = 0;
     state.held.forEach(function (a) { total += a.value; });
@@ -2120,7 +2762,7 @@
   function stockDetail(a) {
     const kids = [];
     if (a.z == null) {
-      kids.push(h('p', { text: 'Building price history: ' + a.days + ' of ' + Core.MIN_DAYS + ' days so far.' }));
+      kids.push(h('p', { text: (a.text && /retrying|incomplete/i.test(a.text) ? a.text : 'Building price history: ' + a.days + ' of ' + Core.MIN_DAYS + ' days so far.') }));
     } else {
       const rows = Core.HORIZONS.map(function (hz) {
         const f = a.forecasts[hz];
@@ -2137,6 +2779,11 @@
       ]));
       const off = a.mean > 0 ? (a.price - a.mean) / a.mean : 0;
       kids.push(h('p', { text: '30-day average ' + Core.fmtPrice(a.mean) + Core.DOT + 'price is ' + Core.fmtPct(Math.abs(off), 1) + (off >= 0 ? ' above' : ' below') }));
+      if (a.z != null) kids.push(h('p', { class: 'muted', text: 'Detail: z ' + (a.z >= 0 ? '+' : '') + a.z.toFixed(2) + (a.level ? Core.DOT + a.level : '') }));
+      if (sellTargetLine(a)) kids.push(h('p', { text: sellTargetLine(a) }));
+      if (a.apr != null) kids.push(h('p', { text: 'Block yield ' + Core.fmtPct(a.apr, 1) + ' a year' }));
+      if (a.fallingKnife) kids.push(h('p', { class: 'flag warn', text: 'Down over 1y · Falling knife' }));
+      if (a.rotation) kids.push(h('p', { class: 'flag', text: a.rotation }));
       const rec = trackRecordFor(a.id);
       kids.push(h('p', { class: 'muted', text: rec.n > 0
         ? 'Track record: at your sell level, this stock was lower 7 days later ' + rec.hits + ' of ' + rec.n + ' times (' + Core.fmtPct(rec.hits / rec.n) + '). Small samples swing a lot; the odds above use every stock over four years.'
@@ -2158,8 +2805,29 @@
       out.push(h('div', { class: 'notice', text: getApiKey() ? 'Loading prices...' : 'Add your Torn API key in Settings to load prices.' }));
       return out;
     }
-    out.push(h('p', { class: 'summary', text: 'Furthest above its 30-day average first. A dot marks stocks you hold.' }));
-    state.all.forEach(function (a) {
+    const sort = h('select', { name: 'sort' }, [
+      h('option', { value: 'buys', text: 'Best buys first' }),
+      h('option', { value: 'sells', text: 'Best sells first' }),
+      h('option', { value: 'apr', text: 'Highest block yield' }),
+      h('option', { value: 'az', text: 'A-Z' }),
+    ]);
+    sort.value = state.sortAll || 'buys';
+    sort.addEventListener('change', function () { state.sortAll = sort.value; bodySig = ''; renderPanel(true); });
+    out.push(h('div', { class: 'field' }, [h('span', { text: 'Sort' }), sort]));
+    out.push(h('p', { class: 'summary', text: 'A dot marks stocks you hold. Open a row for the detailed odds.' }));
+    const rows = state.all.slice().sort(function (a, b) {
+      if (state.sortAll === 'az') return String(a.acronym).localeCompare(String(b.acronym));
+      if (state.sortAll === 'apr') return (b.apr || -1) - (a.apr || -1) || String(a.acronym).localeCompare(String(b.acronym));
+      if (state.sortAll === 'sells') {
+        const za = a.z == null ? -Infinity : a.z;
+        const zb = b.z == null ? -Infinity : b.z;
+        return zb - za || String(a.acronym).localeCompare(String(b.acronym));
+      }
+      const na = a.net14 == null ? -Infinity : a.net14;
+      const nb = b.net14 == null ? -Infinity : b.net14;
+      return nb - na || String(a.acronym).localeCompare(String(b.acronym));
+    });
+    rows.forEach(function (a) {
       const f = a.forecasts && a.forecasts[7];
       const odds = f ? (f.pDown >= 0.5 ? Core.fmtPct(f.pDown) + ' lower 7d' : Core.fmtPct(1 - f.pDown) + ' higher 7d') : 'loading';
       const d = h('details', { class: 'stock', 'data-stock': a.id, open: !!openIds[a.id] }, [
@@ -2203,6 +2871,14 @@
     const badges = h('input', { type: 'checkbox', name: 'badges' });
     badges.checked = state.settings.rowBadges;
     badges.addEventListener('change', function () { applySettings({ rowBadges: badges.checked }); });
+    const profit = h('select', { name: 'profit' }, [
+      h('option', { value: '0.03', text: 'Take profit at +3%' }),
+      h('option', { value: '0.05', text: 'Take profit at +5%' }),
+      h('option', { value: '0.08', text: 'Take profit at +8%' }),
+      h('option', { value: '0.10', text: 'Take profit at +10%' }),
+    ]);
+    profit.value = String(state.settings.profitTarget);
+    profit.addEventListener('change', function () { applySettings({ profitTarget: Number(profit.value) }); });
 
     const save = function () {
       keyErr.textContent = '';
@@ -2238,8 +2914,14 @@
         sens,
         h('p', { class: 'help', text: 'How far above its 30-day average a price must run before Marlin says SELL.' }),
       ]),
+      h('div', { class: 'field' }, [
+        h('span', { text: 'When to take profit' }),
+        profit,
+        h('p', { class: 'help', text: 'If a holding is up by this much after the sell fee, and the price is not well below its average, Marlin says Take Profit.' }),
+      ]),
       h('label', { class: 'row' }, [protect, h('span', { text: 'Protect benefit blocks: never suggest selling shares a block needs.' })]),
       h('label', { class: 'row' }, [badges, h('span', { text: 'Show a badge above each stock on the stock market page.' })]),
+      h('p', { class: 'help', text: 'Price feed: ' + (feedLabel() || 'waiting') + '. Public prices can come from Orca. Your holdings and cash stay on this device and are never sent to Orca.' }),
       h('h3', { text: 'How it works' }),
       h('p', { class: 'help', text: 'Torn stocks tend to drift back toward their 30-day average. Marlin measures how far each price sits above or below that average and turns it into odds, fitted on about four years of daily prices for every stock.' }),
       h('p', { class: 'help', text: 'It only advises. It never clicks, types or trades on the stock market; you place every trade yourself.' }),
@@ -2253,18 +2935,28 @@
     const common = keySource() + '|' + state.keyNote + '|' + state.storageNote + '|' + state.freshSig + '|';
     if (t === 'settings') return 'settings|' + common;
     if (t === 'all') {
-      return 'all|' + common + state.histRev + '|' + state.settings.sensitivity + '|' + state.all.map(function (a) {
+      return 'all|' + common + state.histRev + '|' + state.settings.sensitivity + '|' + state.sortAll + '|' + state.all.map(function (a) {
         return a.id + ':' + a.price + ':' + (a.z == null ? 'x' + a.days : a.z.toFixed(2)) + ':' + a.held + ':' + a.verdict;
       }).join(',');
     }
+    if (t === 'buy') {
+      return 'buy|' + common + state.settings.budget + '|' + state.cash + '|' + state.buys.map(function (b) {
+        return b.id + ':' + b.price + ':' + (b.net14 == null ? 'x' : b.net14.toFixed(4));
+      }).join(',') + '|' + state.alloc.map(function (r) { return r.id + ':' + r.shares; }).join(',');
+    }
     return 'sell|' + common + state.userErr + '|' + state.tornAt + '|' + state.userAt + '|' + state.held.map(function (a) {
-      return a.id + ':' + a.text + ':' + a.shares + ':' + Math.round(a.profit || 0) + ':' + Math.round(a.value);
+      return a.id + ':' + a.text + ':' + a.shares + ':' + Math.round(a.profit || 0) + ':' + Math.round(a.value) + ':' + (a.rotation || '');
     }).join(',');
   }
 
   function renderPanel(force) {
     if (!panelEl || !state.ui.open) return;
     statusEl.textContent = statusText();
+    const feedEl = panelEl.querySelector('.feed');
+    if (feedEl) {
+      feedEl.textContent = feedLabel();
+      feedEl.setAttribute('data-feed', state.feed || '');
+    }
     Array.prototype.forEach.call(panelEl.querySelectorAll('nav button'), function (b) {
       b.setAttribute('aria-selected', b.getAttribute('data-tab') === state.ui.tab ? 'true' : 'false');
     });
@@ -2275,7 +2967,7 @@
     bodySig = sig;
     const scroll = bodyTab === state.ui.tab ? bodyEl.scrollTop : 0;
     bodyTab = state.ui.tab;
-    const kids = state.ui.tab === 'settings' ? renderSettings() : (state.ui.tab === 'all' ? renderAll() : renderSell());
+    const kids = state.ui.tab === 'settings' ? renderSettings() : (state.ui.tab === 'all' ? renderAll() : (state.ui.tab === 'buy' ? renderBuy() : renderSell()));
     while (bodyEl.firstChild) bodyEl.removeChild(bodyEl.firstChild);
     kids.forEach(function (k) { if (k) bodyEl.appendChild(k); });
     bodyEl.scrollTop = scroll;
@@ -2302,8 +2994,8 @@
     strip.setAttribute('data-level', a.level);
     while (strip.firstChild) strip.removeChild(strip.firstChild);
     const text = String(a.text || '');
-    const m = /^(SELL [\d,]+|WATCH|WAIT|HOLD)(.*)$/.exec(text);
-    strip.appendChild(h('span', { class: 'marlin-lv', 'data-level': a.level, text: levelLabel(a, false) }));
+    const m = /^(SELL SIGNAL|TAKE PROFIT|SELL [\d,]+|BUY|WATCH|WAIT|HOLD)(.*)$/.exec(text);
+    strip.appendChild(h('span', { class: 'marlin-lv', 'data-level': a.level, 'data-action': Core.plainAction(a), text: levelLabel(a, false) }));
     strip.appendChild(h('span', { class: 'marlin-tx' }, m ? [h('b', { text: m[1] }), m[2]] : [text]));
   }
 
@@ -2353,14 +3045,18 @@
 
   function render() {
     if (countEl) {
-      countEl.textContent = String(state.sellCount);
-      if (state.sellCount > 0) countEl.removeAttribute('data-zero'); else countEl.setAttribute('data-zero', '');
+      const n = state.sellCount + state.buyCount;
+      countEl.textContent = state.sellCount || state.buyCount ? (state.sellCount + 'S / ' + state.buyCount + 'B') : '0';
+      if (n > 0) countEl.removeAttribute('data-zero'); else countEl.setAttribute('data-zero', '');
     }
+    const launch = launcherEl && launcherEl.querySelector('.launch-label');
+    if (launch) launch.textContent = (state.sellCount || state.buyCount) ? ('Marlin · ' + state.sellCount + 'S / ' + state.buyCount + 'B') : 'Marlin';
     renderPanel(false);
     syncRows();
   }
 
   function start() {
+    if (!onStocksPage()) return;
     loadCache();
     if (!state.histLoadedAt) loadHist();
     recompute();
@@ -2378,6 +3074,7 @@
         GM_registerMenuCommand('Set Torn API Key', function () { openPanel('settings'); });
       }
     } catch (e2) { /* Torn PDA may omit menu commands */ }
+    refreshOrca();
     tick();
   }
 

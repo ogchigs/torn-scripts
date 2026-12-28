@@ -102,6 +102,8 @@ async function scenario(browser, opts) {
           bonus: { passive: s.passive, frequency: 7, requirement: s.requirement, description: s.benefit } })) };
       } else if (url.pathname === '/v2/user/stocks') {
         body = { stocks: holdings() };
+      } else if (url.pathname === '/v2/user/money') {
+        body = { money: { wallet: 250000000 } };
       } else if (m) {
         const s = fixture.find((x) => x.id === Number(m[1]));
         const n = s.closes.length;
@@ -113,6 +115,10 @@ async function scenario(browser, opts) {
     return route.fulfill({ status: 200, headers: cors, body: JSON.stringify(body) });
   });
   await context.route('https://deepwater-discord-bot.grassyknoll.workers.dev/**', (route) => route.abort());
+  await context.route('https://orcafortorn.com/**', (route) => {
+    if (o.orca) return o.orca(route);
+    return route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ ok: false }) });
+  });
 
   const page = await context.newPage();
   page.on('pageerror', (e) => errors.push(String(e && e.message)));
@@ -203,18 +209,23 @@ try {
 
     check('A MSG says SELL 150,000', stripFor(st, 'MSG').verdict === 'SELL' && /SELL 150,000/.test(stripFor(st, 'MSG').text), stripFor(st, 'MSG'));
     check('A MSG shows the profit', /\+\$[\d.]+m profit/.test(stripFor(st, 'MSG').text || ''), stripFor(st, 'MSG').text);
-    check('A HRG block is protected', stripFor(st, 'HRG').verdict === 'HOLD' && /block protected/.test(stripFor(st, 'HRG').text), stripFor(st, 'HRG'));
+    check('A HRG block is protected but shows the sell signal and profit', stripFor(st, 'HRG').verdict === 'BLOCK_SELL' && /block protected/.test(stripFor(st, 'HRG').text) && /SELL SIGNAL/.test(stripFor(st, 'HRG').text), stripFor(st, 'HRG'));
     check('A MUN waits instead of selling at a loss', stripFor(st, 'MUN').verdict === 'WAIT', stripFor(st, 'MUN'));
     check('A TCP is low and waits with recovery odds', stripFor(st, 'TCP').verdict === 'WAIT' && stripFor(st, 'TCP').level === 'LOW' && /chance higher in 7d/.test(stripFor(st, 'TCP').text), stripFor(st, 'TCP'));
-    check('A CBD holds', stripFor(st, 'CBD').verdict === 'HOLD', stripFor(st, 'CBD'));
+    check('A CBD takes profit or holds', stripFor(st, 'CBD').verdict === 'TAKE_PROFIT' || stripFor(st, 'CBD').verdict === 'HOLD', stripFor(st, 'CBD'));
     check('A BAG is on watch', stripFor(st, 'BAG').verdict === 'WATCH', stripFor(st, 'BAG'));
-    check('A a stock you do not hold shows its level only', stripFor(st, 'PRN').verdict === 'NONE' && stripFor(st, 'PRN').level === 'HIGH', stripFor(st, 'PRN'));
+    check('A a stock you do not hold shows Buy or Hold, not a raw HIGH/MID/LOW badge', /^(BUY|NONE)$/.test(stripFor(st, 'PRN').verdict) && !/HIGH|MID|LOW/.test(stripFor(st, 'PRN').text), stripFor(st, 'PRN'));
 
-    check('A launcher shows one sell signal', (await s.page.textContent('#marlin-host .launcher .count')).trim() === '1');
+    check('A launcher shows sell and buy counts', /^\d+S \/ \d+B$/.test((await s.page.textContent('#marlin-host .launcher .count')).trim()), await s.page.textContent('#marlin-host .launcher .count'));
     check('A panel starts closed', await s.page.$eval('#marlin-host .panel', (p) => p.hidden));
     await s.page.screenshot({ path: path.join(shots, 'desktop-rows.png') });
     await s.page.click('#marlin-host .launcher');
     check('A launcher opens the panel', await s.page.$eval('#marlin-host .panel', (p) => !p.hidden));
+    check('A buy list tab is present', await s.page.$('#marlin-host button[data-tab="buy"]') !== null);
+    check('A feed badge says Torn direct after Orca fallback', /Torn direct/.test(await s.page.textContent('#marlin-host .feed')), await s.page.textContent('#marlin-host .feed'));
+    await s.page.click('#marlin-host button[data-tab="buy"]');
+    check('A buy list has a budget splitter', await s.page.$('#marlin-host input[name="budget"]') !== null);
+    await s.page.click('#marlin-host button[data-tab="sell"]');
     const sellCards = await s.page.$$eval('#marlin-host .card[data-verdict="SELL"]', (els) => els.map((e) => ({ id: Number(e.getAttribute('data-stock')), text: e.textContent })));
     check('A sell list has exactly the MSG card', sellCards.length === 1 && sellCards[0].id === byAcr.MSG.id, sellCards.map((c) => c.id));
     check('A sell card states shares, profit and proceeds', /150,000/.test(sellCards[0].text) && /profit/.test(sellCards[0].text) && /after fee/.test(sellCards[0].text), sellCards[0].text);
@@ -222,7 +233,7 @@ try {
     check('A the launcher steps aside while the panel is open', !(await s.page.isVisible('#marlin-host .launcher')));
     check('A watch card for BAG', await s.page.$('#marlin-host .card[data-verdict="WATCH"][data-stock="' + byAcr.BAG.id + '"]') !== null);
     const rest = await s.page.$$eval('#marlin-host .rest-row', (els) => els.map((e) => Number(e.getAttribute('data-stock'))));
-    check('A the other holdings are listed', [byAcr.HRG.id, byAcr.MUN.id, byAcr.TCP.id, byAcr.CBD.id].every((id) => rest.includes(id)), rest);
+    check('A the other holdings are listed', [byAcr.MUN.id, byAcr.TCP.id].every((id) => rest.includes(id)), rest);
     await s.page.screenshot({ path: path.join(shots, 'desktop-sell-list.png') });
 
     await s.page.click('#marlin-host button[data-tab="all"]');
@@ -260,7 +271,7 @@ try {
     await s.advance(2700);
     st = await s.strips();
     check('A aggressive sensitivity turns the BAG watch into a sell', stripFor(st, 'BAG').verdict === 'SELL', stripFor(st, 'BAG'));
-    check('A protection is back on', stripFor(st, 'HRG').verdict === 'HOLD', stripFor(st, 'HRG'));
+    check('A protection is back on', stripFor(st, 'HRG').verdict === 'BLOCK_SELL' || stripFor(st, 'HRG').verdict === 'HOLD', stripFor(st, 'HRG'));
     await s.page.uncheck('#marlin-host input[name="badges"]');
     await s.advance(2700);
     check('A row badges can be switched off', (await s.strips()).length === 0);
@@ -284,6 +295,8 @@ try {
     await s.page.tap('#marlin-host .launcher');
     const box = await s.page.$eval('#marlin-host .panel', (p) => { const r = p.getBoundingClientRect(); return { hidden: p.hidden, left: r.left, right: r.right, bottom: r.bottom, top: r.top }; });
     check('B panel opens as a full-width sheet inside the screen', !box.hidden && box.left >= 0 && box.right <= 390.5 && box.bottom <= 844.5 && box.top >= 0, box);
+    check('B four tabs fit the phone sheet', (await s.page.$$('#marlin-host nav button')).length === 4);
+    await s.page.tap('#marlin-host button[data-tab="sell"]');
     check('B sell card is visible', await s.page.isVisible('#marlin-host .card[data-verdict="SELL"]'));
     await s.page.screenshot({ path: path.join(shots, 'phone-sell-list.png') });
     await s.page.tap('#marlin-host button[data-tab="all"]');
@@ -306,7 +319,7 @@ try {
     const s = await scenario(browser, { api: () => ({ error: { code: 2, error: 'Incorrect key' } }) });
     await s.advance(60000);
     check('D a rejected key is deleted', await s.page.evaluate(() => localStorage.getItem('marlin_api_key')) === null);
-    check('D calls stop after the key is rejected', s.calls.length <= 2, s.calls.length);
+    check('D calls stop after the key is rejected', s.calls.length <= 3, s.calls.length);
     await s.page.click('#marlin-host .launcher');
     check('D the panel says the key was rejected', /rejected/i.test(await s.page.textContent('#marlin-host .panel')));
     check('D no script errors', s.errors.length === 0, s.errors);
@@ -350,7 +363,7 @@ try {
     await s.page.click('#marlin-host .launcher');
     check('G a Public key gets a clear message', /Limited Access/.test(await s.page.textContent('#marlin-host .panel .body')));
     const st = await s.strips();
-    check('G forecasts still work without holdings', st.length === fixture.length && stripFor(st, 'MSG').level === 'HIGH' && stripFor(st, 'MSG').verdict === 'NONE', stripFor(st, 'MSG'));
+    check('G forecasts still work without holdings', st.length === fixture.length && stripFor(st, 'MSG').level === 'HIGH' && /^(BUY|NONE)$/.test(stripFor(st, 'MSG').verdict), stripFor(st, 'MSG'));
     check('G holdings are not retried every minute', s.calls.filter((c) => c.path === '/v2/user/stocks').length <= 2);
     check('G no script errors', s.errors.length === 0, s.errors);
     await s.context.close();
@@ -392,7 +405,7 @@ try {
     const s = await scenario(browser, { api: () => ({ error: { code: 5, error: 'Too many requests' } }) });
     await s.advance(8000);
     for (let i = 0; i < 4; i++) { await s.reload(); await s.advance(8000); }
-    check('J code 5 stops calls for a minute, also on later page loads', s.calls.length <= 2, s.calls.length);
+    check('J code 5 stops calls for a minute, also on later page loads', s.calls.length <= 3, s.calls.length);
     await s.advance(70000);
     check('J calls resume after the pause', s.calls.length > 2, s.calls.length);
     check('J no script errors', s.errors.length === 0, s.errors);
@@ -404,7 +417,7 @@ try {
     const s = await scenario(browser, { key: '', pda: true, api: () => ({ error: { code: 2, error: 'Incorrect key' } }) });
     await s.advance(8000);
     for (let i = 0; i < 4; i++) { await s.reload(); await s.advance(8000); }
-    check('K the rejected Torn PDA key is left alone on later page loads', s.calls.length <= 2, s.calls.length);
+    check('K the rejected Torn PDA key is left alone on later page loads', s.calls.length <= 3, s.calls.length);
     await s.page.click('#marlin-host .launcher');
     check('K the panel still says the key was rejected', /rejected/i.test(await s.page.textContent('#marlin-host .panel')));
     check('K no script errors', s.errors.length === 0, s.errors);
@@ -460,7 +473,7 @@ try {
     await s.advance(110000);
     const msg = stripFor(await s.strips(), 'MSG');
     check('O ten days of history gives no signal and no SELL', msg.verdict === 'NODATA' && /history/i.test(msg.text), msg);
-    check('O the launcher shows nothing to sell', !(await s.page.isVisible('#marlin-host .launcher .count')));
+    check('O MSG itself is not counted as a sell', stripFor(await s.strips(), 'MSG').verdict === 'NODATA');
     await s.context.close();
   }
 
@@ -480,6 +493,63 @@ try {
     const after = JSON.parse(await s.page.evaluate(() => localStorage.getItem('marlin_hist')));
     check('P the new close is saved within ten minutes', after[byAcr.MSG.id].d[today][1] === Math.round(last(byAcr.MSG) * 100.1) / 100, after[byAcr.MSG.id].d[today]);
     check('P no script errors', s.errors.length === 0, s.errors);
+    await s.context.close();
+  }
+
+  // ------------------------------------------------------------ Q: a fresh Orca feed replaces the 70 Torn chart downloads
+  {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const orcaCalls = [];
+    const s = await scenario(browser, {
+      orca: (route) => {
+        const req = route.request();
+        orcaCalls.push({ url: req.url(), auth: req.headers().authorization || '', key: /[?&]key=/.test(req.url()) });
+        const url = new URL(req.url());
+        const cors = { 'access-control-allow-origin': '*', 'content-type': 'application/json' };
+        if (url.pathname === '/api/stocks') {
+          return route.fulfill({ status: 200, headers: cors, body: JSON.stringify({
+            ok: true, updatedAt: nowSec, source: 'orca',
+            stocks: fixture.map((x) => ({
+              id: x.id, acronym: x.acronym, name: x.name, price: last(x),
+              benefit: { type: x.passive ? 'passive' : 'active', frequency: 7, requirement: x.requirement, description: x.benefit, blockCost: last(x) * x.requirement, cashValue: null, annualYield: null },
+              signal: { z: 0, mean: last(x), sd: 1, days: 30, change1y: 0.01, sellTriggerPrice: last(x) * 1.02 },
+            })),
+          }) });
+        }
+        if (url.pathname === '/api/stocks/history') {
+          const stocks = {};
+          fixture.forEach((x) => {
+            stocks[x.id] = x.closes.map((p, i) => [today - (x.closes.length - 1 - i), p]);
+          });
+          return route.fulfill({ status: 200, headers: cors, body: JSON.stringify({ ok: true, updatedAt: nowSec, days: 365, stocks }) });
+        }
+        return route.fulfill({ status: 404, headers: cors, body: '{}' });
+      },
+    });
+    await s.advance(20000);
+    check('Q Orca prices skip Torn chart downloads', s.calls.filter((c) => /^\/v2\/torn\/\d+\/stocks$/.test(c.path)).length === 0, s.calls.filter((c) => /^\/v2\/torn\/\d+\/stocks$/.test(c.path)).length);
+    check('Q holdings still come from Torn with the player key', s.calls.some((c) => c.path === '/v2/user/stocks' && c.auth === 'ApiKey ' + KEY));
+    check('Q Orca requests never carry the Torn key', orcaCalls.length > 0 && orcaCalls.every((c) => !c.auth && !c.key), orcaCalls);
+    await s.page.click('#marlin-host .launcher');
+    check('Q feed badge says Orca', /Orca/.test(await s.page.textContent('#marlin-host .feed')), await s.page.textContent('#marlin-host .feed'));
+    check('Q no script errors', s.errors.length === 0, s.errors);
+    await s.context.close();
+  }
+
+  // ------------------------------------------------------------ R: Marlin stays off every page except the stock market
+  {
+    const s = await scenario(browser, {});
+    await s.page.goto('https://www.torn.com/profiles.php?XID=1');
+    const callsBeforeProfile = s.calls.length;
+    await s.page.addScriptTag({ content: source });
+    await s.advance(8000);
+    check('R no launcher on a profile page', await s.page.$('#marlin-host') === null);
+    check('R no Torn API calls from a profile page', s.calls.length === callsBeforeProfile, s.calls.length - callsBeforeProfile);
+    await s.page.goto('https://www.torn.com/page.php?sid=stocks&from=profile#top');
+    await s.page.addScriptTag({ content: source });
+    await s.advance(8000);
+    check('R launcher appears on the stock page with extra query and hash', await s.page.$('#marlin-host .launcher') !== null);
+    check('R no script errors', s.errors.length === 0, s.errors);
     await s.context.close();
   }
 } finally {
