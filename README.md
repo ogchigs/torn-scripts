@@ -62,7 +62,7 @@ node --test tests/mug-desk.test.mjs
 
 ## Marlin - Torn Stock Desk
 
-`marlin.user.js` is a sell advisor for the Torn stock market, for Torn PDA and desktop Tampermonkey / Violentmonkey. Version 1.0.0 only advises: it never clicks, fills in a box or trades. It reads prices and your holdings from the Torn API and nothing from the page except which stock each row belongs to.
+`marlin.user.js` is a sell advisor for the Torn stock market, for Torn PDA and desktop Tampermonkey / Violentmonkey. Version 1.0.0 only advises: it never clicks, types or trades on the stock market. (The shared Report a bug flow can prefill your own bug report in Torn Mail after you tap Open Torn Mail.) It reads prices and your holdings from the Torn API and nothing from the page except which stock each row belongs to.
 
 - A badge above every row on the stock market page: where the price stands against its 30-day average (HIGH / MID / LOW) and what to do (`SELL 150,000`, `WATCH`, `HOLD`, `WAIT`)
 - A **Marlin** button on every Torn page with a count of stocks to sell. It opens a panel with:
@@ -71,6 +71,7 @@ node --test tests/mug-desk.test.mjs
   - **Settings**: API key, when to say SELL (aggressive / balanced / patient), benefit block protection, row badges
 - Benefit blocks are protected by default: shares a block needs are never offered for sale
 - A sale that would lose money is never suggested; Marlin says WAIT and shows the odds of recovery
+- Advice is paused, not left on screen, when the data behind it is old: prices over 5 minutes or holdings over 15 minutes
 
 How it predicts: Torn stocks drift back toward their 30-day average. Marlin measures how far each price sits above or below that average and turns it into odds, using a model fitted on about four years of daily prices for every stock and checked on the half of that history it was not fitted on. The edge is real but small: a balanced SELL signal was followed by a lower price 7 days later about 60% of the time, and selling on it beat selling on a random day by roughly a third of a percent. It needs 20 days of price history per stock; a new install loads that from the API within a few minutes and shows "Building price history" until then.
 

@@ -303,6 +303,93 @@ test('advise still gives a sell signal when purchase records are missing', () =>
   assert.match(a.text, /profit unknown/);
 });
 
+// ---- freshness: old data is never shown as live advice ----
+const sellAdvice = () => ({ id: 1, acronym: 'MSG', verdict: 'SELL', level: 'HIGH', held: 1150000, shares: 150000, profit: 4400000, proceeds: 9000000, lots: [{ shares: 150000, price: 100, profit: 4400000 }], text: 'SELL 150,000' });
+
+test('applyFreshness leaves fresh advice alone', () => {
+  const a = Core.applyFreshness(sellAdvice(), 60 * 1000, 2 * 60 * 1000);
+  assert.equal(a.verdict, 'SELL');
+  assert.equal(a.text, 'SELL 150,000');
+  assert.equal(a.stale, '');
+});
+
+test('applyFreshness pauses every verdict when prices are old', () => {
+  const a = Core.applyFreshness(sellAdvice(), 9 * 3600 * 1000, 60 * 1000);
+  assert.equal(a.verdict, 'STALE');
+  assert.equal(a.level, 'NA');
+  assert.equal(a.stale, 'prices');
+  assert.equal(a.shares, 0);
+  assert.equal(a.profit, 0);
+  assert.match(a.text, /Prices are 9 h old/);
+  const unheld = Core.applyFreshness({ verdict: 'NONE', level: 'LOW', held: 0, text: '70% chance higher in 7d' }, Core.PRICE_STALE_MS + 1, 0);
+  assert.equal(unheld.verdict, 'STALE');
+});
+
+test('applyFreshness pauses SELL and WATCH when holdings are old but prices are fresh', () => {
+  const a = Core.applyFreshness(sellAdvice(), 1000, Core.HOLD_STALE_MS + 1);
+  assert.equal(a.verdict, 'STALE');
+  assert.equal(a.stale, 'holdings');
+  assert.equal(a.level, 'HIGH');
+  assert.match(a.text, /Holdings are 15 min old/);
+  const hold = Core.applyFreshness({ verdict: 'HOLD', level: 'MID', held: 10, text: 'HOLD' }, 1000, Core.HOLD_STALE_MS + 1);
+  assert.equal(hold.verdict, 'HOLD');
+  const unheld = Core.applyFreshness({ verdict: 'NONE', level: 'HIGH', held: 0, text: 'x' }, 1000, Infinity);
+  assert.equal(unheld.verdict, 'NONE');
+});
+
+test('applyFreshness treats a missing timestamp as old', () => {
+  assert.equal(Core.applyFreshness(sellAdvice(), Infinity, 0).verdict, 'STALE');
+  assert.equal(Core.applyFreshness(sellAdvice(), NaN, 0).verdict, 'STALE');
+});
+
+test('ageText reads as minutes, hours or days', () => {
+  assert.equal(Core.ageText(7 * 60 * 1000), '7 min');
+  assert.equal(Core.ageText(9 * 3600 * 1000 + 5), '9 h');
+  assert.equal(Core.ageText(3 * 86400 * 1000), '3 days');
+  assert.equal(Core.ageText(20 * 1000), '1 min');
+});
+
+test('rankAdvice keeps paused advice out of the SELL group', () => {
+  const ranked = Core.rankAdvice([{ verdict: 'STALE', value: 9e9, profit: 0 }, { verdict: 'SELL', value: 1, profit: 5 }]);
+  assert.deepEqual(ranked.map((a) => a.verdict), ['SELL', 'STALE']);
+});
+
+// ---- history housekeeping ----
+test('closeChanged is true only when a day has no close or a different price', () => {
+  const store = { 100: [100 * DAY + 50, 12.5] };
+  assert.equal(Core.closeChanged(store, 100 * DAY + 900, 12.5), false);
+  assert.equal(Core.closeChanged(store, 100 * DAY + 900, 12.6), true);
+  assert.equal(Core.closeChanged(store, 101 * DAY + 5, 12.5), true);
+  assert.equal(Core.closeChanged(null, 101 * DAY + 5, 12.5), true);
+  assert.equal(Core.closeChanged(store, 100 * DAY + 900, 0), false);
+});
+
+test('mergeHist keeps what either tab fetched, the later point of a day winning', () => {
+  const a = { 1: { d: { 100: [100 * DAY + 10, 5], 101: [101 * DAY + 10, 6] }, year: 50, month: 70 }, 2: { d: { 100: [100 * DAY, 9] } } };
+  const b = { 1: { d: { 101: [101 * DAY + 99, 7], 102: [102 * DAY, 8] }, year: 60, retryAt: 5 }, 3: { d: { 100: [100 * DAY, 4] }, year: 1 } };
+  const m = Core.mergeHist(a, b);
+  assert.deepEqual(Object.keys(m).sort(), ['1', '2', '3']);
+  assert.deepEqual(m[1].d, { 100: [100 * DAY + 10, 5], 101: [101 * DAY + 99, 7], 102: [102 * DAY, 8] });
+  assert.equal(m[1].year, 60);
+  assert.equal(m[1].month, 70);
+  assert.equal(m[1].retryAt, 5);
+  assert.deepEqual(m[3].d, { 100: [100 * DAY, 4] });
+  assert.deepEqual(Core.mergeHist(null, a)[2].d, a[2].d);
+  assert.deepEqual(Core.mergeHist('junk', undefined), {});
+  assert.deepEqual(a[1].d[101], [101 * DAY + 10, 6], 'inputs are not modified');
+});
+
+test('trimHist keeps the newest days of every stock and its fetch stamps', () => {
+  const d = {};
+  for (let day = 1; day <= 100; day++) d[day] = [day * DAY, day];
+  const t = Core.trimHist({ 7: { d, year: 11, month: 12 }, 8: { d: { 5: [5 * DAY, 1] } } }, 60);
+  assert.equal(Object.keys(t[7].d).length, 60);
+  assert.ok(t[7].d[100] && t[7].d[41] && !t[7].d[40]);
+  assert.equal(t[7].year, 11);
+  assert.equal(t[7].month, 12);
+  assert.deepEqual(t[8].d, { 5: [5 * DAY, 1] });
+});
+
 test('rankAdvice puts SELL first by profit, then WATCH, then the rest', () => {
   const list = [
     { verdict: 'HOLD', profit: 0, value: 9e9, id: 1 },
@@ -526,7 +613,7 @@ test('every URL in the source is the Torn API, the bug-report endpoint, the upda
   for (const u of urls) assert.ok(allowed.some((re) => re.test(u)), 'unexpected URL in source: ' + u);
 });
 
-test('the script never clicks, submits or types for the player', () => {
+test('the source has no click, submit or synthetic-event calls (the browser harness checks the page is left untouched)', () => {
   assert.doesNotMatch(source, /\.click\(\)/);
   assert.doesNotMatch(source, /\.submit\(\)/);
   assert.doesNotMatch(source, /dispatchEvent\(/);
@@ -538,7 +625,7 @@ test('API calls are GET, tagged, visibility-gated and work under Torn PDA', () =
   assert.match(source, /###PDA-APIKEY###/);
   assert.match(source, /PDA_httpGet/);
   assert.doesNotMatch(source, /PDA_httpPost/);
-  for (const k of ['marlin_api_key', 'marlin_settings', 'marlin_hist', 'marlin_cache', 'marlin_ui', 'marlin_bug_report']) {
+  for (const k of ['marlin_api_key', 'marlin_settings', 'marlin_hist', 'marlin_cache', 'marlin_net', 'marlin_ui', 'marlin_bug_report']) {
     assert.ok(source.includes("'" + k + "'"), 'missing storage key ' + k);
   }
 });

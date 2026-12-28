@@ -7,7 +7,9 @@ Approved by OGChigs on 2026-12-27 ("Build as designed").
 Stop selling Torn stocks on gut feel. Marlin reads the player's holdings and
 price history, forecasts where each stock is heading, and says what to sell,
 how many shares, and for how much profit. It advises only. It never clicks,
-fills inputs, or trades.
+types or trades on the stock market. (The shared Report a bug flow, kept as
+in every other script here, prefills the player's own report in Torn Mail
+after they tap Open Torn Mail.)
 
 ## Goals
 
@@ -61,8 +63,11 @@ plays out over days, not minutes.
 
 ## Data and limits
 
-- `GET /v2/torn/stocks` (Public) once a minute, `GET /v2/user/stocks` (Limited) every 5 minutes or every minute on the stock page, `GET /v2/torn/{id}/stocks?cat=year|month` to fill daily history.
+- `GET /v2/torn/stocks` (Public) once a minute, `GET /v2/user/stocks` (Limited) every 5 minutes or every 30 seconds on the stock page, `GET /v2/torn/{id}/stocks?cat=year|month` to fill daily history.
 - Only while the tab is visible. Self-imposed cap of 30 calls a minute. Stops on invalid-key errors.
+- Pauses, retry times, the rejected Torn PDA key and the recent-call list are stored (`marlin_net`) so the cap and back-off hold across tabs and page loads. (Added after review.)
+- Advice is paused when prices are over 5 minutes old or holdings over 15 minutes old. (Added after review.)
+- If the device cannot store the full history, 60 days per stock are kept instead and the panel says so. (Added after review.)
 - Daily closes are stored on the device (about 400 days per stock) and kept current from the minute polls, so history is refetched only to fill gaps.
 
 ## How it is built (my calls)

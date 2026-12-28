@@ -20,7 +20,8 @@
 // @connect      deepwater-discord-bot.grassyknoll.workers.dev
 // ==/UserScript==
 //
-// Marlin is display and analysis only. It never clicks, fills in an input, or trades for you.
+// Marlin is display and analysis only. It never clicks, types or trades on the stock market.
+// The one thing it ever fills in is your own bug report, in Torn Mail, after you tap Open Torn Mail.
 //
 // Compliance notes (Torn Scripting Abuse rule + API ToS):
 //   * Data comes only from the official API (api.torn.com). No requests to the Torn website.
@@ -46,6 +47,9 @@
     const WINDOW = 30;            // days in the "normal range" window
     const MIN_DAYS = 20;          // daily closes needed inside the window for a signal
     const HIST_KEEP_DAYS = 400;   // daily closes kept per stock
+    const HIST_FALLBACK_DAYS = 60;  // kept instead when the device cannot store the full history
+    const PRICE_STALE_MS = 5 * 60 * 1000;   // prices refresh every minute; older than this pauses advice
+    const HOLD_STALE_MS = 15 * 60 * 1000;   // holdings refresh every 5 minutes at most
     const SELL_FEE = 0.001;       // Torn takes 0.1% of a sale
     const SENSITIVITY = { aggressive: 1, balanced: 1.5, patient: 2 };
     const WATCH_MARGIN = 0.5;     // WATCH starts this far under the sell threshold
@@ -366,6 +370,86 @@
         if (oa < 2) return (num(b.profit) || 0) - (num(a.profit) || 0);
         return (num(b.value) || 0) - (num(a.value) || 0);
       });
+    }
+
+    // ---- freshness: advice is only as good as the data behind it ----
+    function ageText(ms) {
+      const min = Math.max(1, Math.round(num(ms) / 60000));
+      if (min < 60) return min + ' min';
+      const hours = Math.floor(min / 60);
+      if (hours < 48) return hours + ' h';
+      return Math.floor(hours / 24) + ' days';
+    }
+
+    // Old prices pause every verdict; old holdings pause SELL and WATCH. A missing age counts as old.
+    function applyFreshness(advice, priceAgeMs, holdingsAgeMs) {
+      const a = advice || {};
+      const priceAge = Number.isFinite(priceAgeMs) ? priceAgeMs : Infinity;
+      const holdAge = Number.isFinite(holdingsAgeMs) ? holdingsAgeMs : Infinity;
+      a.stale = '';
+      const pause = function (what, text) {
+        a.stale = what;
+        a.verdict = 'STALE';
+        a.shares = 0;
+        a.profit = 0;
+        a.proceeds = 0;
+        a.lots = [];
+        a.breaksBlock = false;
+        a.text = text;
+      };
+      if (priceAge > PRICE_STALE_MS) {
+        pause('prices', (Number.isFinite(priceAge) ? 'Prices are ' + ageText(priceAge) + ' old' : 'Prices are out of date') + DOT + 'advice paused');
+        a.level = 'NA';
+      } else if (a.held > 0 && (a.verdict === 'SELL' || a.verdict === 'WATCH') && holdAge > HOLD_STALE_MS) {
+        pause('holdings', (Number.isFinite(holdAge) ? 'Holdings are ' + ageText(holdAge) + ' old' : 'Holdings are out of date') + DOT + 'advice paused');
+      }
+      return a;
+    }
+
+    // ---- history housekeeping ----
+    function closeChanged(store, tsSec, price) {
+      if (!(num(price) > 0)) return false;
+      const row = isPlainObject(store) ? store[dayOf(tsSec)] : null;
+      return !(Array.isArray(row) && num(row[1]) === num(price));
+    }
+
+    // Union of two history maps ({ id: { d, year, month, retryAt } }); neither input is modified.
+    function mergeHist(a, b) {
+      const out = {};
+      [a, b].forEach(function (src) {
+        if (!isPlainObject(src)) return;
+        Object.keys(src).forEach(function (id) {
+          const h = src[id];
+          if (!isPlainObject(h)) return;
+          const cur = out[id] || (out[id] = { d: {} });
+          const points = [];
+          if (isPlainObject(h.d)) {
+            Object.keys(h.d).forEach(function (k) {
+              const row = h.d[k];
+              if (Array.isArray(row)) points.push({ timestamp: row[0], price: row[1] });
+            });
+          }
+          cur.d = mergeDaily(cur.d, points);
+          ['year', 'month', 'retryAt'].forEach(function (k) {
+            if (num(h[k]) > 0) cur[k] = Math.max(num(cur[k]) || 0, num(h[k]));
+          });
+        });
+      });
+      return out;
+    }
+
+    function trimHist(hist, keepDays) {
+      const out = {};
+      if (!isPlainObject(hist)) return out;
+      Object.keys(hist).forEach(function (id) {
+        const h = hist[id];
+        if (!isPlainObject(h)) return;
+        const days = Object.keys(isPlainObject(h.d) ? h.d : {}).map(Number).sort(function (x, y) { return y - x; }).slice(0, Math.max(1, keepDays));
+        const d = {};
+        days.forEach(function (k) { d[k] = h.d[k]; });
+        out[id] = Object.assign({}, h, { d: d });
+      });
+      return out;
     }
 
     // ---- API parsing (Torn API v2) ----
@@ -744,6 +828,7 @@
       num, mergeSettings, fmtMoney, fmtShares, fmtPct, fmtPrice,
       dayOf, mergeDaily, windowCloses, signal, forecast, trackRecord,
       protectedShares, lotPlan, oddsText, levelOf, advise, rankAdvice,
+      PRICE_STALE_MS, HOLD_STALE_MS, HIST_FALLBACK_DAYS, ageText, applyFreshness, closeChanged, mergeHist, trimHist,
       API_LIMIT, API_WINDOW_MS, DROP_KEY_CODES, HIST_SEED_DAYS, YEAR_REFETCH_SEC, MONTH_REFETCH_SEC,
       parseTornStocks, parseUserStocks, parseHistory, historyNeed,
       allowApiCall, shouldDropKey, keyTag, keyLooksValid, rowStockId,
@@ -794,8 +879,8 @@
     },
     set: function (k, v) {
       const raw = JSON.stringify(v);
-      if (gmSync) { try { gmSet(k, raw); return; } catch (e) { /* fall through */ } }
-      try { window.localStorage.setItem(k, raw); } catch (e2) { /* storage full or blocked */ }
+      if (gmSync) { try { gmSet(k, raw); return true; } catch (e) { /* fall through */ } }
+      try { window.localStorage.setItem(k, raw); return true; } catch (e2) { return false; /* storage full or blocked */ }
     },
     del: function (k) {
       if (gmSync && gmDel) { try { gmDel(k); } catch (e) { /* ignore */ } }
@@ -1148,11 +1233,12 @@
     byId: {},
     sellCount: 0,
     records: { rev: -1, sellZ: 0, map: {} },
-    apiHistory: [],
-    backoffUntil: 0,
+    freshSig: '',
+    priceStale: '',      // '' or how old the prices are, e.g. '9 h'
     headerAuthRejected: false,
     pdaKeyDead: false,
     keyNote: '',
+    storageNote: '',
     lastError: '',
     focusId: null,
   };
@@ -1160,6 +1246,33 @@
   let lastHistCall = 0;
   let lastHistSave = 0;
   let histDirty = false;
+
+  // ---- pacing shared by every tab and page load: pauses, retry times, the rejected Torn PDA key, recent calls ----
+  function loadNet() {
+    const n = store.get('marlin_net', null);
+    return n && typeof n === 'object' ? n : {};
+  }
+
+  function patchNet(patch) {
+    const n = Object.assign(loadNet(), patch);
+    store.set('marlin_net', n);
+    return n;
+  }
+
+  function syncNet() {
+    const n = loadNet();
+    const now = Date.now();
+    const dead = n.deadPda;
+    const wasDead = state.pdaKeyDead;
+    state.pdaKeyDead = !!(pdaKeyAvailable && dead && dead.tag === Core.keyTag(PDA_KEY) && now < dead.until);
+    if (state.pdaKeyDead && !state.keyNote && !manualKey()) state.keyNote = 'Torn rejected the Torn PDA key (error ' + dead.code + '). Enter a key in Settings.';
+    const tag = Core.keyTag(getApiKey());
+    const blocked = !!(n.userErr && tag && n.userErrTag === tag && now < n.userRetryAt);
+    const userErr = blocked ? String(n.userErr) : '';
+    const changed = wasDead !== state.pdaKeyDead || userErr !== state.userErr;
+    state.userErr = userErr;
+    return { net: n, changed: changed };
+  }
 
   // ---- API key ----
   function manualKey() {
@@ -1192,7 +1305,7 @@
     state.userAt = 0;
     state.userRetryAt = 0;
     state.tornRetryAt = 0;
-    state.backoffUntil = 0;
+    patchNet({ userErr: '', userErrTag: '', userRetryAt: 0, tornRetryAt: 0 });
     updateCache(function (c) { c.user = {}; c.userAt = 0; c.userTag = ''; });
     recompute();
     scheduleRender();
@@ -1274,9 +1387,11 @@
     return changed;
   }
 
+  // Another tab may have saved since this one last looked, so stored and in-memory history are always merged.
   function loadHist() {
-    const h = store.get('marlin_hist', null);
-    state.hist = h && typeof h === 'object' ? h : {};
+    const stored = store.get('marlin_hist', null);
+    if (Object.keys(state.hist).length) state.hist = Core.mergeHist(stored, state.hist);
+    else state.hist = stored && typeof stored === 'object' ? stored : {};
     state.histLoadedAt = Date.now();
     state.histRev++;
     absorbLivePrices();
@@ -1285,23 +1400,41 @@
   function saveHist(force) {
     if (!histDirty) return;
     const now = Date.now();
-    if (!force && now - lastHistSave < 10 * 60 * 1000) return;
-    store.set('marlin_hist', state.hist);
+    if (!force) {
+      // At most one routine save every ten minutes across all tabs and page loads; today's close can wait that long.
+      const c = store.get('marlin_cache', null) || {};
+      if (now - Math.max(lastHistSave, Number(c.histAt) || 0) < 10 * 60 * 1000) return;
+    }
     lastHistSave = now;
+    state.hist = Core.mergeHist(store.get('marlin_hist', null), state.hist);
+    let ok = store.set('marlin_hist', state.hist);
+    if (ok) {
+      state.storageNote = '';
+    } else {
+      // The device will not hold a year of prices. Keep enough for the forecast and say so.
+      ok = store.set('marlin_hist', Core.trimHist(state.hist, Core.HIST_FALLBACK_DAYS));
+      state.storageNote = ok
+        ? 'Device storage is short: keeping ' + Core.HIST_FALLBACK_DAYS + ' days of prices, not ' + Core.HIST_KEEP_DAYS + '. Forecasts still work.'
+        : 'Device storage is full: price history cannot be saved and is downloaded again on each visit.';
+      scheduleRender();
+    }
+    if (!ok) return;
     histDirty = false;
     state.histLoadedAt = now;
     updateCache(function (c) { c.histAt = now; });
   }
 
-  // Today's close is the live price.
+  // Today's close is the live price, stamped with the time it was read.
   function absorbLivePrices() {
-    const nowSec = Math.floor(Date.now() / 1000);
+    if (!state.tornAt) return;
+    const atSec = Math.floor(state.tornAt / 1000);
     Object.keys(state.torn).forEach(function (id) {
       const s = state.torn[id];
       const h = state.hist[id] || (state.hist[id] = { d: {} });
-      h.d = Core.mergeDaily(h.d, [{ timestamp: nowSec, price: s.price }]);
+      if (!Core.closeChanged(h.d, atSec, s.price)) return;
+      h.d = Core.mergeDaily(h.d, [{ timestamp: atSec, price: s.price }]);
+      histDirty = true;
     });
-    histDirty = true;
   }
 
   // ---- network: api.torn.com only, GET only ----
@@ -1321,12 +1454,20 @@
       });
     }
     if (pdaGet) {
-      return Promise.resolve(pdaGet(url, headers)).then(function (res) {
+      return withTimeout(Promise.resolve(pdaGet(url, headers)).then(function (res) {
         return { status: res && res.status, text: (res && (res.responseText || res.body)) || '' };
-      });
+      }));
     }
-    return fetch(url, { method: 'GET', headers: headers, credentials: 'omit', cache: 'no-store' }).then(function (res) {
+    return withTimeout(fetch(url, { method: 'GET', headers: headers, credentials: 'omit', cache: 'no-store' }).then(function (res) {
       return res.text().then(function (text) { return { status: res.status, text: text }; });
+    }));
+  }
+
+  // A request that never answers must not freeze the refresh that waits on it.
+  function withTimeout(promise) {
+    return new Promise(function (resolve, reject) {
+      const timer = setTimeout(function () { reject(new Error('Timed out')); }, 20000);
+      promise.then(function (v) { clearTimeout(timer); resolve(v); }, function (e) { clearTimeout(timer); reject(e); });
     });
   }
 
@@ -1338,9 +1479,10 @@
     if (!key) return Promise.reject(apiError('No API key set', 'NO_KEY'));
     if (!API_PATH.test(path)) return Promise.reject(apiError('Blocked path', 'BLOCKED'));
     const now = Date.now();
-    if (now < state.backoffUntil) return Promise.reject(apiError('Backing off after a rate-limit error', 'BACKOFF'));
-    const gate = Core.allowApiCall(state.apiHistory, now);
-    state.apiHistory = gate.history;
+    const net = loadNet();
+    if (now < net.backoffUntil) return Promise.reject(apiError('Backing off after a rate-limit error', 'BACKOFF'));
+    const gate = Core.allowApiCall(net.calls, now);
+    patchNet({ calls: gate.history });
     if (!gate.ok) return Promise.reject(apiError('Local rate limit (max ' + Core.API_LIMIT + ' a minute)', 'LIMIT'));
 
     const qs = Object.keys(params || {}).map(function (k) {
@@ -1382,11 +1524,13 @@
             store.del('marlin_api_key');
             state.keyNote = 'Torn rejected the saved API key (error ' + code + '). Enter a new one in Settings.';
           } else {
+            // Left alone for an hour, on every page, then tried once more (a paused key or federal jail can lift).
             state.pdaKeyDead = true;
+            patchNet({ deadPda: { tag: Core.keyTag(key), until: Date.now() + 3600000, code: code } });
             state.keyNote = 'Torn rejected the Torn PDA key (error ' + code + '). Enter a key in Settings.';
           }
         }
-        if (code === 5) state.backoffUntil = Date.now() + 60000;
+        if (code === 5) patchNet({ backoffUntil: Date.now() + 60000 });
         throw apiError('Torn API error ' + code + ': ' + String(apiErr.error || ''), code);
       }
       return json;
@@ -1411,6 +1555,7 @@
       scheduleRender();
     }).catch(function (err) {
       state.tornRetryAt = Date.now() + 30000;
+      patchNet({ tornRetryAt: state.tornRetryAt });
       noteError('prices', err);
       scheduleRender();
     }).then(function () { busy.torn = false; });
@@ -1426,6 +1571,7 @@
       state.user = Core.parseUserStocks(json);
       state.userAt = Date.now();
       state.userErr = '';
+      patchNet({ userErr: '', userErrTag: '', userRetryAt: 0 });
       updateCache(function (c) { c.user = state.user; c.userAt = state.userAt; c.userTag = tag; });
       recompute();
       scheduleRender();
@@ -1434,8 +1580,10 @@
       if (code === 16 || code === 7) {
         state.userErr = 'This key cannot read your stocks. Use a Limited Access key.';
         state.userRetryAt = Date.now() + 10 * 60 * 1000;
+        patchNet({ userErr: state.userErr, userErrTag: tag, userRetryAt: state.userRetryAt });
       } else {
         state.userRetryAt = Date.now() + 30000;
+        patchNet({ userRetryAt: state.userRetryAt });
       }
       noteError('holdings', err);
       scheduleRender();
@@ -1470,7 +1618,7 @@
 
   function pumpHistory() {
     if (busy.hist || document.visibilityState !== 'visible' || !getApiKey()) return;
-    if (Date.now() - lastHistCall < 2500 || Date.now() < state.backoffUntil) return;
+    if (Date.now() - lastHistCall < 2500) return;
     const queue = historyQueue();
     if (!queue.length) { saveHist(histDirty && state.histPending); state.histPending = false; return; }
     if (!claimPump()) return;
@@ -1498,37 +1646,45 @@
     try { return /[?&]sid=stocks\b/i.test(String(location.search || '')); } catch (e) { return false; }
   }
 
+  function freshnessSig() {
+    const now = Date.now();
+    const p = now - state.tornAt;
+    const u = now - state.userAt;
+    return (p > Core.PRICE_STALE_MS ? Core.ageText(p) : '') + '|' + (u > Core.HOLD_STALE_MS ? Core.ageText(u) : '');
+  }
+
   function tick() {
     if (document.visibilityState !== 'visible') return;
-    if (loadCache()) { recompute(); scheduleRender(); }
+    const synced = syncNet();
+    // Advice is re-checked on every tick, with or without a key: data that has aged is paused, not left on screen.
+    if (loadCache() || synced.changed || freshnessSig() !== state.freshSig) { recompute(); scheduleRender(); }
     if (!getApiKey()) return;
     const now = Date.now();
-    if (now - state.tornAt >= 60000 && now >= state.tornRetryAt) refreshTorn();
-    const userEvery = onStocksPage() ? 60000 : 300000;
-    if (now - state.userAt >= userEvery && now >= state.userRetryAt) refreshUser();
+    const net = synced.net;
+    if (now < net.backoffUntil) return;
+    if (now - state.tornAt >= 60000 && now >= Math.max(state.tornRetryAt, net.tornRetryAt || 0)) refreshTorn();
+    // Torn caches API answers for about 30 seconds, so this is as fresh as holdings get on the stock page.
+    const userEvery = onStocksPage() ? 30000 : 300000;
+    if (now - state.userAt >= userEvery && now >= Math.max(state.userRetryAt, net.userRetryAt || 0)) refreshUser();
   }
 
   // ---- analysis ----
   function recompute() {
-    const today = Core.dayOf(Math.floor(Date.now() / 1000));
-    const sellZ = Core.SENSITIVITY[state.settings.sensitivity];
-    if (state.records.rev !== state.histRev || state.records.sellZ !== sellZ) {
-      const map = {};
-      Object.keys(state.torn).forEach(function (id) {
-        map[id] = Core.trackRecord((state.hist[id] || {}).d, sellZ, 7);
-      });
-      state.records = { rev: state.histRev, sellZ: sellZ, map: map };
-    }
+    const nowMs = Date.now();
+    const today = Core.dayOf(Math.floor(nowMs / 1000));
+    const priceAge = state.tornAt ? nowMs - state.tornAt : Infinity;
+    const holdAge = state.userAt ? nowMs - state.userAt : Infinity;
+    state.freshSig = freshnessSig();
+    state.priceStale = priceAge > Core.PRICE_STALE_MS ? (Number.isFinite(priceAge) ? Core.ageText(priceAge) : 'long') : '';
     const all = [];
     const byId = {};
     Object.keys(state.torn).forEach(function (id) {
       const stock = state.torn[id];
       const closes = Core.windowCloses((state.hist[id] || {}).d, today, stock.price);
       const sig = Core.signal(closes);
-      const adv = Core.advise(stock, state.user[id] || null, sig, state.settings);
+      const adv = Core.applyFreshness(Core.advise(stock, state.user[id] || null, sig, state.settings), priceAge, holdAge);
       adv.days = closes.length;
       adv.mean = sig ? sig.mean : null;
-      adv.record = state.records.map[id] || { hits: 0, n: 0 };
       adv.benefit = stock.benefit;
       adv.requirement = stock.requirement;
       adv.passive = stock.passive;
@@ -1544,6 +1700,15 @@
     state.byId = byId;
     state.held = Core.rankAdvice(all.filter(function (a) { return a.held > 0; }));
     state.sellCount = state.held.filter(function (a) { return a.verdict === 'SELL'; }).length;
+  }
+
+  // Worked out only when the All stocks tab shows it: a year of closes per stock is too much for every page load.
+  function trackRecordFor(id) {
+    const sellZ = Core.SENSITIVITY[state.settings.sensitivity];
+    if (state.records.rev !== state.histRev || state.records.sellZ !== sellZ) state.records = { rev: state.histRev, sellZ: sellZ, map: {} };
+    const map = state.records.map;
+    if (!map[id]) map[id] = Core.trackRecord((state.hist[id] || {}).d, sellZ, 7);
+    return map[id];
   }
 
   let renderTimer = null;
@@ -1639,6 +1804,7 @@
     '.lots { margin-top: 6px; padding-top: 6px; border-top: 1px solid #2b3a47; color: #93a4b1; font-size: 12px; font-variant-numeric: tabular-nums; }',
     '.lots div { display: flex; justify-content: space-between; gap: 8px; }',
     '.flag { margin-top: 6px; color: #f1d9a6; font-weight: 600; }',
+    '.asof { margin-top: 6px; color: #7d8d99; font-size: 11px; }',
     'h3 { margin: 14px 0 6px; font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: #93a4b1; }',
     '.rest-row { display: flex; align-items: center; gap: 8px; padding: 7px 0; border-bottom: 1px solid #1f2b35; }',
     '.rest-row .acr { flex: none; width: 44px; font-size: 13px; }',
@@ -1682,7 +1848,7 @@
     '.marlin-strip[data-verdict="SELL"] { border-left-color: #29c48a; background: #12261f; }',
     '.marlin-strip[data-verdict="WATCH"] { border-left-color: #e0a83a; }',
     '.marlin-strip[data-verdict="WAIT"] { border-left-color: #6f9bd1; }',
-    '.marlin-strip[data-verdict="NONE"], .marlin-strip[data-verdict="NODATA"] { color: #a9b6c0; }',
+    '.marlin-strip[data-verdict="NONE"], .marlin-strip[data-verdict="NODATA"], .marlin-strip[data-verdict="STALE"] { color: #a9b6c0; }',
     '.marlin-strip .marlin-lv { flex: none; padding: 1px 6px; border-radius: 9px; border: 1px solid #44525e; color: #b9c6d0; font-size: 10px; font-weight: 700; letter-spacing: .04em; white-space: nowrap; }',
     '.marlin-strip .marlin-lv[data-level="HIGH"] { color: #f0b24a; border-color: #8a6a2a; }',
     '.marlin-strip .marlin-lv[data-level="LOW"] { color: #7fb0ea; border-color: #3f5f86; }',
@@ -1824,12 +1990,31 @@
   function statusText() {
     if (!getApiKey()) return 'No API key';
     if (!state.tornAt) return state.lastError ? 'Waiting for Torn' : 'Loading prices';
-    const d = new Date(state.tornAt);
-    const pad = function (n) { return (n < 10 ? '0' : '') + n; };
+    if (state.priceStale) return 'Prices ' + state.priceStale + ' old';
     let ready = 0;
     state.all.forEach(function (a) { if (a.z != null) ready++; });
     const hist = ready < state.all.length ? ' ' + Core.DOT.trim() + ' history ' + ready + '/' + state.all.length : '';
-    return 'Prices ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()) + hist;
+    return 'Prices ' + clock(state.tornAt) + hist;
+  }
+
+  function clock(ms) {
+    const d = new Date(ms);
+    const pad = function (n) { return (n < 10 ? '0' : '') + n; };
+    return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+  }
+
+  // Shown at the top of every tab: anything that makes the advice below it less than live.
+  function commonNotices() {
+    const out = [];
+    if (state.keyNote) out.push(h('div', { class: 'notice warn', text: state.keyNote }));
+    if (state.priceStale && state.tornAt) {
+      out.push(h('div', { class: 'notice warn', 'data-note': 'stale', text: 'Prices are ' + state.priceStale + ' old. Advice is paused until fresh prices arrive'
+        + (getApiKey() ? (state.lastError ? ' (Torn is not answering right now).' : '.') : '; add an API key in Settings.') }));
+    } else if (state.held.some(function (a) { return a.stale === 'holdings'; })) {
+      out.push(h('div', { class: 'notice warn', 'data-note': 'stale', text: 'Your holdings were last read ' + Core.ageText(Date.now() - state.userAt) + ' ago. Sell advice is paused until they refresh.' }));
+    }
+    if (state.storageNote) out.push(h('div', { class: 'notice', 'data-note': 'storage', text: state.storageNote }));
+    return out;
   }
 
   function levelChip(a, withZ) {
@@ -1872,6 +2057,7 @@
       h('div', { class: 'why', text: forecastLine(a) }),
       a.breaksBlock ? h('div', { class: 'flag', text: 'This sale breaks a benefit block.' }) : null,
       isSell ? lotRows(a) : null,
+      isSell ? h('div', { class: 'asof', text: 'Holdings read at ' + clock(state.userAt) + Core.DOT + 'after you sell, wait for this to update before selling more' }) : null,
     ]);
   }
 
@@ -1885,8 +2071,7 @@
   }
 
   function renderSell() {
-    const out = [];
-    if (state.keyNote) out.push(h('div', { class: 'notice warn', text: state.keyNote }));
+    const out = commonNotices();
     if (!getApiKey()) {
       out.push(h('div', { class: 'notice' }, [
         'Add your Torn API key to see what to sell. ',
@@ -1921,7 +2106,7 @@
     }
     sells.forEach(function (a) { out.push(sellCard(a)); });
     watches.forEach(function (a) { out.push(sellCard(a)); });
-    if (state.held.length && !sells.length && !watches.length) {
+    if (state.held.length && !sells.length && !watches.length && !state.held.some(function (a) { return a.stale; })) {
       out.push(h('div', { class: 'notice', text: 'Nothing to sell right now. Marlin flags a stock when its price runs well above its 30-day average.' }));
     }
     if (rest.length) {
@@ -1952,7 +2137,7 @@
       ]));
       const off = a.mean > 0 ? (a.price - a.mean) / a.mean : 0;
       kids.push(h('p', { text: '30-day average ' + Core.fmtPrice(a.mean) + Core.DOT + 'price is ' + Core.fmtPct(Math.abs(off), 1) + (off >= 0 ? ' above' : ' below') }));
-      const rec = a.record || { hits: 0, n: 0 };
+      const rec = trackRecordFor(a.id);
       kids.push(h('p', { class: 'muted', text: rec.n > 0
         ? 'Track record: at your sell level, this stock was lower 7 days later ' + rec.hits + ' of ' + rec.n + ' times (' + Core.fmtPct(rec.hits / rec.n) + '). Small samples swing a lot; the odds above use every stock over four years.'
         : 'Track record: this stock has not reached your sell level in the stored history yet.' }));
@@ -1968,8 +2153,7 @@
   }
 
   function renderAll() {
-    const out = [];
-    if (state.keyNote) out.push(h('div', { class: 'notice warn', text: state.keyNote }));
+    const out = commonNotices();
     if (!state.all.length) {
       out.push(h('div', { class: 'notice', text: getApiKey() ? 'Loading prices...' : 'Add your Torn API key in Settings to load prices.' }));
       return out;
@@ -2037,8 +2221,7 @@
     const bugWrap = h('div', { class: 'bugwrap btns' });
     try { bugWrap.appendChild(bugReporter.makeButton()); } catch (e) { /* ignore */ }
 
-    return [
-      state.keyNote ? h('div', { class: 'notice warn', text: state.keyNote }) : null,
+    return commonNotices().concat([
       h('div', { class: 'field' }, [
         h('span', { text: 'Torn API key' }),
         keyInput,
@@ -2059,21 +2242,22 @@
       h('label', { class: 'row' }, [badges, h('span', { text: 'Show a badge above each stock on the stock market page.' })]),
       h('h3', { text: 'How it works' }),
       h('p', { class: 'help', text: 'Torn stocks tend to drift back toward their 30-day average. Marlin measures how far each price sits above or below that average and turns it into odds, fitted on about four years of daily prices for every stock.' }),
-      h('p', { class: 'help', text: 'It only advises. It never clicks, fills in a box or trades for you.' }),
+      h('p', { class: 'help', text: 'It only advises. It never clicks, types or trades on the stock market; you place every trade yourself.' }),
       bugWrap,
       h('p', { class: 'help', text: 'Marlin v' + Core.VERSION }),
-    ];
+    ]);
   }
 
   function panelSignature() {
     const t = state.ui.tab;
-    if (t === 'settings') return 'settings|' + keySource() + '|' + state.keyNote;
+    const common = keySource() + '|' + state.keyNote + '|' + state.storageNote + '|' + state.freshSig + '|';
+    if (t === 'settings') return 'settings|' + common;
     if (t === 'all') {
-      return 'all|' + state.keyNote + '|' + state.all.map(function (a) {
-        return a.id + ':' + a.price + ':' + (a.z == null ? 'x' + a.days : a.z.toFixed(2)) + ':' + a.held + ':' + a.verdict + ':' + a.record.hits + '/' + a.record.n;
+      return 'all|' + common + state.histRev + '|' + state.settings.sensitivity + '|' + state.all.map(function (a) {
+        return a.id + ':' + a.price + ':' + (a.z == null ? 'x' + a.days : a.z.toFixed(2)) + ':' + a.held + ':' + a.verdict;
       }).join(',');
     }
-    return 'sell|' + keySource() + '|' + state.keyNote + '|' + state.userErr + '|' + state.tornAt + '|' + state.userAt + '|' + state.held.map(function (a) {
+    return 'sell|' + common + state.userErr + '|' + state.tornAt + '|' + state.userAt + '|' + state.held.map(function (a) {
       return a.id + ':' + a.text + ':' + a.shares + ':' + Math.round(a.profit || 0) + ':' + Math.round(a.value);
     }).join(',');
   }
@@ -2185,9 +2369,10 @@
     setInterval(tick, 5000);
     setInterval(pumpHistory, 2600);
     document.addEventListener('visibilitychange', function () {
-      if (document.visibilityState === 'visible') tick(); else saveHist(true);
+      if (document.visibilityState === 'visible') tick(); else saveHist(!!state.histPending);
     });
-    window.addEventListener('pagehide', function () { saveHist(true); });
+    // Leaving the page keeps freshly downloaded history at once; a changed close alone waits for the routine save.
+    window.addEventListener('pagehide', function () { saveHist(!!state.histPending); });
     try {
       if (typeof GM_registerMenuCommand === 'function') {
         GM_registerMenuCommand('Set Torn API Key', function () { openPanel('settings'); });

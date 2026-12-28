@@ -8,10 +8,12 @@ import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
 // Playwright is resolved the CommonJS way so a global install (NODE_PATH) works too.
-const { chromium } = createRequire(import.meta.url)('playwright');
+const require = createRequire(import.meta.url);
+const { chromium } = require('playwright');
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const source = fs.readFileSync(path.join(root, 'marlin.user.js'), 'utf8');
+const Core = require(path.join(root, 'marlin.user.js'));
 const fixture = JSON.parse(fs.readFileSync(path.join(root, 'tests', 'fixtures', 'marlin', 'stocks.json'), 'utf8')).stocks;
 const shots = process.env.MARLIN_SHOTS || path.join(os.tmpdir(), 'marlin-shots');
 fs.mkdirSync(shots, { recursive: true });
@@ -68,13 +70,16 @@ function pageHtml() {
     + 'body{margin:0;background:#191919;color:#ddd;font:13px Arial,sans-serif}#mainContainer{max-width:976px;margin:0 auto;padding:10px}'
     + 'h4{font-size:18px;margin:8px 0 12px}ul[class*=stock___]{display:flex;list-style:none;margin:0;padding:0 10px;height:44px;align-items:center;background:#333;border-bottom:1px solid #222}'
     + 'ul[class*=stock___] li{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}li[class*=stockName___]{flex:2}img{width:0;height:0}'
-    + '</style></head><body class="dark-mode"><div id="mainContainer"><h4>Stock Market</h4><div id="stockmarketroot"><div class="stockMarket___iB18v" id="list">'
+    + '</style></head><body class="dark-mode"><div id="mainContainer"><h4>Stock Market</h4>'
+    + '<input id="sellAmount" value=""><button id="sellBtn" type="button">Sell</button>'
+    + '<div id="stockmarketroot"><div class="stockMarket___iB18v" id="list">'
     + rows + '</div></div></div><script>window.__listHtml=document.getElementById("list").innerHTML;'
-    + 'window.__rerender=function(){document.getElementById("list").innerHTML=window.__listHtml;};</script></body></html>';
+    + 'window.__rerender=function(){document.getElementById("list").innerHTML=window.__listHtml;};'
+    + 'window.__clicks=0;document.addEventListener("click",function(e){if(e.target&&e.target.id==="sellBtn")window.__clicks++;},true);</script></body></html>';
 }
 
 async function scenario(browser, opts) {
-  const o = Object.assign({ viewport: { width: 1280, height: 800 }, key: KEY, pda: false, hidden: false, api: null, mobile: false, scale: 1 }, opts);
+  const o = Object.assign({ viewport: { width: 1280, height: 800 }, key: KEY, pda: false, hidden: false, api: null, mobile: false, scale: 1, seed: null, histLimit: 0 }, opts);
   const context = await browser.newContext({ viewport: o.viewport, deviceScaleFactor: o.scale, isMobile: o.mobile, hasTouch: o.mobile });
   const calls = [];
   const errors = [];
@@ -89,6 +94,7 @@ async function scenario(browser, opts) {
     calls.push(call);
     let body;
     if (o.api) body = o.api(call);
+    if (body === 'ABORT') return route.abort();
     if (body === undefined) {
       const m = /^\/v2\/torn\/(\d+)\/stocks$/.exec(url.pathname);
       if (url.pathname === '/v2/torn/stocks') {
@@ -111,17 +117,33 @@ async function scenario(browser, opts) {
   const page = await context.newPage();
   page.on('pageerror', (e) => errors.push(String(e && e.message)));
   page.on('console', (m) => { if (m.type() === 'error' && !/Failed to load resource|net::ERR/.test(m.text())) errors.push(m.text()); });
-  await page.addInitScript(({ key, hidden, pda }) => {
-    if (key) localStorage.setItem('marlin_api_key', JSON.stringify(key));
+  await page.addInitScript(({ key, hidden, pda, seed, histLimit }) => {
+    if (!localStorage.getItem('harness_seeded')) {
+      localStorage.setItem('harness_seeded', '1');
+      if (key) localStorage.setItem('marlin_api_key', JSON.stringify(key));
+      Object.keys(seed || {}).forEach((k) => localStorage.setItem(k, JSON.stringify(seed[k])));
+    }
+    if (histLimit) {
+      const real = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (k, v) {
+        if (k === 'marlin_hist' && String(v).length > histLimit) throw new DOMException('Quota exceeded', 'QuotaExceededError');
+        return real.call(this, k, v);
+      };
+    }
     if (hidden) Object.defineProperty(Document.prototype, 'visibilityState', { get: () => 'hidden' });
     if (pda) {
       window.PDA_httpGet = (url, headers) => fetch(url, { headers: headers || {} })
         .then((r) => r.text().then((t) => ({ status: r.status, responseText: t })));
     }
-  }, { key: o.key, hidden: o.hidden, pda: o.pda });
+  }, { key: o.key, hidden: o.hidden, pda: o.pda, seed: o.seed, histLimit: o.histLimit });
   await page.goto('https://www.torn.com/page.php?sid=stocks');
   await page.clock.install();
   await page.addScriptTag({ content: o.pda ? pdaBuild(source) : source });
+  // A fresh page load, as when the player moves to another Torn page. Storage and the clock carry over.
+  const reload = async () => {
+    await page.goto('https://www.torn.com/page.php?sid=stocks&r=' + Math.random().toString(36).slice(2));
+    await page.addScriptTag({ content: o.pda ? pdaBuild(source) : source });
+  };
 
   const advance = async (ms) => {
     for (let t = 0; t < ms; t += 2700) {
@@ -133,10 +155,29 @@ async function scenario(browser, opts) {
     id: Number(e.getAttribute('data-marlin-stock')), verdict: e.getAttribute('data-verdict'), level: e.getAttribute('data-level'), text: e.textContent,
     nextIsRow: !!e.nextElementSibling && e.nextElementSibling.id === e.getAttribute('data-marlin-stock'),
   })));
-  return { context, page, calls, errors, advance, strips };
+  return { context, page, calls, errors, advance, strips, reload };
 }
 
 const stripFor = (list, acr) => list.find((s) => s.id === byAcr[acr].id) || {};
+
+// What a previous visit would have left in storage: prices, holdings and a full price history.
+function cachedVisit(ageMs, userTag) {
+  const at = Date.now() - ageMs;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const torn = {};
+  const hist = {};
+  fixture.forEach((s) => {
+    torn[s.id] = { id: s.id, name: s.name, acronym: s.acronym, price: last(s), requirement: s.requirement, passive: s.passive, benefit: s.benefit };
+    const d = {};
+    s.closes.forEach((p, i) => { const day = today - (s.closes.length - 1 - i); d[day] = [day * DAY + 60, p]; });
+    hist[s.id] = { d, year: nowSec, month: nowSec };
+  });
+  const user = Core.parseUserStocks({ stocks: holdings() });
+  return {
+    marlin_cache: { torn, tornAt: at, user, userAt: at, userTag: userTag || Core.keyTag(KEY), histAt: at },
+    marlin_hist: hist,
+  };
+}
 
 const browser = await chromium.launch();
 try {
@@ -229,6 +270,7 @@ try {
     check('A settings tab has a Report a bug button', await s.page.$('#marlin-host [data-bug-report-btn]') !== null);
     await s.page.screenshot({ path: path.join(shots, 'desktop-settings.png') });
     check('A no script errors', s.errors.length === 0, s.errors);
+    check('A the page\'s own sell box and button are never touched', await s.page.evaluate(() => document.getElementById('sellAmount').value === '' && window.__clicks === 0));
     await s.context.close();
   }
 
@@ -311,6 +353,133 @@ try {
     check('G forecasts still work without holdings', st.length === fixture.length && stripFor(st, 'MSG').level === 'HIGH' && stripFor(st, 'MSG').verdict === 'NONE', stripFor(st, 'MSG'));
     check('G holdings are not retried every minute', s.calls.filter((c) => c.path === '/v2/user/stocks').length <= 2);
     check('G no script errors', s.errors.length === 0, s.errors);
+    await s.context.close();
+  }
+
+  // ------------------------------------------------------------ H: old cached data is never shown as live advice
+  {
+    const s = await scenario(browser, { seed: cachedVisit(9 * 3600 * 1000), api: () => 'ABORT' });
+    await s.advance(20000);
+    const st = await s.strips();
+    check('H strips come from the cache', st.length === fixture.length, st.length);
+    check('H no SELL or WATCH from 9-hour-old prices', st.every((x) => x.verdict === 'STALE'), st.filter((x) => x.verdict !== 'STALE').slice(0, 3));
+    check('H the strip says how old the prices are', /9 h old/.test(stripFor(st, 'MSG').text || ''), stripFor(st, 'MSG').text);
+    check('H the launcher shows nothing to sell', !(await s.page.isVisible('#marlin-host .launcher .count')));
+    await s.page.click('#marlin-host .launcher');
+    check('H the sell list has no SELL card', (await s.page.$$('#marlin-host .card[data-verdict="SELL"]')).length === 0);
+    check('H a paused sell list does not claim there is nothing to sell', !/Nothing to sell/.test(await s.page.textContent('#marlin-host .panel .body')));
+    check('H the panel explains that advice is paused', /9 h old/.test(await s.page.textContent('#marlin-host .panel .body')), await s.page.textContent('#marlin-host .panel .body'));
+    await s.page.screenshot({ path: path.join(shots, 'stale-prices.png') });
+    check('H no script errors', s.errors.length === 0, s.errors);
+    await s.context.close();
+  }
+
+  // ------------------------------------------------------------ I: fresh cache is used at once; another key's holdings are not
+  {
+    const s = await scenario(browser, { seed: cachedVisit(20000), api: () => 'ABORT' });
+    await s.advance(6000);
+    check('I a recent visit paints the sell signal before any API answer', stripFor(await s.strips(), 'MSG').verdict === 'SELL', stripFor(await s.strips(), 'MSG'));
+    await s.context.close();
+    const o = await scenario(browser, { seed: cachedVisit(20000, 'someone-else'), api: () => 'ABORT' });
+    await o.advance(6000);
+    const st = await o.strips();
+    check('I holdings cached under another key are ignored', st.length === fixture.length && st.every((x) => x.verdict !== 'SELL' && x.verdict !== 'WATCH'), stripFor(st, 'MSG'));
+    await o.context.close();
+  }
+
+  // ------------------------------------------------------------ J: a rate-limit answer is honoured across page loads
+  {
+    const s = await scenario(browser, { api: () => ({ error: { code: 5, error: 'Too many requests' } }) });
+    await s.advance(8000);
+    for (let i = 0; i < 4; i++) { await s.reload(); await s.advance(8000); }
+    check('J code 5 stops calls for a minute, also on later page loads', s.calls.length <= 2, s.calls.length);
+    await s.advance(70000);
+    check('J calls resume after the pause', s.calls.length > 2, s.calls.length);
+    check('J no script errors', s.errors.length === 0, s.errors);
+    await s.context.close();
+  }
+
+  // ------------------------------------------------------------ K: a rejected Torn PDA key is not retried on every page
+  {
+    const s = await scenario(browser, { key: '', pda: true, api: () => ({ error: { code: 2, error: 'Incorrect key' } }) });
+    await s.advance(8000);
+    for (let i = 0; i < 4; i++) { await s.reload(); await s.advance(8000); }
+    check('K the rejected Torn PDA key is left alone on later page loads', s.calls.length <= 2, s.calls.length);
+    await s.page.click('#marlin-host .launcher');
+    check('K the panel still says the key was rejected', /rejected/i.test(await s.page.textContent('#marlin-host .panel')));
+    check('K no script errors', s.errors.length === 0, s.errors);
+    await s.context.close();
+  }
+
+  // ------------------------------------------------------------ L: a Public key's failed holdings read is not repeated on every page
+  {
+    const s = await scenario(browser, { api: (c) => (c.path === '/v2/user/stocks' ? { error: { code: 16, error: 'Access level of this key is not high enough' } } : undefined) });
+    await s.advance(8000);
+    for (let i = 0; i < 4; i++) { await s.reload(); await s.advance(8000); }
+    check('L holdings are asked for once, not on every page load', s.calls.filter((c) => c.path === '/v2/user/stocks').length === 1, s.calls.filter((c) => c.path === '/v2/user/stocks').length);
+    await s.page.click('#marlin-host .launcher');
+    check('L the Limited Access message survives the page load', /Limited Access/.test(await s.page.textContent('#marlin-host .panel .body')));
+    await s.context.close();
+  }
+
+  // ------------------------------------------------------------ M: the 30-a-minute cap is shared by tabs and page loads
+  {
+    const now = Date.now();
+    const s = await scenario(browser, { seed: { marlin_net: { calls: Array.from({ length: 30 }, (_, i) => now - i * 100) } } });
+    await s.advance(30000);
+    check('M no calls while 30 were made in the last minute', s.calls.length === 0, s.calls.length);
+    await s.advance(45000);
+    check('M calls start again once the minute has passed', s.calls.length > 0, s.calls.length);
+    await s.context.close();
+  }
+
+  // ------------------------------------------------------------ N: a device that cannot store the full history
+  {
+    const s = await scenario(browser, { histLimit: 80000 });
+    await s.advance(125000);
+    const stored = await s.page.evaluate(() => localStorage.getItem('marlin_hist'));
+    check('N a shorter history is saved when the full one does not fit', !!stored && stored.length <= 80000 && Object.keys(JSON.parse(stored)).length === fixture.length, stored ? stored.length : null);
+    await s.page.click('#marlin-host .launcher');
+    check('N the panel says storage is short', /storage/i.test(await s.page.textContent('#marlin-host .panel')), await s.page.textContent('#marlin-host .panel header'));
+    const before = s.calls.length;
+    await s.reload();
+    await s.advance(40000);
+    const again = s.calls.slice(before).filter((c) => /^\/v2\/torn\/\d+\/stocks$/.test(c.path)).length;
+    check('N the history is not downloaded again on the next page', again === 0, again);
+    check('N the sell signal still works', stripFor(await s.strips(), 'MSG').verdict === 'SELL', stripFor(await s.strips(), 'MSG'));
+    check('N no script errors', s.errors.length === 0, s.errors);
+    await s.context.close();
+  }
+
+  // ------------------------------------------------------------ O: a held stock with too little price history
+  {
+    const id = byAcr.MSG.id;
+    const s = await scenario(browser, { api: (c) => (c.path === '/v2/torn/' + id + '/stocks'
+      ? { stocks: { id, chart: { performance: {}, history: byAcr.MSG.closes.slice(-10).map((p, i) => ({ price: p, change: 0, timestamp: (today - (9 - i)) * DAY + 60 })) } } }
+      : undefined) });
+    await s.advance(110000);
+    const msg = stripFor(await s.strips(), 'MSG');
+    check('O ten days of history gives no signal and no SELL', msg.verdict === 'NODATA' && /history/i.test(msg.text), msg);
+    check('O the launcher shows nothing to sell', !(await s.page.isVisible('#marlin-host .launcher .count')));
+    await s.context.close();
+  }
+
+  // ------------------------------------------------------------ P: moving between pages does not rewrite the stored history
+  {
+    const seed = cachedVisit(20000);
+    const s = await scenario(browser, { seed, api: (c) => (c.path === '/v2/torn/stocks'
+      ? { stocks: fixture.map((x) => ({ id: x.id, name: x.name, acronym: x.acronym, market: { price: Math.round(last(x) * 100.1) / 100 }, bonus: { passive: x.passive, frequency: 7, requirement: x.requirement, description: x.benefit } })) }
+      : undefined) });
+    const before = await s.page.evaluate(() => localStorage.getItem('marlin_hist'));
+    await s.advance(70000);
+    check('P new prices arrived', s.calls.some((c) => c.path === '/v2/torn/stocks'));
+    await s.reload();
+    await s.advance(6000);
+    check('P leaving a page does not rewrite the history saved a moment ago', await s.page.evaluate(() => localStorage.getItem('marlin_hist')) === before);
+    await s.advance(11 * 60 * 1000);
+    const after = JSON.parse(await s.page.evaluate(() => localStorage.getItem('marlin_hist')));
+    check('P the new close is saved within ten minutes', after[byAcr.MSG.id].d[today][1] === Math.round(last(byAcr.MSG) * 100.1) / 100, after[byAcr.MSG.id].d[today]);
+    check('P no script errors', s.errors.length === 0, s.errors);
     await s.context.close();
   }
 } finally {
