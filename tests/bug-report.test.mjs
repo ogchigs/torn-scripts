@@ -18,7 +18,7 @@ const scripts = [
   { file: 'gk-company-desk.user.js', name: 'Grassy Knoll Company Desk', version: '4.7.2' },
   { file: 'gk-oc-assistant.user.js', name: 'Grassy Knoll OC Assistant', version: '1.4.2' },
   { file: 'gk-war-targets.user.js', name: 'Grassy Knoll War Targets', version: '2.0.5' },
-  { file: 'marlin.user.js', name: 'Marlin', version: '1.0.0' },
+  { file: 'marlin.user.js', name: 'Marlin', version: '1.1.0' },
 ];
 
 function loadCore(file) {
@@ -66,8 +66,12 @@ for (const script of scripts) {
     assert.match(headerOf(src), new RegExp('@connect\\s+' + DISCORD_HOST.replace(/\./g, '\\.')));
     assert.match(src, /deepwater-discord-bot\.grassyknoll\.workers\.dev\/api\/bug-report/);
     assert.match(src, /GM_xmlhttpRequest/);
-    assert.doesNotMatch(src, /Orca/);
-    assert.doesNotMatch(src, /orca/);
+    if (script.file !== 'marlin.user.js') {
+      assert.doesNotMatch(src, /Orca/);
+      assert.doesNotMatch(src, /orca/);
+    } else {
+      assert.match(src, /orcafortorn\.com/);
+    }
   });
 
   test(script.name + ' formats a delimited redacted bug report', () => {

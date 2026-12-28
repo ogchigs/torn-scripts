@@ -35,7 +35,8 @@ const STOCK = { id: 5, acronym: 'FHG', name: 'Feathery Hotels Group', price: 110
 // ---------------------------------------------------------------- model
 
 test('model constants match the design table', () => {
-  assert.equal(Core.VERSION, '1.0.0');
+  assert.equal(Core.VERSION, '1.1.0');
+  assert.equal(Core.HIST_SEED_DAYS, 180);
   assert.deepEqual(Core.MODEL[3], { a: -0.1664, b: 0.1975, c0: 0.000665, k: -0.1274 });
   assert.deepEqual(Core.MODEL[7], { a: -0.2479, b: 0.2958, c0: 0.001494, k: -0.2678 });
   assert.deepEqual(Core.MODEL[14], { a: -0.3477, b: 0.3156, c0: 0.002677, k: -0.3726 });
@@ -240,6 +241,15 @@ test('advise says SELL for profitable shares above the block when the price is h
 
 test('advise never offers a benefit block while protection is on', () => {
   const a = Core.advise(STOCK, { shares: 1000000, transactions: [{ shares: 1000000, price: 50, timestamp: 1 }] }, HIGH, SETTINGS);
+  assert.equal(a.verdict, 'BLOCK_SELL');
+  assert.equal(a.shares, 0);
+  assert.match(a.text, /SELL SIGNAL/);
+  assert.match(a.text, /block protected/);
+  assert.match(a.text, /profit/);
+});
+
+test('advise keeps HOLD · block protected when the block is not in profit', () => {
+  const a = Core.advise(STOCK, { shares: 1000000, transactions: [{ shares: 1000000, price: 130, timestamp: 1 }] }, HIGH, SETTINGS);
   assert.equal(a.verdict, 'HOLD');
   assert.equal(a.shares, 0);
   assert.match(a.text, /block protected/);
@@ -273,12 +283,20 @@ test('sensitivity moves the sell threshold', () => {
 });
 
 test('advise says HOLD in the middle and WAIT with recovery odds when low', () => {
-  const h = { shares: 5000, transactions: [{ shares: 5000, price: 80, timestamp: 1 }] };
+  const h = { shares: 5000, transactions: [{ shares: 5000, price: 108, timestamp: 1 }] };
   assert.equal(Core.advise(STOCK, h, MID, SETTINGS).verdict, 'HOLD');
   const low = Core.advise(STOCK, h, LOW, SETTINGS);
   assert.equal(low.verdict, 'WAIT');
   assert.equal(low.level, 'LOW');
   assert.match(low.text, /chance higher in 7d/);
+});
+
+test('advise says TAKE PROFIT when a winner is up past the profit target near its average', () => {
+  const h = { shares: 5000, transactions: [{ shares: 5000, price: 80, timestamp: 1 }] };
+  const a = Core.advise(STOCK, h, MID, SETTINGS);
+  assert.equal(a.verdict, 'TAKE_PROFIT');
+  assert.match(a.text, /TAKE PROFIT/);
+  assert.ok(a.shares > 0);
 });
 
 test('advise never says SELL without enough history', () => {
@@ -404,9 +422,9 @@ test('rankAdvice puts SELL first by profit, then WATCH, then the rest', () => {
 // ---------------------------------------------------------------- settings and formatting
 
 test('mergeSettings falls back to safe defaults', () => {
-  assert.deepEqual(Core.mergeSettings(null), { sensitivity: 'balanced', protectBlocks: true, rowBadges: true });
-  assert.deepEqual(Core.mergeSettings({ sensitivity: 'yolo', protectBlocks: 'no', rowBadges: false }),
-    { sensitivity: 'balanced', protectBlocks: true, rowBadges: false });
+  assert.deepEqual(Core.mergeSettings(null), { sensitivity: 'balanced', protectBlocks: true, rowBadges: true, profitTarget: 0.05, budget: '' });
+  assert.deepEqual(Core.mergeSettings({ sensitivity: 'yolo', protectBlocks: 'no', rowBadges: false, profitTarget: 9, budget: 3 }),
+    { sensitivity: 'balanced', protectBlocks: true, rowBadges: false, profitTarget: 0.05, budget: '' });
 });
 
 test('formatters read like Torn money', () => {
@@ -430,7 +448,7 @@ test('parseTornStocks reads the v2 stock list', () => {
     { id: 'bad' }, null,
   ] });
   assert.deepEqual(Object.keys(map), ['5', '9']);
-  assert.deepEqual(map[5], { id: 5, name: 'Feathery Hotels Group', acronym: 'FHG', price: 1234.56, requirement: 2000000, passive: false, benefit: '1x Feathery Hotel Coupon' });
+  assert.deepEqual(map[5], { id: 5, name: 'Feathery Hotels Group', acronym: 'FHG', price: 1234.56, requirement: 2000000, passive: false, benefit: '1x Feathery Hotel Coupon', frequency: 7, cashValue: null });
   assert.equal(map[9].price, 321.5);
   assert.equal(map[9].passive, true);
 });
@@ -503,6 +521,38 @@ test('historyNeed does not hammer the API when a chart is sparse', () => {
   assert.equal(Core.historyNeed(sparse, today, { year: now - 8 * DAY, month: now - 3600 }, now), 'year');
 });
 
+test('historyNeed does not re-seed after Torn\'s sparse year chart (~208 days)', () => {
+  const today = 20500;
+  const now = today * DAY;
+  const store = storeFrom(today - 1, Array.from({ length: 208 }, () => 100));
+  assert.equal(Core.historyNeed(store, today, { year: now - 8 * DAY }, now), null);
+});
+
+test('historyStatus reports partial history and a waiting retry', () => {
+  const today = 20500;
+  const store = storeFrom(today, [100, 101, 102]);
+  const st = Core.historyStatus(store, today, { retryAt: 5000 }, 1000);
+  assert.equal(st.ready, false);
+  assert.equal(st.partial, true);
+  assert.equal(st.retrying, true);
+  assert.equal(Core.historyStatus(storeFrom(today, Array.from({ length: 30 }, () => 100)), today, {}, 1000).ready, true);
+});
+
+test('thin Orca history does not suppress Torn chart fallback until 20 recent closes exist', () => {
+  const today = 20500;
+  const thin = Core.parseOrcaHistory({ ok: true, stocks: { 13: [[today, 551.2]] } });
+  assert.equal(Object.keys(thin[13].d).length, 1);
+  assert.equal(Core.recentClosesReady(thin[13].d, today), false);
+  assert.equal(Core.skipTornHistory(thin[13].d, today, 'orca'), false);
+  assert.equal(Core.historyNeed(thin[13].d, today, {}, today * DAY), 'year');
+
+  const ready = storeFrom(today, Array.from({ length: 20 }, () => 100));
+  assert.equal(Core.recentClosesReady(ready, today), true);
+  assert.equal(Core.skipTornHistory(ready, today, 'orca'), true);
+  assert.equal(Core.skipTornHistory(ready, today, 'torn'), false);
+  assert.equal(Core.skipTornHistory(thin[13].d, today, 'torn'), false);
+});
+
 // ---------------------------------------------------------------- pacing and keys
 
 test('allowApiCall caps calls at 30 a minute', () => {
@@ -562,6 +612,31 @@ test('rowStockId returns null for something that is not a stock row', () => {
   assert.equal(Core.rowStockId(null, {}), null);
 });
 
+test('isStockMarketUrl accepts Torn stock pages on www and bare hosts, with extra query or hash', () => {
+  assert.equal(Core.isStockMarketUrl('https://www.torn.com/page.php?sid=stocks'), true);
+  assert.equal(Core.isStockMarketUrl('https://torn.com/page.php?sid=stocks'), true);
+  assert.equal(Core.isStockMarketUrl('https://www.torn.com/page.php?sid=stocks&foo=1'), true);
+  assert.equal(Core.isStockMarketUrl('https://www.torn.com/page.php?bar=2&sid=stocks'), true);
+  assert.equal(Core.isStockMarketUrl('https://torn.com/page.php?sid=stocks#/market'), true);
+  assert.equal(Core.isStockMarketUrl('https://www.torn.com/page.php?sid=stocks#hash'), true);
+});
+
+test('isStockMarketUrl rejects profiles, forums, hospital and other Torn pages', () => {
+  assert.equal(Core.isStockMarketUrl('https://www.torn.com/profiles.php?XID=1'), false);
+  assert.equal(Core.isStockMarketUrl('https://www.torn.com/forums.php'), false);
+  assert.equal(Core.isStockMarketUrl('https://www.torn.com/hospitalview.php'), false);
+  assert.equal(Core.isStockMarketUrl('https://www.torn.com/page.php?sid=items'), false);
+  assert.equal(Core.isStockMarketUrl('https://www.torn.com/'), false);
+  assert.equal(Core.isStockMarketUrl('https://www.torn.com/messages.php#/p=compose&XID=2133812'), false);
+  assert.equal(Core.isStockMarketUrl(''), false);
+  assert.equal(Core.isStockMarketUrl(null), false);
+});
+
+test('source guards startup so Marlin never boots off the stock market page', () => {
+  assert.match(source, /Core\.isStockMarketUrl\(String\(location\.href/);
+  assert.match(source, /if \(!onStocksPage\(\)\) return;/);
+});
+
 // ---------------------------------------------------------------- source rules
 
 import { Script } from 'node:vm';
@@ -588,11 +663,17 @@ test('source has no smart quotes for Torn PDA to rewrite', () => {
 });
 
 test('header installs and updates from main and declares its hosts', () => {
-  assert.match(header, /@version\s+1\.0\.0/);
+  assert.match(header, /@version\s+1\.1\.0/);
   assert.match(header, /@updateURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/marlin\.user\.js/);
   assert.match(header, /@downloadURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/marlin\.user\.js/);
-  assert.match(header, /@match\s+https:\/\/www\.torn\.com\/\*/);
+  assert.match(header, /@match\s+https:\/\/www\.torn\.com\/page\.php\?sid=stocks\*/);
+  assert.match(header, /@match\s+https:\/\/www\.torn\.com\/page\.php\?\*&sid=stocks\*/);
+  assert.match(header, /@match\s+https:\/\/torn\.com\/page\.php\?sid=stocks\*/);
+  assert.match(header, /@match\s+https:\/\/torn\.com\/page\.php\?\*&sid=stocks\*/);
+  assert.doesNotMatch(header, /@match\s+https:\/\/www\.torn\.com\/\*/);
+  assert.doesNotMatch(header, /@match\s+https:\/\/torn\.com\/\*/);
   assert.match(header, /@connect\s+api\.torn\.com/);
+  assert.match(header, /@connect\s+orcafortorn\.com/);
   assert.match(header, /@connect\s+deepwater-discord-bot\.grassyknoll\.workers\.dev/);
   for (const g of ['GM_getValue', 'GM_setValue', 'GM_deleteValue', 'GM_xmlhttpRequest', 'GM_registerMenuCommand']) {
     assert.match(header, new RegExp('@grant\\s+' + g));
@@ -600,12 +681,14 @@ test('header installs and updates from main and declares its hosts', () => {
   assert.match(header, /@noframes/);
 });
 
-test('every URL in the source is the Torn API, the bug-report endpoint, the update URL or a Torn Mail link', () => {
+test('every URL in the source is the Torn API, Orca stock feed, the bug-report endpoint, the update URL or a Torn Mail link', () => {
   const body = source.slice(source.indexOf('// ==/UserScript=='));
   const urls = body.match(/https?:\/\/[^\s'"`)<>]+/g) || [];
   assert.ok(urls.length > 0);
   const allowed = [
     /^https:\/\/api\.torn\.com\/v2\//,
+    /^https:\/\/orcafortorn\.com\/api\/stocks(?:\/history\?days=365)?$/,
+    /^https:\/\/orcafortorn\.com$/,
     /^https:\/\/deepwater-discord-bot\.grassyknoll\.workers\.dev\/api\/bug-report$/,
     /^https:\/\/www\.torn\.com\/messages\.php#\/p=compose&XID=2133812$/,
     /^https:\/\/www\.torn\.com\/$/, // base for parsing relative URLs in bug-report redaction, never requested
@@ -628,4 +711,142 @@ test('API calls are GET, tagged, visibility-gated and work under Torn PDA', () =
   for (const k of ['marlin_api_key', 'marlin_settings', 'marlin_hist', 'marlin_cache', 'marlin_net', 'marlin_ui', 'marlin_bug_report']) {
     assert.ok(source.includes("'" + k + "'"), 'missing storage key ' + k);
   }
+});
+
+// ---------------------------------------------------------------- Orca feed
+
+const ORCA_STOCK = {
+  ok: true,
+  updatedAt: 1766880000,
+  source: 'orca',
+  stocks: [{
+    id: 13, acronym: 'TCP', name: 'TC Media Productions', price: 551.89,
+    benefit: { type: 'passive', frequency: 7, requirement: 1000000, description: 'a Company sales boost', blockCost: 551890000, cashValue: null, annualYield: null },
+    signal: { z: -2.44, mean: 564.12, sd: 5.01, sdPct: 0.0089, level: 'LOW', days: 30, change1y: 0.052, sellTriggerPrice: 571.64,
+      forecasts: { 14: { pDown: 0.25, pUp: 0.75, expReturn: 0.0112, netExpReturn: 0.0102 } } },
+  }],
+};
+
+test('orcaFeedOk accepts a fresh non-empty feed and rejects stale, empty or failed ones', () => {
+  assert.equal(Core.orcaFeedOk(ORCA_STOCK, 1766880000 + 60), true);
+  assert.equal(Core.orcaFeedOk(ORCA_STOCK, 1766880000 + 301), false);
+  assert.equal(Core.orcaFeedOk({ ok: true, updatedAt: 1766880000, stocks: [] }, 1766880000), false);
+  assert.equal(Core.orcaFeedOk({ ok: false, updatedAt: 1766880000, stocks: ORCA_STOCK.stocks }, 1766880000), false);
+  assert.equal(Core.orcaFeedOk(null, 1766880000), false);
+});
+
+test('parseOrcaStocks reads prices, cash blocks and signals', () => {
+  const map = Core.parseOrcaStocks(ORCA_STOCK);
+  assert.equal(map[13].acronym, 'TCP');
+  assert.equal(map[13].price, 551.89);
+  assert.equal(map[13].passive, true);
+  assert.equal(map[13].requirement, 1000000);
+  assert.equal(map[13].sellTriggerPrice, 571.64);
+  const cash = Core.parseOrcaStocks({ stocks: [{ id: 28, acronym: 'TCT', name: 'Times', price: 330, benefit: { type: 'active', frequency: 31, requirement: 100000, description: '$1,000,000', cashValue: 1000000, annualYield: 0.356 } }] });
+  assert.equal(cash[28].cashValue, 1000000);
+  near(Core.blockApr(cash[28]), 0.356, 1e-9);
+  assert.deepEqual(Core.parseOrcaStocks(null), {});
+});
+
+test('parseOrcaHistory turns day/close pairs into the local daily store', () => {
+  const hist = Core.parseOrcaHistory({ ok: true, stocks: { 13: [[20000, 550.1], [20001, 551.2], ['x', 1], [20002, -4]] } });
+  assert.equal(hist[13].d[20000][1], 550.1);
+  assert.equal(hist[13].d[20001][1], 551.2);
+  assert.equal(hist[13].d[20002], undefined);
+  assert.deepEqual(Core.parseOrcaHistory({}), {});
+});
+
+test('parseUserMoney reads wallet cash and never needs a remote feed', () => {
+  assert.equal(Core.parseUserMoney({ money: { wallet: 123456789 } }), 123456789);
+  assert.equal(Core.parseUserMoney({ money: { money_onhand: 50 } }), 50);
+  assert.equal(Core.parseUserMoney({}), null);
+});
+
+// ---------------------------------------------------------------- buy list, allocator, APR
+
+test('buyAdvice ranks a dip with positive net 14-day gain and flags a falling knife', () => {
+  const dip = Core.buyAdvice({ id: 13, acronym: 'TCP', name: 'TCP', price: 100, change1y: 0.04 }, { z: -2, gap: -0.02, mean: 102, sd: 1, n: 30 }, { held: 0 });
+  assert.equal(dip.buyOk, true);
+  assert.ok(dip.net14 > 0);
+  assert.equal(dip.badge, true);
+  const knife = Core.buyAdvice({ id: 13, acronym: 'TCP', name: 'TCP', price: 90, change1y: -0.08 }, { z: -2, gap: -0.02, mean: 102, sd: 1, n: 30 }, { held: 0 });
+  assert.equal(knife.fallingKnife, true);
+  assert.equal(knife.badge, false);
+  const flat = Core.buyAdvice({ id: 5, acronym: 'FHG', name: 'FHG', price: 110 }, { z: 2, gap: 0.03, mean: 107, sd: 1, n: 30 }, { held: 0 });
+  assert.equal(flat.buyOk, false);
+});
+
+test('rankBuys orders by net 14-day gain and drops non-buys', () => {
+  const ranked = Core.rankBuys([
+    { acronym: 'B', buyOk: true, net14: 0.004, pUp14: 0.6, perDay: 0.0003 },
+    { acronym: 'A', buyOk: true, net14: 0.009, pUp14: 0.7, perDay: 0.0006 },
+    { acronym: 'C', buyOk: false, net14: 0.02 },
+  ]);
+  assert.deepEqual(ranked.map((b) => b.acronym), ['A', 'B']);
+});
+
+test('parseBudget reads Torn money shorthand', () => {
+  assert.equal(Core.parseBudget('$100m'), 100000000);
+  assert.equal(Core.parseBudget('$500m'), 500000000);
+  assert.equal(Core.parseBudget('$1b'), 1000000000);
+  assert.equal(Core.parseBudget('2500000'), 2500000);
+  assert.equal(Core.parseBudget('nope'), 0);
+});
+
+test('allocateBudget splits across the top buys and never puts more than 40% in one stock', () => {
+  const buys = [
+    { id: 1, acronym: 'AAA', price: 100, net14: 0.02, buyOk: true, fallingKnife: false, sellTrigger: 110, holdDays: 14 },
+    { id: 2, acronym: 'BBB', price: 50, net14: 0.01, buyOk: true, fallingKnife: false, sellTrigger: 55, holdDays: 7 },
+    { id: 3, acronym: 'CCC', price: 20, net14: 0.008, buyOk: true, fallingKnife: false, sellTrigger: 22, holdDays: 14 },
+    { id: 4, acronym: 'DDD', price: 10, net14: 0.03, buyOk: true, fallingKnife: true, sellTrigger: 12, holdDays: 14 },
+  ];
+  const rows = Core.allocateBudget(buys, 100000000);
+  assert.ok(rows.length >= 1 && rows.length <= 3);
+  rows.forEach((r) => {
+    assert.ok(r.shares > 0);
+    assert.ok(r.spend <= 40000000 + 1);
+    assert.notEqual(r.acronym, 'DDD');
+  });
+  const one = Core.allocateBudget([buys[0]], 100000000);
+  assert.equal(one.length, 1);
+  assert.ok(one[0].spend <= 40000000 + 1);
+});
+
+test('blockApr uses cash payout, frequency and block cost', () => {
+  near(Core.blockApr({ cashValue: 1000000, frequency: 31, requirement: 100000, price: 330 }), (1000000 * (365 / 31)) / (100000 * 330), 1e-12);
+  assert.equal(Core.parseCashValue('$4,000,000 every 31 days'), 4000000);
+  assert.equal(Core.blockApr({ benefit: '1x coupon', requirement: 1000000, price: 100, frequency: 7 }), null);
+});
+
+test('sellTriggerPrice is the price where z reaches the sell level', () => {
+  near(Core.sellTriggerPrice({ mean: 100, sd: 2 }, 1.5), 103, 1e-12);
+});
+
+test('rotationHint suggests a better buy when a holding is flat', () => {
+  const hint = Core.rotationHint(
+    { id: 1, held: 100, z: 0.1, forecasts: { 14: { expReturn: 0.0005 } } },
+    [{ id: 13, acronym: 'TCP', buyOk: true, fallingKnife: false, net14: 0.012 }],
+  );
+  assert.match(hint, /TCP/);
+  assert.equal(Core.rotationHint({ id: 1, held: 100, z: 1.2, forecasts: { 14: { expReturn: 0.0005 } } }, [{ id: 13, acronym: 'TCP', buyOk: true, net14: 0.012 }]), '');
+});
+
+test('plainAction uses player-facing labels', () => {
+  assert.equal(Core.plainAction({ verdict: 'BUY' }), 'Buy');
+  assert.equal(Core.plainAction({ verdict: 'SELL' }), 'Sell');
+  assert.equal(Core.plainAction({ verdict: 'TAKE_PROFIT' }), 'Take Profit');
+  assert.equal(Core.plainAction({ verdict: 'WATCH' }), 'Watch');
+  assert.equal(Core.plainAction({ verdict: 'HOLD' }), 'Hold');
+});
+
+test('source keeps holdings local and never sends the Torn key to Orca', () => {
+  assert.match(source, /orcafortorn\.com\/api\/stocks/);
+  assert.match(source, /user\/money/);
+  assert.match(source, /never sent to Orca/);
+  assert.doesNotMatch(source, /orcafortorn\.com[^'"\n]*key=/);
+  assert.match(source, /Buy list/);
+  assert.match(source, /Copy shares/);
+  assert.match(source, /Jump to stock/);
+  assert.match(source, /skipTornHistory/);
+  assert.doesNotMatch(source, /state\.feed === 'orca' && state\.orcaHistAt/);
 });
