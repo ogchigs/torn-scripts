@@ -6,6 +6,7 @@ on:
     paths:
       - '*.user.js'
       - 'tests/bug-report.test.mjs'
+      - 'tests/gk-oc-assistant.test.mjs'
       - 'company-desk/tests/**'
       - '.github/workflows/bug-report.yml'
   push:
@@ -13,6 +14,7 @@ on:
     paths:
       - '*.user.js'
       - 'tests/bug-report.test.mjs'
+      - 'tests/gk-oc-assistant.test.mjs'
       - '.github/workflows/bug-report.yml'
 
 permissions:
@@ -36,4 +38,4 @@ jobs:
           node --check gk-oc-assistant.user.js
           node --check gk-war-targets.user.js
           node --check deepwater-npc-loot.user.js
-          node --test tests/bug-report.test.mjs tests/deepwater-npc-loot.test.mjs
+          node --test tests/bug-report.test.mjs tests/deepwater-npc-loot.test.mjs tests/gk-oc-assistant.test.mjs
