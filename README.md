@@ -10,6 +10,21 @@ Every userscript has a **Report a bug** button. It copies a redacted diagnostics
 node --test tests/bug-report.test.mjs
 ```
 
+## Grassy Knoll OC Assistant
+
+`gk-oc-assistant.user.js` is the Grassy Knoll organized-crime helper for the faction Crimes tab. Version 1.4.4 keeps one CPR label on each role slot, reuses that label on later repaints, and wraps the slot header line inside the column on a narrow Torn PDA screen.
+
+Install: [gk-oc-assistant.user.js](https://raw.githubusercontent.com/ogchigs/torn-scripts/main/gk-oc-assistant.user.js)
+
+Tests:
+
+```bash
+node --check gk-oc-assistant.user.js
+node --test tests/gk-oc-assistant.test.mjs
+```
+
+The slot tests need Playwright with Chromium or Chrome. They load the script into a mocked crimes page at 390px.
+
 ## Angler — Torn Warrants & Arrests
 
 `twin.user.js` is Angler, the Deepwater Services warrant and arrest helper (formerly TWIN). Version 1.9.6 estimates Detective Agency wanted rewards on Advanced Search, player profiles, and attack pages. Saved-target **Attack** links use Torn's current `page.php?sid=attack` address. The filename stays `twin.user.js` so existing Tampermonkey and Torn PDA installs keep auto-updating. Saved API keys and settings stay on the existing `twin_*` storage keys. On Tampermonkey, click **API Key** or **Set Torn API Key**, or use the Tampermonkey menu item **Set Torn API Key**. A Public key is enough. Torn PDA can still inject its key automatically.

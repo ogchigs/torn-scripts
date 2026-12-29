@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Grassy Knoll OC Assistant
 // @namespace    grassy-knoll-14821
-// @version      1.4.3
+// @version      1.4.4
 // @updateURL    https://raw.githubusercontent.com/ogchigs/torn-scripts/main/gk-oc-assistant.user.js
 // @downloadURL  https://raw.githubusercontent.com/ogchigs/torn-scripts/main/gk-oc-assistant.user.js
 // @description  Grassy Knoll [14821] only: CPR vs faction minimums on OC slots, item reminders, best-seat suggestions that keep crimes filling, a faction OC pulse, a leader view, ready-time reminders, and a Join Guard. Talks to api.torn.com, plus Discord only when you send a bug report.
@@ -55,7 +55,7 @@
   // =====================================================================
   const Core = (function () {
     const FACTION_ID = 14821;
-    const VERSION = '1.4.3';
+    const VERSION = '1.4.4';
     const MEMBERSHIP_TTL_MS = 6 * 60 * 60 * 1000;
     const OC_DATA_TTL_MS = 90 * 1000;              // refresh your slot CPRs while the tab is visible
     const OC_CATALOG_TTL_MS = 24 * 60 * 60 * 1000;
@@ -1476,14 +1476,29 @@
     return Array.from(panels);
   }
 
+  // Largest ancestor of this role header that still contains only that one slot.
+  // PDA nests the header inside extra wrappers; stopping at the first wrapper___
+  // match (or walking up to the crime panel) paints the wrong node.
+  function slotRoot(header, panel) {
+    let best = header.parentElement || header;
+    let el = header.parentElement;
+    while (el && el !== panel && el !== document.body) {
+      const headers = el.querySelectorAll('[class*="slotHeader___"]');
+      if (headers.length !== 1) break;
+      best = el;
+      el = el.parentElement;
+    }
+    return best;
+  }
+
   function readSlotCards(panel) {
     const crimeName = (first(panel, SEL.crimeTitle) || {}).textContent || '';
     return all(panel, SEL.slotHeader).map((header) => {
-      const card = header.closest('[class*="wrapper___"]') || header.parentElement;
+      const card = slotRoot(header, panel);
       const roleEl = first(header, SEL.roleTitle);
       const cprEl = first(header, SEL.cpr);
       return {
-        card, crimeName: crimeName.trim(),
+        card, header, crimeName: crimeName.trim(),
         label: roleEl ? roleEl.textContent.trim() : '',
         shownCpr: cprEl ? Core.toNumber(cprEl.textContent) : NaN,
         joinable: !!first(card, SEL.joinButton) || /\bjoin\b/i.test(card.textContent || '')
@@ -1495,7 +1510,9 @@
     if (!state.member || !state.settings.enabled || !onCrimesTab() || !isActivelyViewing()) return;
     const panels = findCrimePanels();
     panels.forEach((panel) => {
-      readSlotCards(panel).forEach((info) => {
+      const infos = readSlotCards(panel);
+      const roots = [];
+      infos.forEach((info) => {
         if (!info.joinable) return;
         const api = Core.matchSlot(state.slots, info.crimeName, info.label, info.shownCpr);
         const cpr = Number.isFinite(info.shownCpr) ? info.shownCpr : (api ? api.cpr : NaN);
@@ -1504,7 +1521,12 @@
         const slot = Object.assign({}, api || { crimeName: info.crimeName, label: info.label, difficulty, item: null, weight: 0 },
           { cpr, required, status: Core.classify(cpr, required, state.settings.borderlineMargin) });
         cardInfo.set(info.card, slot);
+        roots.push(info.card);
         paintCard(info.card, slot);
+      });
+      // Drop labels left on the crime panel or on a previous slot root.
+      Array.from(panel.querySelectorAll('.gk-badge')).forEach((badge) => {
+        if (!roots.some((root) => root.contains(badge))) badge.remove();
       });
     });
     if (state.slots.length && !panels.length && !state.layoutWarned) {
@@ -1513,17 +1535,20 @@
     } else if (panels.length && state.layoutWarned) { state.layoutWarned = false; setStatusNote(''); }
   }
 
-  function paintCard(card, slot) {
-    const sig = [slot.status, slot.cpr, slot.required, slot.item ? slot.item.available : '', state.settings.highlight, state.settings.itemReminder].join('|');
-    if (card.dataset.gkSig === sig) return;
-    card.dataset.gkSig = sig;
-    card.classList.remove('gk-good', 'gk-borderline', 'gk-low');
-    const old = card.querySelector(':scope > .gk-badge');
-    if (old) old.remove();
-    if (!state.settings.highlight && !(state.settings.itemReminder && slot.item)) return;
-    if (state.settings.highlight && slot.status !== 'unknown') card.classList.add('gk-' + slot.status);
-    const badge = document.createElement('div');
-    badge.className = 'gk-badge';
+  function isSlotLabel(node) {
+    return !!(node && node.nodeType === 1 && node.classList && node.classList.contains('gk-badge'));
+  }
+
+  function slotLabels(card) {
+    return Array.from(card.querySelectorAll('.gk-badge')).filter(isSlotLabel);
+  }
+
+  function setClass(el, name, on) {
+    if (on) { if (!el.classList.contains(name)) el.classList.add(name); }
+    else if (el.classList.contains(name)) el.classList.remove(name);
+  }
+
+  function badgeText(slot) {
     const parts = [];
     if (state.settings.highlight) {
       parts.push('You ' + slot.cpr + '% / GK min ' + Core.formatRequired(slot.required));
@@ -1531,9 +1556,45 @@
     if (state.settings.itemReminder && slot.item) {
       parts.push('Needs ' + slot.item.name + (slot.item.consumed ? ' (used up)' : ' (kept)') + (slot.item.available ? ' \u2713' : ' \u2717 missing'));
     }
-    badge.textContent = parts.join(' \u00b7 ');
-    if (slot.item && !slot.item.available) badge.classList.add('gk-missing');
-    card.appendChild(badge);
+    return parts.join(' \u00b7 ');
+  }
+
+  function paintCard(card, slot) {
+    if (!card || card.nodeType !== 1 || !card.tagName) return;
+    const wantBadge = !!(state.settings.highlight || (state.settings.itemReminder && slot.item));
+    const text = wantBadge ? badgeText(slot) : '';
+    const missing = !!(slot.item && !slot.item.available);
+    const statusClass = (state.settings.highlight && slot.status !== 'unknown') ? ('gk-' + slot.status) : '';
+    const labels = slotLabels(card);
+    const sig = [slot.status, slot.cpr, slot.required, slot.item ? slot.item.available : '', state.settings.highlight, state.settings.itemReminder, text].join('|');
+
+    ['gk-good', 'gk-borderline', 'gk-low'].forEach((name) => setClass(card, name, name === statusClass));
+
+    if (!wantBadge) {
+      labels.forEach((node) => node.remove());
+      if (card.dataset.gkSig !== sig) card.dataset.gkSig = sig;
+      return;
+    }
+
+    let badge = labels[0] || null;
+    for (let i = 1; i < labels.length; i++) labels[i].remove();
+
+    if (badge && card.dataset.gkSig === sig && badge.textContent === text && badge.getAttribute('data-gk-slot-label') === '1' && badge.classList.contains('gk-missing') === missing) {
+      return;
+    }
+
+    if (!badge) {
+      badge = document.createElement('div');
+      badge.className = 'gk-badge';
+      badge.setAttribute('data-gk-slot-label', '1');
+      card.appendChild(badge);
+    } else {
+      if (badge.getAttribute('data-gk-slot-label') !== '1') badge.setAttribute('data-gk-slot-label', '1');
+      if (badge.parentElement !== card) card.appendChild(badge);
+    }
+    if (badge.textContent !== text) badge.textContent = text;
+    setClass(badge, 'gk-missing', missing);
+    if (card.dataset.gkSig !== sig) card.dataset.gkSig = sig;
   }
 
   // Intercept only. After the user confirms, they must click Join themselves within 30s.
@@ -1837,7 +1898,7 @@
       .gk-good{outline:3px solid #2e9e44!important;border-radius:6px}
       .gk-borderline{outline:3px solid #e0a800!important;border-radius:6px}
       .gk-low{outline:3px solid #d93025!important;border-radius:6px}
-      .gk-badge{font:11px/1.3 Arial,sans-serif;margin:3px 4px;padding:2px 4px;border-radius:4px;background:#1f3d2b;color:#e8f5e9}
+      .gk-badge{display:block;box-sizing:border-box;max-width:100%;font:11px/1.3 Arial,sans-serif;margin:3px 4px;padding:2px 4px;border-radius:4px;background:#1f3d2b;color:#e8f5e9;white-space:normal;overflow-wrap:anywhere;word-break:break-word}
       .gk-badge.gk-missing,.gk-missing{color:#ffb4ab}
       #gk-fab{position:fixed;right:12px;bottom:70px;z-index:99998;background:#2f5d3a;color:#fff;border:1px solid #9fd3a8;border-radius:16px;padding:6px 10px;font:bold 12px Arial;cursor:pointer}
       .gk-overlay{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:99999;display:flex;align-items:center;justify-content:center}
@@ -1869,7 +1930,7 @@
       .gk-modal,.gk-panel{background:#131d24!important;border-color:#527b69!important;font-size:14px}
       .gk-modal input:not([type=checkbox]),.gk-modal textarea,.gk-modal select,.gk-modal button{color:#eef5f1!important;background:#24343c!important;border:1px solid #617b79!important;font-size:14px}
       .gk-modal a,.gk-panel a{color:#a9e4c0!important;text-decoration:underline}
-      .gk-hint,.gk-tos,.gk-why,.gk-badge{font-size:13px!important}.gk-modal .gk-missing,.gk-panel .gk-missing{color:#ffb4ab!important}
+      .gk-hint,.gk-tos,.gk-why,.gk-badge{font-size:13px!important}.gk-badge{display:block!important;box-sizing:border-box!important;max-width:100%!important;white-space:normal!important;overflow-wrap:anywhere!important;word-break:break-word!important;overflow:visible!important}.gk-modal .gk-missing,.gk-panel .gk-missing{color:#ffb4ab!important}
       .gk-modal button{min-height:36px}.gk-panel{max-width:calc(100vw - 24px);box-sizing:border-box}
       #gk-fab{position:fixed!important;top:max(8px,env(safe-area-inset-top))!important;bottom:auto!important;right:12px!important;left:auto!important;transform:none!important;z-index:100010!important;min-height:36px!important;padding:6px 12px!important;color:#fff!important;background:#2f5d3a!important}
       #gk-fab.gk-oc-inline{position:static!important;inset:auto!important;transform:none!important;display:inline-flex!important;align-items:center!important;justify-content:center!important;margin:6px 8px!important;vertical-align:middle!important;min-height:32px!important}
@@ -1905,10 +1966,14 @@
     if (observer || !document.body) return;
     observer = new MutationObserver((muts) => {
       if (!isActivelyViewing()) return;
-      const OURS = '.gk-badge, .gk-overlay, #gk-fab, #gk-panel';
-      const ours = (n) => n.nodeType === 1 && (n.matches(OURS) || !!n.closest(OURS));
+      const OURS = '.gk-badge, [data-gk-slot-label], .gk-overlay, #gk-fab, #gk-panel, #gk-css';
+      const ours = (n) => {
+        if (!n) return false;
+        if (n.nodeType === 3) return !!(n.parentElement && n.parentElement.closest(OURS));
+        return n.nodeType === 1 && ((n.matches && n.matches(OURS)) || !!(n.closest && n.closest(OURS)));
+      };
       const nodes = (m) => Array.from(m.addedNodes).concat(Array.from(m.removedNodes));
-      if (muts.every((m) => (m.target.closest && m.target.closest(OURS)) || (nodes(m).length && nodes(m).every(ours)))) return;
+      if (muts.every((m) => (m.target && ours(m.target)) || (nodes(m).length && nodes(m).every(ours)))) return;
       schedule();
     });
     observer.observe(document.body, { childList: true, subtree: true });

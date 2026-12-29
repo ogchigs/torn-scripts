@@ -15,7 +15,7 @@ const scripts = [
   { file: 'poker-hud.user.js', name: 'Shark', version: '2.3.4' },
   { file: 'twin.user.js', name: 'Angler', version: '1.9.6' },
   { file: 'gk-company-desk.user.js', name: 'Grassy Knoll Company Desk', version: '4.7.3' },
-  { file: 'gk-oc-assistant.user.js', name: 'Grassy Knoll OC Assistant', version: '1.4.3' },
+  { file: 'gk-oc-assistant.user.js', name: 'Grassy Knoll OC Assistant', version: '1.4.4' },
   { file: 'gk-war-targets.user.js', name: 'Grassy Knoll War Targets', version: '2.0.6' },
   { file: 'marlin.user.js', name: 'Marlin', version: '1.1.1' },
 ];
