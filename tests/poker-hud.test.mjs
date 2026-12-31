@@ -12,12 +12,14 @@ const source = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.
 test('userscript stays local, read-only, and free of innerHTML writes', () => {
   assert.match(source, /@name\s+Shark\s*$/m);
   assert.doesNotMatch(source, /@name\s+Shark - Torn Poker HUD/);
-  assert.match(source, /@version\s+2\.3\.4/);
-  assert.match(source, /VERSION = '2\.3\.4'/);
+  assert.match(source, /@version\s+2\.4\.0/);
+  assert.match(source, /VERSION = '2\.4\.0'/);
   assert.match(source, /@updateURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/poker-hud\.user\.js/);
   assert.match(source, /@downloadURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/poker-hud\.user\.js/);
   assert.match(source, /@connect\s+deepwater-discord-bot\.grassyknoll\.workers\.dev/);
+  assert.match(source, /@connect\s+orcafortorn\.com/);
   assert.match(source, /deepwater-discord-bot\.grassyknoll\.workers\.dev\/api\/bug-report/);
+  assert.match(source, /https:\/\/orcafortorn\.com\/api\/shark\/hands/);
   assert.doesNotMatch(source, /api\.torn\.com/);
   assert.doesNotMatch(source, /\.click\s*\(/);
   assert.doesNotMatch(source, /dispatchEvent/);
@@ -828,8 +830,8 @@ test('extractSeatUserId reads XID anchors, data ids, and player-<userId> while i
   assert.equal(Core.extractSeatUserId(null), null);
 });
 
-test('Shark 2.3.4 stays a poker HUD without mug or exit-monitor controls', () => {
-  assert.equal(Core.VERSION, '2.3.4');
+test('Shark 2.4.0 stays a poker HUD without mug or exit-monitor controls', () => {
+  assert.equal(Core.VERSION, '2.4.0');
   assert.equal(Core.detectTableExits, undefined);
   assert.equal(Core.watchingSummary, undefined);
   assert.doesNotMatch(source, /High-stakes exit alerts/);
@@ -850,4 +852,308 @@ test('Shark 2.3.4 stays a poker HUD without mug or exit-monitor controls', () =>
   assert.match(source, /No Torn API key is required/);
   assert.doesNotMatch(source, /api\.torn\.com/);
   assert.doesNotMatch(source, /###PDA-APIKEY###/);
+});
+
+function seat(opts) {
+  return {
+    id: opts.id,
+    name: opts.name,
+    position: opts.position || '',
+    stack: opts.stack,
+    bet: opts.bet || 0,
+    cards: opts.cards || [],
+    isHero: !!opts.isHero,
+    folded: !!opts.folded,
+    inactive: !!opts.inactive,
+    userId: opts.userId || null,
+  };
+}
+
+function tableSnap(opts) {
+  const heroCards = opts.hero || [];
+  const board = opts.board || [];
+  return {
+    hero: heroCards,
+    board,
+    pot: opts.pot || 0,
+    street: board.length >= 5 ? 'river' : board.length === 4 ? 'turn' : board.length === 3 ? 'flop' : 'preflop',
+    seats: opts.seats,
+    actions: Object.assign({
+      heroTurn: false,
+      callAmount: 0,
+      canCheck: false,
+    }, opts.actions || {}),
+    activeVillains: 1,
+  };
+}
+
+function baseSeats(heroStack, heroBet, heroFolded) {
+  return [
+    seat({ id: 'player-1', name: 'Hero', position: 'BTN', stack: heroStack, bet: heroBet || 0, isHero: true, folded: !!heroFolded, cards: ['As', 'Kh'], userId: '2133812' }),
+    seat({ id: 'player-2', name: 'Villain', position: 'BB', stack: 980, bet: 20 }),
+  ];
+}
+
+test('hand logger defaults, notice copy, and share toggle live in Shark UI', () => {
+  assert.equal(Core.HAND_SHARE_NOTICE, 'Shark saves the hands you play and sends them to Deepwater so Shark can get smarter. No API keys or passwords are sent. You can turn this off in settings.');
+  assert.match(source, /shareHands:\s*true/);
+  assert.match(source, /if \(settings\.shareHands == null\) settings\.shareHands = true/);
+  assert.match(source, /Share my hands to improve Shark/);
+  assert.match(source, /Export hands/);
+  assert.match(source, /Saved hands/);
+  assert.match(source, /handShareNotice/);
+  assert.match(source, /HAND_SHARE_NOTICE/);
+  assert.match(source, /noticeOk/);
+  assert.match(source, /anonymous:\s*true/);
+  assert.match(source, /credentials:\s*'omit'/);
+  assert.doesNotMatch(source, /Save my hands so Shark can learn/);
+  assert.doesNotMatch(source, /Also send my hands to Deepwater/);
+  const logger = Core.createHandLogger({ version: '2.4.0', now: () => 1 });
+  assert.equal(logger.isEnabled(), true);
+});
+
+test('hand logger records a fold, a decision, and chip result', () => {
+  let now = Date.parse('2026-12-31T12:00:00.000Z');
+  const logger = Core.createHandLogger({ version: '2.4.0', now: () => now });
+  const start = tableSnap({
+    hero: ['As', 'Kh'],
+    pot: 30,
+    seats: baseSeats(1000, 0, false),
+    actions: { heroTurn: true, callAmount: 20, canCheck: false },
+  });
+  logger.observe(start, {
+    now,
+    advice: { action: 'FOLD', amount: 0, reason: 'too weak', equity: 0.22, odds: 0.4, spr: 10 },
+    villainTags: ['NIT'],
+  });
+  now += 1000;
+  const folded = tableSnap({
+    hero: ['As', 'Kh'],
+    pot: 30,
+    seats: baseSeats(1000, 0, true),
+    actions: { heroTurn: false, callAmount: 0 },
+  });
+  logger.observe(folded, { now });
+  now += 1000;
+  const done = tableSnap({
+    hero: [],
+    board: [],
+    pot: 0,
+    seats: [
+      seat({ id: 'player-1', name: 'Hero', position: 'BTN', stack: 980, bet: 0, isHero: true, cards: [] }),
+      seat({ id: 'player-2', name: 'Villain', position: 'BB', stack: 1020, bet: 0 }),
+    ],
+  });
+  const closed = logger.observe(done, { now });
+  assert.ok(closed, 'folded preflop hand should still be saved');
+  assert.equal(closed.hero.cards.join(''), 'AsKh');
+  assert.equal(closed.hero.position, 'BTN');
+  assert.equal(closed.script_version, '2.4.0');
+  assert.equal(closed.decisions.length, 1);
+  assert.equal(closed.decisions[0].rec_action, 'FOLD');
+  assert.equal(closed.decisions[0].hero_action, 'fold');
+  assert.equal(closed.decisions[0].villain_tags[0], 'NIT');
+  assert.ok(closed.actions.some((a) => a.action === 'fold' && a.name === 'Hero'));
+  assert.equal(closed.result.net, -20);
+  assert.equal(closed.result.showdown, false);
+  assert.equal(logger.getHands().length, 1);
+  const again = logger.observe(start, { now: now + 1, advice: { action: 'WAIT' } });
+  assert.equal(again, null);
+});
+
+test('hand logger result math ignores a mid-hand top-up', () => {
+  assert.equal(Core.computeHandNet(1000, 1200, 0), 200);
+  assert.equal(Core.computeHandNet(1000, 1700, 500), 200);
+  let now = Date.parse('2026-12-31T13:00:00.000Z');
+  const logger = Core.createHandLogger({ version: '2.4.0', now: () => now });
+  logger.observe(tableSnap({
+    hero: ['Ah', 'Ad'],
+    pot: 30,
+    seats: baseSeats(1000, 0, false),
+  }), { now });
+  now += 500;
+  logger.observe(tableSnap({
+    hero: ['Ah', 'Ad'],
+    pot: 30,
+    seats: baseSeats(1500, 0, false),
+  }), { now });
+  now += 500;
+  logger.observe(tableSnap({
+    hero: ['Ah', 'Ad'],
+    board: ['2c', '7d', '9h', '3s', 'Jc'],
+    pot: 200,
+    seats: baseSeats(1480, 20, false),
+    actions: { heroTurn: true, callAmount: 0, canCheck: true },
+  }), { now, advice: { action: 'RAISE', amount: 120, reason: 'value', equity: 0.9, odds: 0, spr: 7 } });
+  now += 500;
+  const closed = logger.observe(tableSnap({
+    hero: [],
+    pot: 0,
+    seats: [
+      seat({ id: 'player-1', name: 'Hero', position: 'BTN', stack: 1700, bet: 0, isHero: true }),
+      seat({ id: 'player-2', name: 'Villain', position: 'BB', stack: 800, bet: 0 }),
+    ],
+  }), { now });
+  assert.ok(closed);
+  assert.equal(closed.result.net, 200);
+});
+
+test('hand logger drops a mid-hand reload and marks a table change incomplete', () => {
+  let now = Date.parse('2026-12-31T14:00:00.000Z');
+  const reload = Core.createHandLogger({ version: '2.4.0', now: () => now });
+  reload.observe(tableSnap({
+    hero: ['Qc', 'Qd'],
+    board: ['2c', '7d', '9h'],
+    pot: 80,
+    seats: baseSeats(900, 0, false),
+  }), { now });
+  const skipped = reload.observe(tableSnap({
+    hero: [],
+    pot: 0,
+    seats: baseSeats(900, 0, false),
+  }), { now: now + 1000 });
+  assert.equal(skipped, null);
+  assert.equal(reload.getHands().length, 0);
+
+  const logger = Core.createHandLogger({ version: '2.4.0', now: () => now });
+  logger.observe(tableSnap({
+    hero: ['Qc', 'Qd'],
+    pot: 30,
+    seats: baseSeats(1000, 0, false),
+  }), { now });
+  const closed = logger.observe(tableSnap({
+    hero: ['Qc', 'Qd'],
+    pot: 30,
+    seats: [
+      seat({ id: 'player-8', name: 'OtherA', position: 'BTN', stack: 500, bet: 0 }),
+      seat({ id: 'player-9', name: 'OtherB', position: 'BB', stack: 500, bet: 10 }),
+    ],
+  }), { now: now + 1000 });
+  assert.ok(closed);
+  assert.equal(closed.incomplete, true);
+});
+
+test('hand logger sit-out does not start a hand', () => {
+  const logger = Core.createHandLogger({ version: '2.4.0', now: () => Date.parse('2026-12-31T15:00:00.000Z') });
+  logger.observe(tableSnap({
+    hero: [],
+    pot: 0,
+    seats: [
+      seat({ id: 'player-1', name: 'Hero', position: 'BTN', stack: 1000, isHero: true, inactive: true }),
+      seat({ id: 'player-2', name: 'Villain', position: 'BB', stack: 1000 }),
+    ],
+  }), {});
+  assert.equal(logger.current(), null);
+  assert.equal(logger.getHands().length, 0);
+});
+
+test('hand log cap evicts oldest hands and export strips sync flags', () => {
+  const hands = [];
+  for (let i = 0; i < 5; i++) {
+    hands.push({
+      hand_id: 'h' + i,
+      ts: '2026-12-31T00:00:0' + i + '.000Z',
+      table: { sb: 10, bb: 20, seats: 2, dealt: 2 },
+      hero: { seat: 'player-1', position: 'BTN', stack: 1000, cards: ['As', 'Kh'] },
+      board: { flop: [], turn: null, river: null },
+      actions: [],
+      decisions: [],
+      showdown: [],
+      result: { net: 0, showdown: false, won_without_showdown: false },
+      script_version: '2.4.0',
+      _synced: i < 2,
+    });
+  }
+  const capped = Core.evictHandLog(hands, 3, 1500000);
+  assert.equal(capped.length, 3);
+  assert.equal(capped[0].hand_id, 'h2');
+  const tiny = Core.evictHandLog(hands, 2000, 80);
+  assert.ok(tiny.length < hands.length);
+  const exported = Core.exportHandLog(capped, '2.4.0');
+  assert.equal(exported.v, 1);
+  assert.equal(exported.script_version, '2.4.0');
+  assert.equal(exported.hands.length, 3);
+  assert.equal(exported.hands[0]._synced, undefined);
+  assert.equal(exported.hands[0].hand_id, 'h2');
+  assert.ok(exported.hands[0].hero.cards);
+});
+
+test('hand sync payload, batching, backoff, and response handling', () => {
+  const payload = Core.buildHandSyncPayload({
+    version: '2.4.0',
+    install_id: '11111111-2222-4333-8444-555555555555',
+    torn_id: 2133812,
+  }, [{
+    hand_id: 'abc',
+    ts: '2026-12-31T12:00:00.000Z',
+    table: { sb: 10, bb: 20, seats: 6, dealt: 5 },
+    hero: { seat: 'player-1', position: 'CO', stack: 5000, cards: ['As', 'Kd'] },
+    board: { flop: ['2c', '7d', '9h'], turn: null, river: null },
+    actions: [],
+    decisions: [],
+    showdown: [],
+    result: { net: -20, showdown: false, won_without_showdown: false },
+    script_version: '2.4.0',
+    _synced: false,
+  }]);
+  assert.deepEqual(Object.keys(payload), ['v', 'client', 'hands']);
+  assert.equal(payload.v, 1);
+  assert.equal(payload.client.script, 'shark');
+  assert.equal(payload.client.version, '2.4.0');
+  assert.equal(payload.client.install_id, '11111111-2222-4333-8444-555555555555');
+  assert.equal(payload.client.torn_id, 2133812);
+  assert.equal(payload.hands[0]._synced, undefined);
+  assert.equal(JSON.stringify(payload).includes('api'), false);
+
+  const many = [];
+  for (let i = 0; i < 51; i++) many.push({ hand_id: 'n' + i, _synced: false });
+  assert.equal(Core.takeHandSyncBatch(many, 50).length, 50);
+  assert.equal(Core.shouldFlushHandSync(5, 0, 'few'), true);
+  assert.equal(Core.shouldFlushHandSync(1, 1000, 'timer'), false);
+  assert.equal(Core.shouldFlushHandSync(1, Core.HAND_SYNC_INTERVAL_MS, 'timer'), true);
+  assert.equal(Core.shouldFlushHandSync(1, 0, 'hide'), true);
+  assert.equal(Core.nextHandSyncDelay(0), 2000);
+  assert.equal(Core.nextHandSyncDelay(1), 4000);
+  assert.ok(Core.nextHandSyncDelay(20) <= 300000);
+
+  const ok = Core.interpretHandSyncResponse(200, '{"ok":true,"stored":2,"duplicates":1}');
+  assert.equal(ok.ok, true);
+  assert.equal(ok.stored, 2);
+  assert.equal(ok.duplicates, 1);
+  const drop = Core.interpretHandSyncResponse(400, '{"ok":false}');
+  assert.equal(drop.drop, true);
+  assert.equal(drop.retry, false);
+  const limited = Core.interpretHandSyncResponse(429, '');
+  assert.equal(limited.retry, true);
+  assert.equal(limited.drop, false);
+  const server = Core.interpretHandSyncResponse(503, '');
+  assert.equal(server.retry, true);
+});
+
+test('turning share off stops the logger from saving new hands', () => {
+  const logger = Core.createHandLogger({ version: '2.4.0', enabled: true, now: () => Date.parse('2026-12-31T16:00:00.000Z') });
+  logger.observe(tableSnap({
+    hero: ['2c', '7d'],
+    pot: 30,
+    seats: baseSeats(1000, 0, false),
+  }), {});
+  logger.setEnabled(false);
+  logger.observe(tableSnap({
+    hero: [],
+    pot: 0,
+    seats: baseSeats(980, 0, true),
+  }), {});
+  assert.equal(logger.getHands().length, 0);
+  logger.setEnabled(true);
+  logger.observe(tableSnap({
+    hero: ['9c', '9d'],
+    pot: 30,
+    seats: baseSeats(980, 0, false),
+  }), {});
+  logger.observe(tableSnap({
+    hero: [],
+    pot: 0,
+    seats: baseSeats(960, 0, true),
+  }), {});
+  assert.equal(logger.getHands().length, 1);
 });

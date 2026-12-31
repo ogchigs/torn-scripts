@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Shark
 // @namespace    https://github.com/ogchigs/torn-scripts
-// @version      2.3.4
-// @description  Read-only Torn PDA & desktop Texas Hold'em HUD: profile-weighted equity, exploitative advice, board danger, showdown memory, table softness, and on-screen action highlighting. Bug reports send only when you tap Send to Discord.
+// @version      2.4.0
+// @description  Read-only Torn PDA & desktop Texas Hold'em HUD: profile-weighted equity, exploitative advice, board danger, showdown memory, table softness, and on-screen action highlighting. Hands are saved and sent to Deepwater so Shark can improve; turn that off in settings. Bug reports send only when you tap Send to Discord.
 // @author       OGChigs
 // @match        *://www.torn.com/page.php?sid=holdem*
 // @match        *://torn.com/page.php?sid=holdem*
@@ -15,19 +15,20 @@
 // @grant        GM_setClipboard
 // @grant        GM_xmlhttpRequest
 // @connect      deepwater-discord-bot.grassyknoll.workers.dev
+// @connect      orcafortorn.com
 // @run-at       document-idle
 // @updateURL    https://raw.githubusercontent.com/ogchigs/torn-scripts/main/poker-hud.user.js
 // @downloadURL  https://raw.githubusercontent.com/ogchigs/torn-scripts/main/poker-hud.user.js
 // ==/UserScript==
 
 // Display-only Hold'em HUD. Reads the table already on screen. Never clicks, never
-// asks for an API key, and never talks to the Torn API. Storage stays on this device.
-// The only network call is an optional bug report you send yourself.
+// asks for an API key, and never talks to the Torn API. Hand sharing is on by default
+// and can be turned off in settings. No API keys or passwords are sent.
 
 (function () {
   'use strict';
 
-  const VERSION = '2.3.4';
+  const VERSION = '2.4.0';
   const INACTIVE_SEAT_RE = /\b(fold(?:ed)?|waiting\s*bb|wait(?:ing)?\s+for\s+bb|sit(?:ting)?\s*out|away|joining|empty|open\s*seat|bust(?:ed)?|out)\b/i;
   const HIGHLIGHT_CLASSES = [
     'shark-btn-highlight',
@@ -2267,6 +2268,724 @@
       return /messages\.php/i.test(s) && /(?:^|[?#&\/])XID=2133812\b/i.test(s);
     }
 
+  const HAND_LOG_CAP = 2000;
+  const HAND_LOG_BYTE_BUDGET = 1500000;
+  const HAND_SYNC_BATCH = 50;
+  const HAND_SYNC_FEW = 5;
+  const HAND_SYNC_INTERVAL_MS = 2 * 60 * 1000;
+  const HAND_SYNC_URL = 'https://orcafortorn.com/api/shark/hands';
+  const HAND_SYNC_HOST = 'orcafortorn.com';
+  const HAND_SHARE_NOTICE = 'Shark saves the hands you play and sends them to Deepwater so Shark can get smarter. No API keys or passwords are sent. You can turn this off in settings.';
+
+  function fnv1a(text) {
+    let h = 2166136261;
+    const s = String(text || '');
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return ('00000000' + (h >>> 0).toString(16)).slice(-8);
+  }
+
+  function hashHandId(table, ts, heroCards, extra) {
+    const t = table || {};
+    const cards = Array.isArray(heroCards) ? heroCards.join('') : String(heroCards || '');
+    const raw = [t.sb || 0, t.bb || 0, t.seats || 0, t.dealt || 0, ts || '', cards, extra || ''].join('|');
+    return fnv1a(raw) + fnv1a(raw.split('').reverse().join(''));
+  }
+
+  function isoUtc(ms) {
+    const n = Number(ms);
+    const d = new Date(Number.isFinite(n) ? n : Date.now());
+    return d.toISOString();
+  }
+
+  function heroSeatOf(snap) {
+    return ((snap && snap.seats) || []).find((s) => s && s.isHero) || null;
+  }
+
+  function heroChips(seat) {
+    if (!seat) return null;
+    const stack = seat.stack == null || !Number.isFinite(Number(seat.stack)) ? null : Number(seat.stack);
+    const bet = Number(seat.bet) || 0;
+    if (stack == null) return bet || null;
+    return stack + bet;
+  }
+
+  function dealtInSeats(snap) {
+    return ((snap && snap.seats) || []).filter((s) => s && (s.name || s.id) && !s.inactive);
+  }
+
+  function inferHandBlinds(snap) {
+    const seats = (snap && snap.seats) || [];
+    const sbSeat = seats.find((s) => s.position === 'SB');
+    const bbSeat = seats.find((s) => s.position === 'BB');
+    let sb = 0;
+    let bb = 0;
+    if (snap && snap.street === 'preflop') {
+      if (sbSeat && sbSeat.bet > 0) sb = Number(sbSeat.bet) || 0;
+      if (bbSeat && bbSeat.bet > 0) bb = Number(bbSeat.bet) || 0;
+    }
+    if (!bb) {
+      const posted = seats.map((s) => Number(s.bet) || 0).filter((n) => n > 0).sort((a, b) => a - b);
+      if (posted.length >= 2 && posted[posted.length - 1] > posted[0]) {
+        if (!sb) sb = posted[0];
+        bb = posted[1] || posted[posted.length - 1];
+      } else if (posted.length) {
+        bb = posted[posted.length - 1];
+      }
+    }
+    if (!sb && bb) sb = Math.round(bb / 2);
+    return { sb: sb || 0, bb: bb || 0 };
+  }
+
+  function tableInfoFromSnap(snap) {
+    const blinds = inferHandBlinds(snap);
+    const seats = ((snap && snap.seats) || []).filter((s) => s && (s.name || s.id));
+    return {
+      sb: blinds.sb,
+      bb: blinds.bb,
+      seats: seats.length,
+      dealt: dealtInSeats(snap).length,
+    };
+  }
+
+  function tableKeyFromInfo(table) {
+    const t = table || {};
+    return [t.sb || 0, t.bb || 0, t.seats || 0].join(':');
+  }
+
+  function boardRecord(cards) {
+    const board = (cards || []).slice(0, 5);
+    return {
+      flop: board.slice(0, 3),
+      turn: board[3] || null,
+      river: board[4] || null,
+    };
+  }
+
+  function publicHandRecord(hand) {
+    if (!hand || typeof hand !== 'object') return null;
+    const out = {
+      hand_id: hand.hand_id,
+      ts: hand.ts,
+      table: hand.table,
+      hero: hand.hero,
+      board: hand.board,
+      actions: hand.actions || [],
+      decisions: hand.decisions || [],
+      showdown: hand.showdown || [],
+      result: hand.result || { net: null, showdown: false, won_without_showdown: false },
+      script_version: hand.script_version,
+    };
+    if (hand.incomplete) out.incomplete = true;
+    return out;
+  }
+
+  function evictHandLog(hands, cap, byteBudget) {
+    const list = Array.isArray(hands) ? hands.slice() : [];
+    const max = Math.max(1, Number(cap) || HAND_LOG_CAP);
+    const budget = Math.max(1000, Number(byteBudget) || HAND_LOG_BYTE_BUDGET);
+    while (list.length > max) list.shift();
+    while (list.length) {
+      let size = 0;
+      try { size = JSON.stringify(list).length; } catch (e) { size = budget + 1; }
+      if (size <= budget) break;
+      list.shift();
+    }
+    return list;
+  }
+
+  function exportHandLog(hands, version) {
+    return {
+      v: 1,
+      script_version: String(version || VERSION),
+      exported_at: isoUtc(Date.now()),
+      hands: (hands || []).map(publicHandRecord).filter(Boolean),
+    };
+  }
+
+  function buildHandSyncPayload(client, hands) {
+    const c = client && typeof client === 'object' ? client : {};
+    let tornId = c.torn_id;
+    if (tornId == null || tornId === '') tornId = null;
+    else {
+      const n = Number(tornId);
+      tornId = Number.isFinite(n) ? n : null;
+    }
+    return {
+      v: 1,
+      client: {
+        script: 'shark',
+        version: String(c.version || VERSION),
+        install_id: String(c.install_id || ''),
+        torn_id: tornId,
+      },
+      hands: (hands || []).map(publicHandRecord).filter(Boolean),
+    };
+  }
+
+  function interpretHandSyncResponse(status, bodyText) {
+    const code = Number(status) || 0;
+    let data = null;
+    try { data = bodyText ? JSON.parse(String(bodyText)) : null; } catch (e) { data = null; }
+    if (code >= 200 && code < 300) {
+      return {
+        ok: true,
+        retry: false,
+        drop: false,
+        status: code,
+        stored: data && data.stored != null ? Number(data.stored) : 0,
+        duplicates: data && data.duplicates != null ? Number(data.duplicates) : 0,
+      };
+    }
+    if (code === 429 || code >= 500 || code === 0) {
+      return { ok: false, retry: true, drop: false, status: code };
+    }
+    if (code >= 400 && code < 500) {
+      return { ok: false, retry: false, drop: true, status: code };
+    }
+    return { ok: false, retry: true, drop: false, status: code };
+  }
+
+  function nextHandSyncDelay(failures) {
+    const n = Math.max(0, Number(failures) || 0);
+    return Math.min(5 * 60 * 1000, 2000 * Math.pow(2, n));
+  }
+
+  function shouldFlushHandSync(unsyncedCount, msSinceLast, reason) {
+    const n = Math.max(0, Number(unsyncedCount) || 0);
+    if (!n) return false;
+    if (reason === 'hide' || reason === 'unload' || reason === 'manual') return true;
+    if (n >= HAND_SYNC_FEW) return true;
+    if (Number(msSinceLast) >= HAND_SYNC_INTERVAL_MS) return true;
+    return false;
+  }
+
+  function takeHandSyncBatch(hands, limit) {
+    const max = Math.max(1, Number(limit) || HAND_SYNC_BATCH);
+    return (hands || []).filter((h) => h && !h._synced && !h._dropped).slice(0, max);
+  }
+
+  function randomInstallId() {
+    try {
+      if (typeof crypto !== 'undefined' && crypto && typeof crypto.randomUUID === 'function') {
+        return crypto.randomUUID();
+      }
+    } catch (e) { /* fall through */ }
+    const bytes = [];
+    for (let i = 0; i < 16; i++) bytes.push(Math.floor(Math.random() * 256));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = bytes.map((b) => ('0' + b.toString(16)).slice(-2)).join('');
+    return hex.slice(0, 8) + '-' + hex.slice(8, 12) + '-' + hex.slice(12, 16) + '-' + hex.slice(16, 20) + '-' + hex.slice(20);
+  }
+
+  function handSyncGmRequest() {
+    if (typeof GM_xmlhttpRequest === 'function') return GM_xmlhttpRequest;
+    try {
+      if (typeof GM !== 'undefined' && GM) return GM.xmlHttpRequest || GM.xmlhttpRequest || null;
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+
+  function sendHandSync(payload, transports) {
+    const body = JSON.stringify(payload || {});
+    const url = HAND_SYNC_URL;
+    const gmFn = transports && Object.prototype.hasOwnProperty.call(transports, 'gmRequest')
+      ? transports.gmRequest
+      : handSyncGmRequest();
+    const fetchFn = transports && Object.prototype.hasOwnProperty.call(transports, 'fetch')
+      ? transports.fetch
+      : (typeof fetch === 'function' ? fetch : null);
+
+    function viaGm() {
+      if (typeof gmFn !== 'function') return Promise.reject(new Error('GM_xmlhttpRequest unavailable'));
+      return new Promise(function (resolve, reject) {
+        try {
+          gmFn({
+            method: 'POST',
+            url: url,
+            headers: { 'Content-Type': 'application/json' },
+            data: body,
+            anonymous: true,
+            timeout: 15000,
+            onload: function (res) { resolve({ status: res && res.status, text: (res && res.responseText) || '' }); },
+            onerror: function () { reject(new Error('network')); },
+            ontimeout: function () { reject(new Error('timeout')); },
+          });
+        } catch (e) { reject(e); }
+      });
+    }
+
+    function viaFetch() {
+      if (typeof fetchFn !== 'function') return Promise.reject(new Error('fetch unavailable'));
+      return fetchFn(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: body,
+        credentials: 'omit',
+      }).then(function (res) {
+        const read = res && typeof res.text === 'function' ? res.text() : Promise.resolve((res && res.text) || '');
+        return Promise.resolve(read).then(function (text) {
+          return { status: res.status, text: text };
+        });
+      });
+    }
+
+    const first = typeof gmFn === 'function' ? viaGm : viaFetch;
+    const second = first === viaGm ? viaFetch : viaGm;
+    return first().catch(function () { return second(); }).then(function (res) {
+      return interpretHandSyncResponse(res.status, res.text);
+    }).catch(function () {
+      return interpretHandSyncResponse(0, '');
+    });
+  }
+
+  function parsePokerLogLine(line, seats) {
+    const text = String(line || '').replace(/\s+/g, ' ').trim();
+    if (!text) return null;
+    const list = seats || [];
+    let seat = null;
+    for (let i = 0; i < list.length; i++) {
+      const name = String((list[i] && list[i].name) || '').trim();
+      if (name && text.indexOf(name) !== -1) {
+        if (!seat || name.length > String(seat.name || '').length) seat = list[i];
+      }
+    }
+    if (!seat) return null;
+    let action = '';
+    if (/posts?\s+(the\s+)?(small|big)\s+blind|\bposts?\b/i.test(text) && /blind/i.test(text)) action = 'post';
+    else if (/\ball[\s-]*in\b/i.test(text)) action = 'allin';
+    else if (/\bfolds?\b/i.test(text)) action = 'fold';
+    else if (/\bchecks?\b/i.test(text)) action = 'check';
+    else if (/\braises?\b/i.test(text)) action = 'raise';
+    else if (/\bbets?\b/i.test(text)) action = 'bet';
+    else if (/\bcalls?\b/i.test(text)) action = 'call';
+    if (!action) return null;
+    const amount = parseCurrency(text) || 0;
+    return {
+      seat: seat.id || seat.name || '',
+      position: seat.position || '',
+      name: seat.name || '',
+      action,
+      amount,
+    };
+  }
+
+  function actionKey(entry) {
+    return [entry.street, entry.seat, entry.action, entry.amount || 0].join('|');
+  }
+
+  function inferActionsFromSnaps(prev, snap) {
+    const out = [];
+    if (!snap) return out;
+    const street = snap.street || streetFromBoard(snap.board);
+    const potBefore = prev ? (Number(prev.pot) || 0) : (Number(snap.pot) || 0);
+    const prevSeats = {};
+    ((prev && prev.seats) || []).forEach((s) => { if (s && (s.id || s.name)) prevSeats[s.id || s.name] = s; });
+    const prevMax = ((prev && prev.seats) || []).reduce((m, s) => Math.max(m, Number(s.bet) || 0), 0);
+    const blinds = inferHandBlinds(snap);
+    ((snap.seats) || []).forEach((seat) => {
+      if (!seat || !(seat.name || seat.id)) return;
+      const key = seat.id || seat.name;
+      const before = prevSeats[key];
+      const base = {
+        street,
+        seat: seat.id || seat.name || '',
+        position: seat.position || '',
+        name: seat.name || '',
+        pot_before: potBefore,
+      };
+      if (before && !before.folded && seat.folded && !seat.inactive) {
+        out.push(Object.assign({}, base, { action: 'fold', amount: 0 }));
+      }
+      const prevBet = before ? (Number(before.bet) || 0) : 0;
+      const nextBet = Number(seat.bet) || 0;
+      if (nextBet > prevBet) {
+        const added = nextBet - prevBet;
+        let action = 'call';
+        const allIn = seat.stack === 0 || seat.stack === '0';
+        if (allIn) action = 'allin';
+        else if (street === 'preflop' && prevBet === 0 && (seat.position === 'SB' || seat.position === 'BB') && (nextBet === blinds.sb || nextBet === blinds.bb || nextBet <= blinds.bb)) action = 'post';
+        else if (nextBet > prevMax) action = prevMax > 0 || street === 'preflop' ? 'raise' : 'bet';
+        else action = 'call';
+        if (street !== 'preflop' && prevMax === 0 && !allIn) action = 'bet';
+        out.push(Object.assign({}, base, { action, amount: added }));
+      }
+    });
+    if (prev && prev.street && snap.street && prev.street !== snap.street) {
+      const prevStreetMax = ((prev.seats) || []).reduce((m, s) => Math.max(m, Number(s.bet) || 0), 0);
+      ((prev.seats) || []).forEach((seat) => {
+        if (!seat || seat.folded || seat.inactive) return;
+        const now = ((snap.seats) || []).find((s) => (s.id || s.name) === (seat.id || seat.name));
+        if (!now || now.folded) return;
+        if ((Number(seat.bet) || 0) === 0 && prevStreetMax === 0) {
+          out.push({
+            street: prev.street,
+            seat: seat.id || seat.name || '',
+            position: seat.position || '',
+            name: seat.name || '',
+            action: 'check',
+            amount: 0,
+            pot_before: Number(prev.pot) || 0,
+          });
+        }
+      });
+    }
+    return out;
+  }
+
+  function inferHeroAction(prev, snap) {
+    const hero = heroSeatOf(snap);
+    const prevHero = prev ? heroSeatOf(prev) : null;
+    if (!hero) return { action: '', amount: 0 };
+    if (hero.folded && !(prevHero && prevHero.folded)) return { action: 'fold', amount: 0 };
+    const prevBet = prevHero ? (Number(prevHero.bet) || 0) : 0;
+    const nextBet = Number(hero.bet) || 0;
+    const toCall = prev && prev.actions ? (Number(prev.actions.callAmount) || 0) : 0;
+    if (hero.stack === 0 && nextBet >= prevBet && (nextBet > prevBet || toCall > 0)) {
+      return { action: 'allin', amount: Math.max(0, nextBet - prevBet) || toCall };
+    }
+    if (nextBet > prevBet) {
+      const added = nextBet - prevBet;
+      const prevMax = ((prev && prev.seats) || []).reduce((m, s) => Math.max(m, Number(s.bet) || 0), 0);
+      if (toCall <= 0 && nextBet > prevMax) {
+        return { action: snap.street === 'preflop' ? 'raise' : 'bet', amount: added };
+      }
+      if (nextBet > prevMax) return { action: 'raise', amount: added };
+      return { action: 'call', amount: added };
+    }
+    if (prev && prev.actions && prev.actions.heroTurn && snap.actions && !snap.actions.heroTurn) {
+      if (toCall <= 0) return { action: 'check', amount: 0 };
+      return { action: 'call', amount: toCall };
+    }
+    return { action: '', amount: 0 };
+  }
+
+  function computeHandNet(startChips, endChips, topups) {
+    if (startChips == null || endChips == null) return null;
+    if (!Number.isFinite(Number(startChips)) || !Number.isFinite(Number(endChips))) return null;
+    return Math.round(Number(endChips) - Number(startChips) - (Number(topups) || 0));
+  }
+
+  function collectShowdown(snap) {
+    const board = (snap && snap.board) || [];
+    const out = [];
+    ((snap && snap.seats) || []).forEach((seat) => {
+      if (!seat || !seat.cards || seat.cards.length < 2) return;
+      out.push({
+        seat: seat.id || seat.name || '',
+        name: seat.name || '',
+        cards: seat.cards.slice(0, 2),
+        hand_desc: board.length >= 3 ? describeHand(seat.cards.slice(0, 2), board) : '',
+      });
+    });
+    return out;
+  }
+
+  function createHandLogger(opts) {
+    const options = opts && typeof opts === 'object' ? opts : {};
+    const version = String(options.version || VERSION);
+    const nowFn = typeof options.now === 'function' ? options.now : function () { return Date.now(); };
+    let enabled = options.enabled !== false;
+    let hands = evictHandLog(options.hands || [], options.cap, options.byteBudget);
+    let current = null;
+    let prev = null;
+    let skipUntilNext = false;
+    let seenLogs = {};
+    let seenActions = {};
+    let lastHeroKey = '';
+    let lastBoardLen = 0;
+    let lastTableKey = '';
+    let startedThisSession = false;
+
+    function rememberAction(entry) {
+      if (!current || !entry || !entry.action) return;
+      const key = actionKey(entry);
+      if (seenActions[key]) return;
+      seenActions[key] = true;
+      current.actions.push(entry);
+    }
+
+    function closePending(heroMove) {
+      if (!current || !current._pending || !current._pending.length) return;
+      const move = heroMove || { action: '', amount: 0 };
+      current._pending.forEach((idx) => {
+        const d = current.decisions[idx];
+        if (!d) return;
+        if (!d.hero_action && move.action) {
+          d.hero_action = move.action;
+          d.hero_amount = move.amount || 0;
+        }
+      });
+      current._pending = [];
+    }
+
+    function snapshotShowdown(snap) {
+      if (!current || !snap) return;
+      const shown = collectShowdown(snap);
+      shown.forEach((row) => {
+        if (!current.showdown.some((s) => s.seat === row.seat && (s.cards || []).join('') === (row.cards || []).join(''))) {
+          current.showdown.push(row);
+        }
+      });
+    }
+
+    function trackTopup(snap) {
+      if (!current) return;
+      const chips = heroChips(heroSeatOf(snap));
+      if (chips == null) return;
+      if (current._lastChips != null && chips > current._lastChips + 1) {
+        const hero = heroSeatOf(snap);
+        const stillInHand = hero && snap.hero && snap.hero.length === 2 && !hero.folded;
+        if (stillInHand) current._topups += chips - current._lastChips;
+      }
+      current._lastChips = chips;
+      current._endChips = chips;
+    }
+
+    function finishHand(snap, reason) {
+      if (!current) return null;
+      closePending(inferHeroAction(prev, snap || prev || {}));
+      if (snap) {
+        snapshotShowdown(snap);
+        trackTopup(snap);
+        current.board = boardRecord(snap.board && snap.board.length ? snap.board : current._boardCards);
+      }
+      const hero = snap ? heroSeatOf(snap) : null;
+      const folded = !!(current._heroFolded || (hero && hero.folded));
+      const boardLen = ((snap && snap.board) || current._boardCards || []).length;
+      const shown = (current.showdown || []).some((s) => s.cards && s.cards.length >= 2 && s.seat !== (current.hero && current.hero.seat));
+      const wentShowdown = !folded && (boardLen >= 5 || shown);
+      const endChips = current._endChips;
+      const net = computeHandNet(current._startChips, endChips, current._topups);
+      current.result = {
+        net,
+        showdown: wentShowdown,
+        won_without_showdown: !folded && !wentShowdown,
+      };
+      if (reason === 'incomplete' || reason === 'table' || reason === 'reload') current.incomplete = true;
+      const saved = publicHandRecord(current);
+      saved._synced = false;
+      saved._dropped = false;
+      const dup = hands.some((h) => h.hand_id === saved.hand_id);
+      current = null;
+      seenLogs = {};
+      seenActions = {};
+      if (!dup && saved.hero && saved.hero.cards && saved.hero.cards.length === 2) {
+        hands.push(saved);
+        hands = evictHandLog(hands, options.cap, options.byteBudget);
+        return saved;
+      }
+      return null;
+    }
+
+    function startHand(snap, tsMs) {
+      const hero = heroSeatOf(snap) || {};
+      const table = tableInfoFromSnap(snap);
+      const ts = isoUtc(tsMs);
+      const cards = (snap.hero || []).slice(0, 2);
+      current = {
+        hand_id: hashHandId(table, ts, cards, hero.id || hero.name || ''),
+        ts,
+        table,
+        hero: {
+          seat: hero.id || hero.name || '',
+          position: hero.position || '',
+          stack: hero.stack == null ? null : Number(hero.stack),
+          cards,
+        },
+        board: boardRecord(snap.board),
+        actions: [],
+        decisions: [],
+        showdown: [],
+        result: { net: null, showdown: false, won_without_showdown: false },
+        script_version: version,
+        _pending: [],
+        _startChips: heroChips(hero),
+        _endChips: heroChips(hero),
+        _lastChips: heroChips(hero),
+        _topups: 0,
+        _heroFolded: false,
+        _boardCards: (snap.board || []).slice(),
+      };
+      seenLogs = {};
+      seenActions = {};
+      lastTableKey = tableKeyFromInfo(table);
+      inferActionsFromSnaps(null, snap).forEach(rememberAction);
+    }
+
+    function maybeDecision(snap, ctx) {
+      if (!current || !snap || !snap.actions || !snap.actions.heroTurn) return;
+      const advice = ctx && ctx.advice;
+      if (!advice || !advice.action || advice.action === 'WAIT') return;
+      const hero = heroSeatOf(snap) || {};
+      const rec = {
+        street: snap.street || streetFromBoard(snap.board),
+        pot: Number(snap.pot) || 0,
+        to_call: Number(snap.actions.callAmount) || 0,
+        stack: hero.stack == null ? null : Number(hero.stack),
+        equity: advice.equity != null ? advice.equity : (ctx && ctx.equity),
+        pot_odds: advice.odds != null ? advice.odds : 0,
+        spr: advice.spr != null ? advice.spr : (ctx && ctx.spr),
+        rec_action: advice.action,
+        rec_amount: advice.amount == null ? 0 : advice.amount,
+        reason: advice.reason || '',
+        villain_tags: (ctx && ctx.villainTags) ? ctx.villainTags.slice() : [],
+        hero_action: '',
+        hero_amount: 0,
+      };
+      const last = current.decisions[current.decisions.length - 1];
+      const sameTurn = last && current._pending && current._pending.length
+        && last.street === rec.street && last.pot === rec.pot && last.to_call === rec.to_call
+        && last.rec_action === rec.rec_action && last.rec_amount === rec.rec_amount;
+      if (sameTurn) {
+        current.decisions[current.decisions.length - 1] = Object.assign({}, last, rec, {
+          hero_action: last.hero_action,
+          hero_amount: last.hero_amount,
+        });
+        return;
+      }
+      current.decisions.push(rec);
+      if (!current._pending) current._pending = [];
+      current._pending.push(current.decisions.length - 1);
+    }
+
+    function observe(snap, ctx) {
+      const context = ctx || {};
+      if (!enabled) {
+        current = null;
+        prev = snap || prev;
+        return null;
+      }
+      if (!snap) return null;
+      const hero = heroSeatOf(snap);
+      const heroCards = snap.hero || [];
+      const heroKey = heroCards.join('');
+      const boardLen = (snap.board || []).length;
+      const table = tableInfoFromSnap(snap);
+      const tableKey = tableKeyFromInfo(table);
+      const sittingOut = !!(hero && hero.inactive && heroCards.length < 2);
+      const newHand = heroKey && heroCards.length === 2 && heroKey !== lastHeroKey
+        && (boardLen === 0 || lastBoardLen > boardLen);
+
+      if (!startedThisSession && heroCards.length === 2 && boardLen > 0) {
+        skipUntilNext = true;
+      }
+      startedThisSession = true;
+
+      if (current) {
+        if ((!current.table.bb && table.bb) || (!current.table.sb && table.sb)) {
+          if (table.sb) current.table.sb = table.sb;
+          if (table.bb) current.table.bb = table.bb;
+          if (table.dealt) current.table.dealt = table.dealt;
+        }
+        const prevIds = ((prev && prev.seats) || []).map((s) => s.id || s.name).filter(Boolean);
+        const nextIds = ((snap.seats) || []).map((s) => s.id || s.name).filter(Boolean);
+        const overlap = nextIds.filter((id) => prevIds.indexOf(id) !== -1).length;
+        const tableChanged = prevIds.length >= 2 && nextIds.length >= 2 && overlap < Math.min(prevIds.length, nextIds.length) / 2;
+        const heroGone = !hero && current.hero && current.hero.cards && current.hero.cards.length === 2;
+        if (tableChanged || heroGone) {
+          const closed = finishHand(snap, 'table');
+          lastHeroKey = heroKey || lastHeroKey;
+          lastBoardLen = boardLen;
+          prev = snap;
+          return closed;
+        }
+      }
+
+      if (current && newHand) {
+        finishHand(prev || snap, 'complete');
+      }
+
+      if (!current && skipUntilNext) {
+        if (newHand && boardLen === 0) skipUntilNext = false;
+        else {
+          lastHeroKey = heroKey || lastHeroKey;
+          lastBoardLen = boardLen;
+          prev = snap;
+          return null;
+        }
+      }
+
+      if (!current && !sittingOut && heroCards.length === 2 && (boardLen === 0 || newHand)) {
+        startHand(snap, context.now != null ? context.now : nowFn());
+      }
+
+      if (current) {
+        if (hero && hero.folded) current._heroFolded = true;
+        if (boardLen) current._boardCards = (snap.board || []).slice();
+        current.board = boardRecord(current._boardCards);
+        inferActionsFromSnaps(prev, snap).forEach(rememberAction);
+        (context.logLines || []).forEach((line) => {
+          if (seenLogs[line]) return;
+          seenLogs[line] = true;
+          const parsed = parsePokerLogLine(line, snap.seats);
+          if (!parsed) return;
+          rememberAction({
+            street: snap.street || streetFromBoard(snap.board),
+            seat: parsed.seat,
+            position: parsed.position,
+            name: parsed.name,
+            action: parsed.action,
+            amount: parsed.amount,
+            pot_before: prev ? (Number(prev.pot) || 0) : (Number(snap.pot) || 0),
+          });
+        });
+        snapshotShowdown(snap);
+        trackTopup(snap);
+        maybeDecision(snap, context);
+        if (prev && prev.actions && prev.actions.heroTurn && (!snap.actions || !snap.actions.heroTurn || (hero && hero.folded))) {
+          closePending(inferHeroAction(prev, snap));
+        }
+      }
+
+      let closed = null;
+      const handOver = current && (
+        (heroCards.length < 2 && boardLen === 0 && lastBoardLen >= 0 && lastHeroKey)
+        || (hero && hero.inactive && current._heroFolded)
+      );
+      if (handOver && heroCards.length < 2 && boardLen === 0) {
+        closed = finishHand(snap, 'complete');
+      }
+
+      lastHeroKey = heroKey || (heroCards.length < 2 && boardLen === 0 ? '' : lastHeroKey);
+      lastBoardLen = boardLen;
+      prev = snap;
+      return closed;
+    }
+
+    function setEnabled(next) {
+      enabled = !!next;
+      if (!enabled) current = null;
+    }
+
+    return {
+      observe,
+      setEnabled,
+      isEnabled: function () { return enabled; },
+      getHands: function () { return hands.slice(); },
+      getPublicHands: function () { return hands.map(publicHandRecord).filter(Boolean); },
+      exportPayload: function () { return exportHandLog(hands, version); },
+      unsyncedHands: function () { return hands.filter((h) => h && !h._synced && !h._dropped); },
+      takeBatch: function (limit) { return takeHandSyncBatch(hands, limit); },
+      markSynced: function (ids) {
+        const set = {};
+        (ids || []).forEach((id) => { set[id] = true; });
+        hands.forEach((h) => { if (h && set[h.hand_id]) h._synced = true; });
+      },
+      dropBatch: function (ids) {
+        const set = {};
+        (ids || []).forEach((id) => { set[id] = true; });
+        hands.forEach((h) => { if (h && set[h.hand_id]) h._dropped = true; });
+      },
+      replaceHands: function (next) { hands = evictHandLog(next || [], options.cap, options.byteBudget); },
+      current: function () { return current; },
+      finishOpen: function (reason) { return finishHand(prev, reason || 'incomplete'); },
+    };
+  }
+
   const Core = {
     VERSION,
     parseCardClass,
@@ -2317,6 +3036,13 @@
     BUG_REPORT_DISCORD_URL, BUG_REPORT_DISCORD_HOST,
     redactBugText, redactBugUrl, createBugRing, formatBugReport, isFreshBugStash, isBugMailCompose,
     applyBugWhatHappened, buildBugReportPayload, interpretBugReportResponse, sendBugReport,
+    HAND_LOG_CAP, HAND_LOG_BYTE_BUDGET, HAND_SYNC_BATCH, HAND_SYNC_FEW, HAND_SYNC_INTERVAL_MS,
+    HAND_SYNC_URL, HAND_SYNC_HOST, HAND_SHARE_NOTICE,
+    hashHandId, inferHandBlinds, tableInfoFromSnap, boardRecord, publicHandRecord,
+    evictHandLog, exportHandLog, buildHandSyncPayload, interpretHandSyncResponse,
+    nextHandSyncDelay, shouldFlushHandSync, takeHandSyncBatch, randomInstallId, sendHandSync,
+    parsePokerLogLine, inferActionsFromSnaps, inferHeroAction, computeHandNet, collectShowdown,
+    createHandLogger, readLogLines,
   };
 
   if (typeof module !== 'undefined' && module.exports) {
@@ -2718,6 +3444,7 @@
         mode: settings.mode,
         iterations: settings.iterations,
         highlightAction: settings.highlightAction !== false,
+        shareHands: settings.shareHands !== false,
         debug: !!settings.debug,
         expanded: !!settings.expanded,
         tracked_players: profileStore && profileStore.order ? profileStore.order.length : 0,
@@ -2737,9 +3464,12 @@
     debug: false,
     expanded: false,
     highlightAction: true,
+    shareHands: true,
     pos: null,
   }, storeGet('settings', {}));
   if (settings.highlightAction == null) settings.highlightAction = true;
+  if (settings.shareHands == null) settings.shareHands = true;
+  if (storeGet('settings', {}).shareHands == null) storeSet('settings', settings);
 
   let profileStore = storeGet('profiles', { players: {}, order: [] });
   if (!profileStore.players) profileStore = { players: {}, order: [] };
@@ -2755,6 +3485,142 @@
     seenLogs: {},
     dirty: false,
   };
+
+  let installId = storeGet('installId', '');
+  if (!installId || typeof installId !== 'string') {
+    installId = randomInstallId();
+    storeSet('installId', installId);
+  }
+  let noticeDismissed = !!storeGet('handShareNotice', false);
+  let storedHands = storeGet('hands', []);
+  if (!Array.isArray(storedHands)) storedHands = [];
+  const handLogger = createHandLogger({
+    version: VERSION,
+    enabled: settings.shareHands !== false,
+    hands: storedHands,
+  });
+  let syncNote = '';
+  let syncTimer = 0;
+  let syncInFlight = false;
+  let syncFailures = 0;
+  let lastSyncAt = Date.now();
+  let lastHeroTornId = null;
+
+  function saveHands() {
+    const hands = evictHandLog(handLogger.getHands(), HAND_LOG_CAP, HAND_LOG_BYTE_BUDGET);
+    handLogger.replaceHands(hands);
+    storeSet('hands', hands);
+  }
+
+  function heroTornIdFromSnap(snap) {
+    const hero = snap && (snap.seats || []).find((s) => s.isHero);
+    const raw = hero && hero.userId ? Number(hero.userId) : NaN;
+    if (Number.isFinite(raw) && raw >= 100) {
+      lastHeroTornId = raw;
+      return raw;
+    }
+    return lastHeroTornId;
+  }
+
+  function villainTagsFromSnap(snap) {
+    return ((snap && snap.seats) || [])
+      .filter((s) => !s.isHero && !s.folded && !s.inactive)
+      .map((s) => classifyOpponent(profileStore.players[playerKey(s)] || emptyPlayer(s.name)))
+      .filter(Boolean);
+  }
+
+  function scheduleHandSync(reason) {
+    if (settings.shareHands === false) return;
+    const unsynced = handLogger.unsyncedHands();
+    const due = shouldFlushHandSync(unsynced.length, Date.now() - lastSyncAt, reason);
+    if (!due) {
+      if (!syncTimer && unsynced.length) {
+        syncTimer = window.setTimeout(function () {
+          syncTimer = 0;
+          flushHandSync('timer');
+        }, Math.max(1000, HAND_SYNC_INTERVAL_MS - (Date.now() - lastSyncAt)));
+      }
+      return;
+    }
+    flushHandSync(reason);
+  }
+
+  function flushHandSync(reason) {
+    if (settings.shareHands === false) return;
+    if (syncInFlight) return;
+    const batch = handLogger.takeBatch(HAND_SYNC_BATCH);
+    if (!batch.length) return;
+    if (reason !== 'hide' && reason !== 'unload' && !shouldFlushHandSync(handLogger.unsyncedHands().length, Date.now() - lastSyncAt, reason) && reason !== 'retry') {
+      return;
+    }
+    syncInFlight = true;
+    const ids = batch.map((h) => h.hand_id);
+    const payload = buildHandSyncPayload({
+      version: VERSION,
+      install_id: installId,
+      torn_id: lastHeroTornId,
+    }, batch);
+    sendHandSync(payload).then(function (result) {
+      syncInFlight = false;
+      lastSyncAt = Date.now();
+      if (result && result.ok) {
+        handLogger.markSynced(ids);
+        saveHands();
+        syncFailures = 0;
+        syncNote = '';
+        if (handLogger.unsyncedHands().length) scheduleHandSync('few');
+        if (settings.expanded && tab === 'settings') renderDrawer();
+        return;
+      }
+      if (result && result.drop) {
+        handLogger.dropBatch(ids);
+        saveHands();
+        syncFailures = 0;
+        syncNote = 'Some hands could not be sent. They stay on this device.';
+        if (settings.expanded && tab === 'settings') renderDrawer();
+        return;
+      }
+      syncFailures += 1;
+      const wait = nextHandSyncDelay(syncFailures);
+      if (syncTimer) window.clearTimeout(syncTimer);
+      syncTimer = window.setTimeout(function () {
+        syncTimer = 0;
+        flushHandSync('retry');
+      }, wait);
+    }).catch(function () {
+      syncInFlight = false;
+      syncFailures += 1;
+      const wait = nextHandSyncDelay(syncFailures);
+      if (syncTimer) window.clearTimeout(syncTimer);
+      syncTimer = window.setTimeout(function () {
+        syncTimer = 0;
+        flushHandSync('retry');
+      }, wait);
+    });
+  }
+
+  function observeHandLog(snap) {
+    heroTornIdFromSnap(snap);
+    if (settings.shareHands === false) {
+      handLogger.setEnabled(false);
+      return;
+    }
+    handLogger.setEnabled(true);
+    const before = handLogger.getHands().length;
+    handLogger.observe(snap, {
+      advice: lastAdvice,
+      equity: lastEquity && lastEquity.equity,
+      spr: lastAdvice && lastAdvice.spr,
+      villainTags: villainTagsFromSnap(snap),
+      logLines: readLogLines(document),
+    });
+    if (handLogger.getHands().length !== before) {
+      saveHands();
+      scheduleHandSync('few');
+    } else if (handLogger.unsyncedHands().length) {
+      scheduleHandSync('timer');
+    }
+  }
 
   let lastSnap = null;
   let lastAdvice = null;
@@ -3085,6 +3951,11 @@
     '.drawerhead b { font-size: 15px; letter-spacing: .04em; }',
     '.badges { position: fixed; inset: 0; pointer-events: none; z-index: 2147482000; }',
     '.badge { position: absolute; pointer-events: none; font: 10px/1 system-ui, sans-serif; padding: 2px 5px; border-radius: 6px; background: rgba(20,17,13,.88); color: #f4efe4; border: 1px solid #c9a227; }',
+    '.notice { margin-top: 6px; width: min(390px, calc(100vw - 12px)); background: #16130f; border: 1px solid #c9a227; border-radius: 12px; padding: 8px; }',
+    '.notice p { margin: 0 0 8px; }',
+    '.notice button, .sharebtn { min-height: 40px; width: 100%; border-radius: 8px; border: 1px solid #c9a227; background: #c9a227; color: #1a1406; font-weight: 700; cursor: pointer; }',
+    'label.share { display: flex; align-items: flex-start; gap: 8px; margin: 8px 0; }',
+    'label.share input { margin-top: 3px; }',
   ].join('\n');
 
   const host = document.createElement('div');
@@ -3106,7 +3977,13 @@
   pill.append(actEl, eqEl, oddsEl, outsEl, softEl, expBtn);
   const drawer = h('div', { class: 'drawer' });
   drawer.hidden = true;
-  wrap.append(pill, drawer);
+  const notice = h('div', { class: 'notice' });
+  const noticeText = h('p');
+  noticeText.textContent = HAND_SHARE_NOTICE;
+  const noticeOk = h('button', { type: 'button' }, 'OK');
+  notice.append(noticeText, noticeOk);
+  notice.hidden = noticeDismissed;
+  wrap.append(pill, notice, drawer);
   const badges = h('div', { class: 'badges' });
   shadow.append(wrap, badges);
   document.documentElement.appendChild(host);
@@ -3262,6 +4139,31 @@
   function renderSettingsTab() {
     const box = h('div');
     box.append(h('div', { class: 'note' }, 'No Torn API key is required. Shark reads only the Hold\'em table already on this page and never calls the Torn API.'));
+    const shareLabel = h('label', { class: 'share' });
+    const share = h('input', { type: 'checkbox' });
+    share.checked = settings.shareHands !== false;
+    share.addEventListener('change', function () {
+      settings.shareHands = share.checked;
+      saveSettings();
+      handLogger.setEnabled(settings.shareHands !== false);
+      if (settings.shareHands !== false) scheduleHandSync('few');
+      renderDrawer();
+    });
+    shareLabel.append(share, document.createTextNode(' Share my hands to improve Shark'));
+    box.append(shareLabel);
+    box.append(h('div', { class: 'muted' }, 'When this is on, Shark saves the hands you play and sends them to Deepwater. No API keys or passwords are sent.'));
+    const savedCount = handLogger.getHands().length;
+    box.append(h('div', { class: 'row' }, h('span', { class: 'muted' }, 'Saved hands'), h('b', {}, String(savedCount))));
+    const exportBtn = h('button', { class: 'sharebtn', type: 'button' }, 'Export hands');
+    exportBtn.addEventListener('click', function () {
+      const payload = JSON.stringify(handLogger.exportPayload());
+      bugCopyText(payload).then(function (ok) {
+        syncNote = ok ? 'Hands copied as JSON.' : 'Copy failed. Try again.';
+        renderDrawer();
+      });
+    });
+    box.append(exportBtn);
+    if (syncNote) box.append(h('div', { class: 'muted' }, syncNote));
     box.append(h('div', { class: 'muted' }, 'Mode'));
     const mode = h('select');
     ['tight', 'balanced', 'aggressive'].forEach((m) => {
@@ -3398,6 +4300,7 @@
     lastSnap = snap;
     if (changed) analyze(snap);
     else lastSoftness = computeTableSoftness(snap.seats, profileStore);
+    observeHandLog(snap);
     renderPill();
     renderBadges(snap);
     applyActionHighlight(snap, lastAdvice);
@@ -3428,6 +4331,24 @@
     settings.pos = { left: wrap.offsetLeft, top: wrap.offsetTop };
     saveSettings();
     drag = null;
+  });
+
+  noticeOk.addEventListener('click', function (ev) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    noticeDismissed = true;
+    notice.hidden = true;
+    storeSet('handShareNotice', true);
+  });
+
+  function flushHandsOnLeave() {
+    if (settings.shareHands === false) return;
+    flushHandSync('hide');
+  }
+  window.addEventListener('pagehide', flushHandsOnLeave);
+  window.addEventListener('beforeunload', flushHandsOnLeave);
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'hidden') flushHandsOnLeave();
   });
 
   placeWrap();
