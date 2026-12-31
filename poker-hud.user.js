@@ -1764,10 +1764,23 @@
     return events;
   }
 
+  function isGameStartLine(line) {
+    return /game\b.*\bstarted\b/i.test(String(line || ''));
+  }
+
+  function currentHandLogLines(logLines) {
+    const lines = logLines || [];
+    let start = 0;
+    for (let i = 0; i < lines.length; i++) {
+      if (isGameStartLine(lines[i])) start = i + 1;
+    }
+    return lines.slice(start);
+  }
+
   function raiseEventsFromLog(logLines, seats, bigBlind) {
     const events = [];
     let maxBet = Math.max(0, Number(bigBlind) || 0);
-    (logLines || []).forEach((line) => {
+    currentHandLogLines(logLines).forEach((line) => {
       const parsed = parsePokerLogLine(line, seats);
       if (!parsed) return;
       if (isBlindPostAction(parsed, bigBlind)) {
@@ -1790,26 +1803,49 @@
     return events;
   }
 
-  function fallbackRaiseCount(seats, bigBlind, hero) {
+  function fallbackRaiseLadder(seats, bigBlind) {
     const bb = Math.max(0, Number(bigBlind) || 0);
+    const openGuess = bb * 2.5;
+    const raisers = (seats || []).filter((s) => (Number(s && s.bet) || 0) > bb)
+      .map((s) => ({ seat: s, bet: Number(s.bet) || 0 }))
+      .sort((a, b) => a.bet - b.bet);
     const levels = [];
-    (seats || []).forEach((s) => {
-      const bet = Number(s && s.bet) || 0;
-      if (bet > bb && levels.indexOf(bet) < 0) levels.push(bet);
+    raisers.forEach((row) => {
+      if (levels.indexOf(row.bet) < 0) levels.push(row.bet);
     });
     levels.sort((a, b) => a - b);
-    if (!levels.length) return 0;
-    let count = 1;
-    for (let i = 1; i < levels.length; i++) {
-      if (levels[i] + 1e-9 >= levels[i - 1] * 2.4) count += 1;
-      else count += 1;
+    if (!levels.length) return { count: 0, opener: null, last: null, levels: [] };
+    let count = 0;
+    let prev = bb;
+    if (levels[0] + 1e-9 >= openGuess * 2.4) {
+      count += 1;
+      prev = openGuess;
     }
-    const heroBet = Number(hero && hero.bet) || 0;
-    const maxBet = levels[levels.length - 1];
-    if (heroBet > bb && maxBet + 1e-9 >= heroBet * 2.4) {
-      count = Math.max(count, heroBet <= bb * 4.5 ? 2 : 3);
+    levels.forEach((level) => {
+      if (level > prev + 1e-9) {
+        count += 1;
+        prev = level;
+      }
+    });
+    const lastBet = levels[levels.length - 1];
+    const lastRow = raisers.find((row) => row.bet === lastBet) || null;
+    let openerRow = null;
+    if (levels[0] < openGuess * 2.4) {
+      openerRow = raisers.find((row) => row.bet === levels[0]) || null;
+    } else if (count >= 3 && levels.length >= 2) {
+      const threeBetLevel = levels[levels.length - 2];
+      openerRow = raisers.find((row) => row.bet === lastBet && row.bet !== threeBetLevel) || lastRow;
     }
-    return count;
+    return {
+      count,
+      opener: openerRow ? openerRow.seat : null,
+      last: lastRow ? lastRow.seat : null,
+      levels,
+    };
+  }
+
+  function fallbackRaiseCount(seats, bigBlind) {
+    return fallbackRaiseLadder(seats, bigBlind).count;
   }
 
   function collectPreflopRaises(snap, bigBlind, extra) {
@@ -1837,17 +1873,18 @@
       return false;
     });
     const counted = collectPreflopRaises(snap, bb, extra);
+    const fallback = counted.events.length ? null : fallbackRaiseLadder(seats, bb);
     let raiseCount = counted.events.length;
-    if (!raiseCount && maxBet > (bb || 0)) raiseCount = fallbackRaiseCount(seats, bb, hero);
+    if (!raiseCount && maxBet > (bb || 0)) raiseCount = fallback ? fallback.count : 0;
     const openerEvent = counted.events[0] || null;
     const lastEvent = counted.events.length ? counted.events[counted.events.length - 1] : null;
     const raisers = seats.filter((s) => (Number(s.bet) || 0) > (bb || 0) && (Number(s.bet) || 0) === maxBet && maxBet > (bb || 0));
     const opener = openerEvent
       ? (seats.find((s) => (s.id || s.name) === openerEvent.seat || s.name === openerEvent.name) || openerEvent)
-      : (raisers[0] || null);
+      : ((fallback && fallback.opener) || null);
     const lastRaiserSeat = lastEvent
       ? (seats.find((s) => (s.id || s.name) === lastEvent.seat || s.name === lastEvent.name) || lastEvent)
-      : (raisers[0] || null);
+      : ((fallback && fallback.last) || raisers[0] || null);
     const unopened = maxBet <= (bb || maxBet) && !limpers.length;
     const lastRaiserIsHero = !!(lastEvent ? lastEvent.isHero : (lastRaiserSeat && lastRaiserSeat.isHero));
     return {
@@ -2151,7 +2188,7 @@
         return finish(adviceBase(input, { action: 'CHECK', canCheck: true, reason: 'Check multiway: ' + (desc || 'medium hand'), spot: 'cbet' }));
       }
       if (sprInfo.potControl && onePair && !station && !tptk) {
-        return finish(adviceBase(input, { action: 'CHECK', canCheck: true, reason: sprInfo.reason || 'Pot control with one pair', spot: 'cbet' }));
+        return finish(adviceBase(input, { action: 'CHECK', canCheck: true, reason: sprInfo.reason || 'Pot control with one pair', spot: 'potcontrol' }));
       }
       if (valueHand || made >= 3 || equity >= 0.70) {
         let frac = station ? 0.85 : (texture.dry ? 0.33 : texture.wet ? 0.7 : tier.fraction);
@@ -3729,13 +3766,13 @@
     }
     if (!seat) return null;
     let action = '';
-    if (/posts?\s+(the\s+)?(small|big)\s+blind|\bposts?\b/i.test(text) && /blind/i.test(text)) action = 'post';
+    if (/\b(posts?|posted)\b/i.test(text) && /blind/i.test(text)) action = 'post';
     else if (/\ball[\s-]*in\b/i.test(text)) action = 'allin';
-    else if (/\bfolds?\b/i.test(text)) action = 'fold';
-    else if (/\bchecks?\b/i.test(text)) action = 'check';
-    else if (/\braises?\b/i.test(text)) action = 'raise';
+    else if (/\b(folds?|folded)\b/i.test(text)) action = 'fold';
+    else if (/\b(checks?|checked)\b/i.test(text)) action = 'check';
+    else if (/\b(raises?|raised)\b/i.test(text)) action = 'raise';
     else if (/\bbets?\b/i.test(text)) action = 'bet';
-    else if (/\bcalls?\b/i.test(text)) action = 'call';
+    else if (/\b(calls?|called)\b/i.test(text)) action = 'call';
     if (!action) return null;
     const amount = parseCurrency(text) || 0;
     return {
@@ -4197,6 +4234,7 @@
     detectNoPreflopText,
     parseMaxBuyInText,
     detectPreflopSpot,
+    raiseEventsFromLog,
     continueVsThreeBet,
     heroWasPreflopAggressor,
     heroIsInPosition,

@@ -1665,3 +1665,126 @@ test('c-bet advice applies only when hero made the last preflop raise', () => {
   assert.doesNotMatch(caller.reason, /c-bet/i);
   assert.notEqual(caller.spot, 'cbet');
 });
+
+test('past-tense Torn log lines parse as raises, posts, calls, folds, and checks', () => {
+  const seats = [
+    { id: 'player-1', name: 'Ken', position: 'BTN', isHero: true },
+    { id: 'player-2', name: 'Bob', position: 'BB' },
+    { id: 'player-3', name: 'Sam', position: 'SB' },
+  ];
+  assert.equal(Core.parsePokerLogLine('Ken raised $250', seats).action, 'raise');
+  assert.equal(Core.parsePokerLogLine('Bob posted big blind $100', seats).action, 'post');
+  assert.equal(Core.parsePokerLogLine('Sam folded', seats).action, 'fold');
+  assert.equal(Core.parsePokerLogLine('Bob called $250', seats).action, 'call');
+  assert.equal(Core.parsePokerLogLine('Ken checked', seats).action, 'check');
+  assert.equal(Core.parsePokerLogLine('Ken bet $400', seats).action, 'bet');
+  assert.equal(Core.parsePokerLogLine('Ken raises $250', seats).action, 'raise');
+  const spot = Core.detectPreflopSpot({
+    seats: [
+      { id: 'player-1', name: 'Ken', position: 'BTN', bet: 250, isHero: true },
+      { id: 'player-2', name: 'Bob', position: 'BB', bet: 1000 },
+      { id: 'player-3', name: 'Sam', position: 'SB', bet: 50, folded: true },
+    ],
+    logLines: [
+      'Sam posted small blind $50',
+      'Bob posted big blind $100',
+      'Ken raised $250',
+      'Sam folded',
+      'Bob raised $1000',
+    ],
+  }, 100);
+  assert.equal(spot.raiseCount, 2);
+  assert.equal(spot.facing3Bet, true);
+  assert.equal(spot.raiseSource, 'log');
+});
+
+test('raise log counting ignores earlier hands before the last Game started line', () => {
+  const seats = [
+    { id: 'player-1', name: 'Hero', position: 'BTN', bet: 10, isHero: true },
+    { id: 'player-2', name: 'Cutoff', position: 'CO', bet: 25 },
+    { id: 'player-3', name: 'BigBlind', position: 'BB', bet: 10 },
+  ];
+  const logLines = [
+    'Game 1001 started',
+    'BigBlind posted big blind $10',
+    'Cutoff raised $25',
+    'BigBlind raised $100',
+    'Cutoff raised $240',
+    'Game 1002 started',
+    'BigBlind posted big blind $10',
+    'Cutoff raised $25',
+  ];
+  const spot = Core.detectPreflopSpot({ seats, logLines }, 10);
+  assert.equal(spot.raiseCount, 1);
+  assert.equal(spot.facingRaise, true);
+  assert.equal(spot.facing3Bet, false);
+  assert.equal(spot.facing4Bet, false);
+  assert.equal(spot.openerPos, 'CO');
+  [
+    ['As', 'Jd'],
+    ['Th', 'Td'],
+    ['Ks', 'Qd'],
+    ['7s', '6s'],
+  ].forEach((cards) => {
+    const advice = preflopAdvice({
+      heroCards: cards, position: 'BTN', seatCount: 6, openerPos: spot.openerPos,
+      facingRaise: spot.facingRaise, facing3Bet: spot.facing3Bet, facing4Bet: spot.facing4Bet,
+      callAmount: 25, pot: 40, canCheck: false, inPosition: true,
+    });
+    assert.ok(advice.action === 'CALL' || advice.action === 'RAISE', cards.join('') + ' should continue vs a CO open');
+    assert.doesNotMatch(advice.reason, /Fold vs 4-bet/);
+  });
+});
+
+test('bet-size fallback detects a 22bb 4-bet and keeps the original opener', () => {
+  const seats = [
+    { id: 'player-1', name: 'Cutoff', position: 'CO', bet: 220 },
+    { id: 'player-2', name: 'Hero', position: 'BB', bet: 100, isHero: true },
+    { id: 'player-3', name: 'Small', position: 'SB', bet: 5, folded: true },
+  ];
+  const fallback = Core.detectPreflopSpot({ seats }, 10);
+  assert.equal(fallback.raiseSource, 'fallback');
+  assert.equal(fallback.raiseCount, 3);
+  assert.equal(fallback.facing4Bet, true);
+  assert.equal(fallback.facing3Bet, false);
+  assert.equal(fallback.openerPos, 'CO');
+
+  const logged = Core.detectPreflopSpot({
+    seats,
+    logLines: [
+      'Small posted small blind $5',
+      'Hero posted big blind $10',
+      'Cutoff raised $25',
+      'Hero raised $100',
+      'Cutoff raised $220',
+    ],
+  }, 10);
+  assert.equal(logged.raiseCount, 3);
+  assert.equal(logged.openerPos, 'CO');
+
+  [['Qh', 'Qs'], ['As', 'Kd'], ['Jh', 'Jd'], ['As', 'Qs']].forEach((cards) => {
+    const fromFallback = preflopAdvice({
+      heroCards: cards, position: 'BB', seatCount: 6,
+      facing3Bet: fallback.facing3Bet, facing4Bet: fallback.facing4Bet,
+      callAmount: 120, pot: 340, canCheck: false, inPosition: false,
+    });
+    const fromLog = preflopAdvice({
+      heroCards: cards, position: 'BB', seatCount: 6,
+      facing3Bet: logged.facing3Bet, facing4Bet: logged.facing4Bet,
+      callAmount: 120, pot: 340, canCheck: false, inPosition: false,
+    });
+    assert.equal(fromFallback.action, fromLog.action, cards.join(''));
+    assert.equal(fromFallback.reason, fromLog.reason, cards.join(''));
+  });
+});
+
+test('non-aggressor pot control is labeled as a pot-control check', () => {
+  const advice = Core.adviseAction({
+    equity: 0.58, pot: 100, callAmount: 0, canCheck: true, street: 'flop',
+    handCategory: 1, handDesc: 'Top Pair (8 kicker)', boardCards: ['Kc', '7d', '2s'],
+    heroIsAggressor: false, inPosition: false, opponents: 1, spr: 10, stack: 1000,
+  });
+  assert.equal(advice.action, 'CHECK');
+  assert.equal(advice.spot, 'potcontrol');
+  assert.match(advice.reason, /pot control/i);
+});
