@@ -12,7 +12,7 @@ const DISCORD_URL = 'https://deepwater-discord-bot.grassyknoll.workers.dev/api/b
 const DISCORD_HOST = 'deepwater-discord-bot.grassyknoll.workers.dev';
 
 const scripts = [
-  { file: 'poker-hud.user.js', name: 'Shark', version: '2.3.4' },
+  { file: 'poker-hud.user.js', name: 'Shark', version: '2.4.0' },
   { file: 'twin.user.js', name: 'Angler', version: '1.9.6' },
   { file: 'gk-company-desk.user.js', name: 'Grassy Knoll Company Desk', version: '4.7.3' },
   { file: 'gk-oc-assistant.user.js', name: 'Grassy Knoll OC Assistant', version: '1.4.3' },
@@ -65,7 +65,7 @@ for (const script of scripts) {
     assert.match(headerOf(src), new RegExp('@connect\\s+' + DISCORD_HOST.replace(/\./g, '\\.')));
     assert.match(src, /deepwater-discord-bot\.grassyknoll\.workers\.dev\/api\/bug-report/);
     assert.match(src, /GM_xmlhttpRequest/);
-    if (script.file !== 'marlin.user.js') {
+    if (script.file !== 'marlin.user.js' && script.file !== 'poker-hud.user.js') {
       assert.doesNotMatch(src, /Orca/);
       assert.doesNotMatch(src, /orca/);
     } else {

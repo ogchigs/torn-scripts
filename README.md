@@ -25,7 +25,7 @@ node twin/test-model.mjs
 
 ## Shark - Torn Poker HUD
 
-`poker-hud.user.js` is a strictly read-only Texas Hold'em HUD for Torn PDA and desktop Tampermonkey / Violentmonkey. Version 2.3.4 keeps every read on the visible table DOM. Shark does not use the Torn API and does not need an API key. The only network call is an optional bug report you send yourself.
+`poker-hud.user.js` is a strictly read-only Texas Hold'em HUD for Torn PDA and desktop Tampermonkey / Violentmonkey. Version 2.4.0 keeps every read on the visible table DOM. Shark does not use the Torn API and does not need an API key. Hands you play are saved on this device and sent to Deepwater so Shark can improve; turn **Share my hands to improve Shark** off in settings to stop both saving and sending. No API keys or passwords are sent. Bug reports still send only when you tap Send to Discord.
 
 - Live win equity, pot odds, clean outs, SPR, and a color-coded FOLD / CHECK / CALL / RAISE pill
 - Optional on-screen glow on Torn's matching action button for the current Shark recommendation
@@ -36,6 +36,7 @@ node twin/test-model.mjs
 - Table softness score (JUICY / SOFT / NEUTRAL / TOUGH / SHARK TANK) for table selection
 - Persistent opponent profiler (VPIP, PFR, 3-bet, AFq, fold-to-bet, style tags, notes) stored on this device
 - Session hand count and P&L, with a mugger reminder if the stack grows a lot
+- Hand history saved on this device (about the last 2,000 hands) and shared with Deepwater by default, with Export hands in settings
 - No API key, no Torn API calls, no automated clicks
 
 Install: [poker-hud.user.js](https://raw.githubusercontent.com/ogchigs/torn-scripts/main/poker-hud.user.js)
