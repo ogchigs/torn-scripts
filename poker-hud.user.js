@@ -1255,10 +1255,21 @@
   };
   const THREEBET_BLUFF = 'A5s-A2s,76s,65s,54s,KJs,QJs,JTs';
   const THREEBET_BLUFF_TIGHT = 'A5s,A4s';
-  const FOURBET_VALUE = 'KK+,AKs,AKo';
+  const FOURBET_VALUE = 'QQ+,AKs,AKo';
   const FOURBET_BLUFF = 'A5s,A4s';
   const FIVEBET_RANGE = 'KK+,AKs';
   const CALL_VS_3BET = 'JJ-99,AQs,AJs,KQs,AQo,TT,ATs,KJs';
+  const CALL_VS_3BET_BY_POS = {
+    UTG: { ip: 'JJ-88,AQs,AJs,ATs,KQs,AQo', oop: 'JJ-99,AQs,AJs,KQs,AQo' },
+    UTG1: { ip: 'JJ-88,AQs,AJs,ATs,KQs,AQo', oop: 'JJ-99,AQs,AJs,KQs,AQo' },
+    MP: { ip: 'JJ-77,AQs-ATs,KQs,KJs,AQo,AJo', oop: 'JJ-88,AQs,AJs,KQs,AQo,AJo' },
+    LJ: { ip: 'JJ-77,AQs-ATs,KQs,KJs,QJs,AQo,AJo', oop: 'JJ-88,AQs,AJs,KQs,AQo,AJo' },
+    HJ: { ip: 'JJ-66,AQs-A9s,KQs,KJs,QJs,JTs,AQo,AJo,KQo', oop: 'JJ-77,AQs-ATs,KQs,KJs,AQo,AJo,KQo' },
+    CO: { ip: 'JJ-66,AQs-A8s,KQs-KTs,QJs,JTs,T9s,AQo,AJo,KQo', oop: 'JJ-66,AQs-A8s,KQs,KJs,QJs,JTs,AQo,AJo,KQo' },
+    BTN: { ip: 'JJ-22,AQs-A2s,KQs-K9s,QJs,QTs,JTs,T9s,98s,87s,76s,AQo,AJo,ATo,KQo,KJo', oop: 'JJ-55,AQs-A7s,KQs,KJs,QJs,JTs,T9s,AQo,AJo,KQo' },
+    SB: { ip: 'JJ-22,AQs-A2s,KQs-KTs,QJs,JTs,T9s,98s,AQo,AJo,KQo', oop: 'JJ-22,AQs-A5s,KQs-KTs,QJs,JTs,T9s,98s,87s,AQo,AJo,KQo,KJo' },
+    BB: { ip: 'JJ-77,AQs-ATs,KQs,AQo,AJo', oop: 'JJ-88,AQs,AJs,KQs,AQo' },
+  };
   const CALL_VS_4BET = 'QQ,JJ,AKs,AKo,AQs';
   const BB_CALL_VS_LATE = '22+,A2s+,K2s+,Q4s+,J6s+,T6s+,96s+,85s+,75s+,64s+,54s,A2o+,K7o+,Q8o+,J8o+,T8o+,97o+,87o';
   const BB_CALL_VS_EARLY = '22+,A2s+,K8s+,Q9s+,J9s+,T8s+,97s+,87s,76s,65s,A8o+,KTo+,QTo+,JTo,T9o';
@@ -1719,7 +1730,100 @@
     return bb > 0 ? bb * 200 : 0;
   }
 
-  function detectPreflopSpot(snap, bigBlind) {
+  function isBlindPostAction(entry, bigBlind) {
+    if (!entry) return false;
+    if (entry.action === 'post') return true;
+    const amount = Number(entry.amount) || 0;
+    const bb = Math.max(0, Number(bigBlind) || 0);
+    if ((entry.action === 'call' || entry.action === 'bet') && bb > 0 && amount > 0 && amount <= bb
+      && (entry.position === 'SB' || entry.position === 'BB')) return true;
+    return false;
+  }
+
+  function raiseEventsFromActions(actions, bigBlind) {
+    const events = [];
+    let maxBet = Math.max(0, Number(bigBlind) || 0);
+    (actions || []).forEach((entry) => {
+      if (!entry || (entry.street && entry.street !== 'preflop')) return;
+      if (isBlindPostAction(entry, bigBlind)) {
+        maxBet = Math.max(maxBet, Number(entry.amount) || 0);
+        return;
+      }
+      const amount = Number(entry.toAmount != null ? entry.toAmount : entry.amount) || 0;
+      const raised = entry.action === 'raise' || ((entry.action === 'allin' || entry.action === 'bet') && amount > maxBet);
+      if (!raised) return;
+      events.push({
+        seat: entry.seat || '',
+        name: entry.name || '',
+        position: entry.position || '',
+        isHero: !!entry.isHero,
+        amount: amount || maxBet,
+      });
+      maxBet = Math.max(maxBet, amount || maxBet);
+    });
+    return events;
+  }
+
+  function raiseEventsFromLog(logLines, seats, bigBlind) {
+    const events = [];
+    let maxBet = Math.max(0, Number(bigBlind) || 0);
+    (logLines || []).forEach((line) => {
+      const parsed = parsePokerLogLine(line, seats);
+      if (!parsed) return;
+      if (isBlindPostAction(parsed, bigBlind)) {
+        maxBet = Math.max(maxBet, Number(parsed.amount) || 0);
+        return;
+      }
+      const amount = Number(parsed.amount) || 0;
+      const raised = parsed.action === 'raise' || ((parsed.action === 'allin' || parsed.action === 'bet') && amount > maxBet);
+      if (!raised) return;
+      const seat = (seats || []).find((s) => (s.id || s.name) === parsed.seat || s.name === parsed.name) || {};
+      events.push({
+        seat: parsed.seat || '',
+        name: parsed.name || '',
+        position: parsed.position || seat.position || '',
+        isHero: !!seat.isHero,
+        amount: amount || maxBet,
+      });
+      maxBet = Math.max(maxBet, amount || maxBet);
+    });
+    return events;
+  }
+
+  function fallbackRaiseCount(seats, bigBlind, hero) {
+    const bb = Math.max(0, Number(bigBlind) || 0);
+    const levels = [];
+    (seats || []).forEach((s) => {
+      const bet = Number(s && s.bet) || 0;
+      if (bet > bb && levels.indexOf(bet) < 0) levels.push(bet);
+    });
+    levels.sort((a, b) => a - b);
+    if (!levels.length) return 0;
+    let count = 1;
+    for (let i = 1; i < levels.length; i++) {
+      if (levels[i] + 1e-9 >= levels[i - 1] * 2.4) count += 1;
+      else count += 1;
+    }
+    const heroBet = Number(hero && hero.bet) || 0;
+    const maxBet = levels[levels.length - 1];
+    if (heroBet > bb && maxBet + 1e-9 >= heroBet * 2.4) {
+      count = Math.max(count, heroBet <= bb * 4.5 ? 2 : 3);
+    }
+    return count;
+  }
+
+  function collectPreflopRaises(snap, bigBlind, extra) {
+    const seats = ((snap && snap.seats) || []).filter((s) => s && !s.inactive);
+    const actions = (extra && extra.actions) || (snap && (snap.preflopActions || snap.actionLog)) || [];
+    const logLines = (extra && extra.logLines) || (snap && snap.logLines) || [];
+    const fromActions = raiseEventsFromActions(actions, bigBlind);
+    if (fromActions.length) return { events: fromActions, source: 'actions' };
+    const fromLog = raiseEventsFromLog(logLines, seats, bigBlind);
+    if (fromLog.length) return { events: fromLog, source: 'log' };
+    return { events: [], source: 'fallback' };
+  }
+
+  function detectPreflopSpot(snap, bigBlind, extra) {
     const bb = Math.max(0, Number(bigBlind) || 0);
     const seats = ((snap && snap.seats) || []).filter((s) => s && !s.inactive);
     const live = seats.filter((s) => !s.folded);
@@ -1732,23 +1836,52 @@
       if (bb > 0 && bet === bb && s.position !== 'BB') return true;
       return false;
     });
+    const counted = collectPreflopRaises(snap, bb, extra);
+    let raiseCount = counted.events.length;
+    if (!raiseCount && maxBet > (bb || 0)) raiseCount = fallbackRaiseCount(seats, bb, hero);
+    const openerEvent = counted.events[0] || null;
+    const lastEvent = counted.events.length ? counted.events[counted.events.length - 1] : null;
     const raisers = seats.filter((s) => (Number(s.bet) || 0) > (bb || 0) && (Number(s.bet) || 0) === maxBet && maxBet > (bb || 0));
-    const opener = raisers[0] || null;
-    const raiseCount = maxBet > (bb || 0) ? (maxBet >= (bb * 8) ? 3 : maxBet >= (bb * 6) ? 2 : 1) : 0;
+    const opener = openerEvent
+      ? (seats.find((s) => (s.id || s.name) === openerEvent.seat || s.name === openerEvent.name) || openerEvent)
+      : (raisers[0] || null);
+    const lastRaiserSeat = lastEvent
+      ? (seats.find((s) => (s.id || s.name) === lastEvent.seat || s.name === lastEvent.name) || lastEvent)
+      : (raisers[0] || null);
     const unopened = maxBet <= (bb || maxBet) && !limpers.length;
+    const lastRaiserIsHero = !!(lastEvent ? lastEvent.isHero : (lastRaiserSeat && lastRaiserSeat.isHero));
     return {
       limpers: limpers.length,
       limperSeats: limpers,
       opener,
-      openerPos: opener ? opener.position : '',
+      openerPos: (opener && opener.position) || (openerEvent && openerEvent.position) || '',
       maxBet,
       raiseCount,
+      raiseSource: counted.source,
       unopened,
       facingRaise: maxBet > (bb || 0) && (Number(hero.bet) || 0) < maxBet,
-      facing3Bet: raiseCount >= 2,
-      facing4Bet: raiseCount >= 3,
+      facing3Bet: raiseCount === 2 && (Number(hero.bet) || 0) < maxBet,
+      facing4Bet: raiseCount >= 3 && (Number(hero.bet) || 0) < maxBet,
+      lastRaiser: lastRaiserSeat,
+      lastRaiserIsHero,
       liveCount: live.length,
     };
+  }
+
+  function continueVsThreeBet(position, inPosition) {
+    const pos = String(position || 'MP');
+    const row = CALL_VS_3BET_BY_POS[pos] || CALL_VS_3BET_BY_POS.MP;
+    return inPosition ? row.ip : row.oop;
+  }
+
+  function heroWasPreflopAggressor(spot, heroSeat) {
+    if (!spot) return false;
+    if (spot.lastRaiserIsHero) return true;
+    const last = spot.lastRaiser;
+    if (!last || !heroSeat) return false;
+    if (last.isHero) return true;
+    const heroKey = heroSeat.id || heroSeat.name;
+    return !!(heroKey && ((last.id || last.name || last.seat) === heroKey));
   }
 
   function heroIsInPosition(seats, heroSeat) {
@@ -1863,11 +1996,12 @@
     }
 
     if (facing3Bet) {
-      if (rangeHas(FOURBET_VALUE, code) || (!loose && rangeHas(FOURBET_BLUFF, code) && (pos === 'BTN' || pos === 'CO' || pos === 'BB'))) {
+      const lateBluff = pos === 'BTN' || pos === 'CO' || pos === 'HJ' || pos === 'SB' || pos === 'BB';
+      if (rangeHas(FOURBET_VALUE, code) || (!loose && lateBluff && rangeHas(FOURBET_BLUFF, code))) {
         return raiseToBb(input, Math.max(18, Math.round(((Number(input.callAmount) || 0) / (bb || 1)) * 2.3)), '4-bet: ' + code + ' vs 3-bet', { spot: '4bet', chart: 'fourbet' });
       }
-      if (rangeHas(CALL_VS_3BET, code)) {
-        return adviceBase(input, { action: 'CALL', canCheck: false, reason: 'Call 3-bet: ' + code, spot: '3bet', chart: 'call-3bet' });
+      if (rangeHas(continueVsThreeBet(pos, inPosition), code)) {
+        return adviceBase(input, { action: 'CALL', canCheck: false, reason: 'Call 3-bet: ' + code, spot: '3bet', chart: 'call-3bet-' + pos + (inPosition ? '-ip' : '-oop') });
       }
       return adviceBase(input, { action: 'FOLD', canCheck: false, reason: 'Fold vs 3-bet: ' + code + ' as opener', spot: '3bet', chart: 'fold-3bet' });
     }
@@ -2002,7 +2136,7 @@
 
     if (canCheck) {
       if (sprInfo.band === 'low' && sprInfo.commit) {
-        return finish(postflopRaise(input, 1, sprInfo.reason, { spot: 'cbet' }));
+        return finish(postflopRaise(input, 1, sprInfo.reason, { spot: input.heroIsAggressor ? 'cbet' : 'postflop' }));
       }
       if (station && made < 1 && !valueHand) {
         return finish(adviceBase(input, { action: 'CHECK', canCheck: true, reason: 'Eq ' + Math.round(equity * 100) + '% · Check vs station, no bluff', spot: 'cbet' }));
@@ -2024,14 +2158,14 @@
         if (station) frac = Math.max(frac, 0.85);
         const why = station
           ? ('Eq ' + Math.round(equity * 100) + '% · Free check available, value ' + (desc || 'strong hand') + ' · ' + exploitNote(tag, 'thin value ' + Math.round(frac * 100) + '% pot'))
-          : ((texture.dry ? 'Small c-bet: ' : texture.wet ? 'Bigger bet: ' : 'Bet: ') + texture.label + (desc ? ' · ' + desc : ''));
+          : ((input.heroIsAggressor && texture.dry ? 'Small c-bet: ' : input.heroIsAggressor && texture.wet ? 'Bigger bet: ' : 'Bet: ') + texture.label + (desc ? ' · ' + desc : ''));
         return finish(postflopRaise(input, frac, why, { spot: input.heroIsAggressor ? 'cbet' : 'postflop' }));
       }
       if (!station && !multiway && strongDraw && (ip || nit) && street !== 'river') {
-        return finish(postflopRaise(input, texture.wet ? 0.66 : 0.5, 'Semi-bluff: strong draw heads-up', { spot: 'cbet' }));
+        return finish(postflopRaise(input, texture.wet ? 0.66 : 0.5, 'Semi-bluff: strong draw heads-up', { spot: input.heroIsAggressor ? 'cbet' : 'postflop' }));
       }
       if (nit && !station && equity >= 0.28 && (input.heroIsAggressor || ip)) {
-        return finish(postflopRaise(input, 0.33, exploitNote('NIT', 'stab dry board'), { spot: 'cbet' }));
+        return finish(postflopRaise(input, 0.33, exploitNote('NIT', input.heroIsAggressor ? 'c-bet dry board' : 'stab dry board'), { spot: input.heroIsAggressor ? 'cbet' : 'postflop' }));
       }
       if (input.heroIsAggressor && !station && !multiway && plan.freq >= 0.55 && (texture.dry || ip) && equity >= 0.30) {
         const why = (texture.dry ? 'Small c-bet: ' : 'C-bet: ') + texture.label;
@@ -4063,6 +4197,8 @@
     detectNoPreflopText,
     parseMaxBuyInText,
     detectPreflopSpot,
+    continueVsThreeBet,
+    heroWasPreflopAggressor,
     heroIsInPosition,
     SESSION_IDLE_MS,
     computeEquity,
@@ -4724,6 +4860,7 @@
   }
 
   let lastSnap = null;
+  let lastPreflopSpot = null;
   let lastAdvice = null;
   let lastEquity = null;
   let lastOuts = null;
@@ -4979,7 +5116,10 @@
       .map((s) => classifyOpponent(profileStore.players[playerKey(s)] || emptyPlayer(s.name)))
       .filter(Boolean);
     const maxBet = inferStreetBets(snap).maxBet;
-    const preflopSpot = detectPreflopSpot(snap, bigBlind);
+    const logLines = (typeof document !== 'undefined') ? readLogLines(document) : (snap.logLines || []);
+    let preflopSpot = detectPreflopSpot(snap, bigBlind, { logLines, actions: snap.preflopActions || snap.actionLog || [] });
+    if (snap.street === 'preflop') lastPreflopSpot = preflopSpot;
+    else if (lastPreflopSpot) preflopSpot = lastPreflopSpot;
     const inPosition = heroIsInPosition(snap.seats, heroSeat);
     const dealt = snap.dealt || (snap.seats || []).filter((s) => s && (s.name || s.id) && !s.inactive).length;
     const primaryPlayer = primary && primary.player ? primary.player : null;
@@ -5041,7 +5181,7 @@
       villainFoldToBet: primaryRates ? primaryRates.foldToBet : null,
       bluffShowdowns,
       valueShowdowns,
-      heroIsAggressor: snap.street !== 'preflop' && heroSeat.position && preflopSpot.maxBet >= 0,
+      heroIsAggressor: snap.street !== 'preflop' && heroWasPreflopAggressor(preflopSpot, heroSeat),
     });
     lastAdvice.spr = sprVal;
     lastAdvice.tier = codeOrTier(snap.hero, tier);
