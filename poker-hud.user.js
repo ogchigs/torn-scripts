@@ -2440,12 +2440,15 @@
       };
     }
     if (code === 429 || code >= 500 || code === 0) {
-      return { ok: false, retry: true, drop: false, status: code };
+      return { ok: false, retry: true, drop: false, split: false, status: code };
+    }
+    if (code === 400 || code === 413) {
+      return { ok: false, retry: false, drop: false, split: true, status: code };
     }
     if (code >= 400 && code < 500) {
-      return { ok: false, retry: false, drop: true, status: code };
+      return { ok: false, retry: false, drop: true, split: false, status: code };
     }
-    return { ok: false, retry: true, drop: false, status: code };
+    return { ok: false, retry: true, drop: false, split: false, status: code };
   }
 
   function nextHandSyncDelay(failures) {
@@ -2465,6 +2468,63 @@
   function takeHandSyncBatch(hands, limit) {
     const max = Math.max(1, Number(limit) || HAND_SYNC_BATCH);
     return (hands || []).filter((h) => h && !h._synced && !h._dropped).slice(0, max);
+  }
+
+  function handSyncIds(hands) {
+    return (hands || []).map((h) => h && h.hand_id).filter(Boolean);
+  }
+
+  function splitHandSyncBatch(hands) {
+    const list = Array.isArray(hands) ? hands.slice() : [];
+    if (list.length <= 1) return [list, []];
+    const mid = Math.ceil(list.length / 2);
+    return [list.slice(0, mid), list.slice(mid)];
+  }
+
+  function syncHandBatch(hands, options) {
+    const batch = Array.isArray(hands) ? hands.slice() : [];
+    const opts = options && typeof options === 'object' ? options : {};
+    const send = typeof opts.send === 'function' ? opts.send : sendHandSync;
+    const client = opts.client && typeof opts.client === 'object' ? opts.client : {};
+
+    function post(part) {
+      return Promise.resolve(send(buildHandSyncPayload(client, part)));
+    }
+
+    function run(part) {
+      if (!part.length) {
+        return Promise.resolve({ synced: [], dropped: [], retry: false, status: 0 });
+      }
+      return post(part).then(function (result) {
+        const res = result && typeof result === 'object' ? result : {};
+        if (res.ok) {
+          return { synced: handSyncIds(part), dropped: [], retry: false, status: res.status || 200 };
+        }
+        if (res.retry) {
+          return { synced: [], dropped: [], retry: true, status: res.status || 0 };
+        }
+        if (res.split && part.length > 1) {
+          const halves = splitHandSyncBatch(part);
+          return run(halves[0]).then(function (left) {
+            if (left.retry) return left;
+            return run(halves[1]).then(function (right) {
+              return {
+                synced: left.synced.concat(right.synced),
+                dropped: left.dropped.concat(right.dropped),
+                retry: !!right.retry,
+                status: right.retry ? right.status : (right.status || left.status),
+              };
+            });
+          });
+        }
+        if (res.split || res.drop) {
+          return { synced: [], dropped: handSyncIds(part), retry: false, status: res.status || 400 };
+        }
+        return { synced: [], dropped: [], retry: true, status: res.status || 0 };
+      });
+    }
+
+    return run(batch);
   }
 
   function randomInstallId() {
@@ -3040,7 +3100,8 @@
     HAND_SYNC_URL, HAND_SYNC_HOST, HAND_SHARE_NOTICE,
     hashHandId, inferHandBlinds, tableInfoFromSnap, boardRecord, publicHandRecord,
     evictHandLog, exportHandLog, buildHandSyncPayload, interpretHandSyncResponse,
-    nextHandSyncDelay, shouldFlushHandSync, takeHandSyncBatch, randomInstallId, sendHandSync,
+    nextHandSyncDelay, shouldFlushHandSync, takeHandSyncBatch, splitHandSyncBatch, syncHandBatch,
+    randomInstallId, sendHandSync,
     parsePokerLogLine, inferActionsFromSnaps, inferHeroAction, computeHandNet, collectShowdown,
     createHandLogger, readLogLines,
   };
@@ -3554,39 +3615,39 @@
       return;
     }
     syncInFlight = true;
-    const ids = batch.map((h) => h.hand_id);
-    const payload = buildHandSyncPayload({
-      version: VERSION,
-      install_id: installId,
-      torn_id: lastHeroTornId,
-    }, batch);
-    sendHandSync(payload).then(function (result) {
+    syncHandBatch(batch, {
+      client: {
+        version: VERSION,
+        install_id: installId,
+        torn_id: lastHeroTornId,
+      },
+    }).then(function (result) {
       syncInFlight = false;
       lastSyncAt = Date.now();
-      if (result && result.ok) {
-        handLogger.markSynced(ids);
-        saveHands();
-        syncFailures = 0;
-        syncNote = '';
-        if (handLogger.unsyncedHands().length) scheduleHandSync('few');
-        if (settings.expanded && tab === 'settings') renderDrawer();
-        return;
-      }
-      if (result && result.drop) {
-        handLogger.dropBatch(ids);
-        saveHands();
-        syncFailures = 0;
+      if (result && result.synced && result.synced.length) handLogger.markSynced(result.synced);
+      if (result && result.dropped && result.dropped.length) {
+        handLogger.dropBatch(result.dropped);
         syncNote = 'Some hands could not be sent. They stay on this device.';
+      } else if (result && !result.retry) {
+        syncNote = '';
+      }
+      if ((result && result.synced && result.synced.length) || (result && result.dropped && result.dropped.length)) {
+        saveHands();
+      }
+      if (result && result.retry) {
+        syncFailures += 1;
+        const wait = nextHandSyncDelay(syncFailures);
+        if (syncTimer) window.clearTimeout(syncTimer);
+        syncTimer = window.setTimeout(function () {
+          syncTimer = 0;
+          flushHandSync('retry');
+        }, wait);
         if (settings.expanded && tab === 'settings') renderDrawer();
         return;
       }
-      syncFailures += 1;
-      const wait = nextHandSyncDelay(syncFailures);
-      if (syncTimer) window.clearTimeout(syncTimer);
-      syncTimer = window.setTimeout(function () {
-        syncTimer = 0;
-        flushHandSync('retry');
-      }, wait);
+      syncFailures = 0;
+      if (handLogger.unsyncedHands().length) scheduleHandSync('few');
+      if (settings.expanded && tab === 'settings') renderDrawer();
     }).catch(function () {
       syncInFlight = false;
       syncFailures += 1;

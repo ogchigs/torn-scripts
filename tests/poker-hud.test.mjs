@@ -1120,14 +1120,98 @@ test('hand sync payload, batching, backoff, and response handling', () => {
   assert.equal(ok.ok, true);
   assert.equal(ok.stored, 2);
   assert.equal(ok.duplicates, 1);
-  const drop = Core.interpretHandSyncResponse(400, '{"ok":false}');
-  assert.equal(drop.drop, true);
-  assert.equal(drop.retry, false);
+  const bad = Core.interpretHandSyncResponse(400, '{"ok":false}');
+  assert.equal(bad.split, true);
+  assert.equal(bad.drop, false);
+  assert.equal(bad.retry, false);
+  const tooBig = Core.interpretHandSyncResponse(413, '{"ok":false}');
+  assert.equal(tooBig.split, true);
+  assert.equal(tooBig.drop, false);
+  const missing = Core.interpretHandSyncResponse(404, '');
+  assert.equal(missing.drop, true);
+  assert.equal(missing.split, false);
   const limited = Core.interpretHandSyncResponse(429, '');
   assert.equal(limited.retry, true);
   assert.equal(limited.drop, false);
+  assert.equal(limited.split, false);
   const server = Core.interpretHandSyncResponse(503, '');
   assert.equal(server.retry, true);
+});
+
+function syncHand(id, extra) {
+  return Object.assign({
+    hand_id: id,
+    ts: '2026-12-31T12:00:00.000Z',
+    table: { sb: 10, bb: 20, seats: 2, dealt: 2 },
+    hero: { seat: 'player-1', position: 'BTN', stack: 1000, cards: ['As', 'Kh'] },
+    board: { flop: [], turn: null, river: null },
+    actions: [],
+    decisions: [],
+    showdown: [],
+    result: { net: -20, showdown: false, won_without_showdown: false },
+    script_version: '2.4.0',
+  }, extra || {});
+}
+
+test('hand sync splits 400 and 413 batches and drops only rejected hands', async () => {
+  assert.deepEqual(Core.splitHandSyncBatch(['a', 'b', 'c', 'd']), [['a', 'b'], ['c', 'd']]);
+  assert.deepEqual(Core.splitHandSyncBatch(['a', 'b', 'c']), [['a', 'b'], ['c']]);
+  assert.deepEqual(Core.splitHandSyncBatch(['only']), [['only'], []]);
+
+  const mixed = [
+    syncHand('good-1'),
+    syncHand('bad', { incomplete: true }),
+    syncHand('good-2'),
+    syncHand('good-3'),
+  ];
+  const calls = [];
+  const send400 = async (payload) => {
+    const ids = payload.hands.map((h) => h.hand_id);
+    calls.push(ids);
+    if (payload.hands.some((h) => h.incomplete)) {
+      return Core.interpretHandSyncResponse(400, '{"ok":false}');
+    }
+    return Core.interpretHandSyncResponse(200, '{"ok":true,"stored":1,"duplicates":0}');
+  };
+  const split400 = await Core.syncHandBatch(mixed, {
+    client: { version: '2.4.0', install_id: 'install', torn_id: null },
+    send: send400,
+  });
+  assert.equal(calls[0].join(','), 'good-1,bad,good-2,good-3');
+  assert.deepEqual(split400.dropped, ['bad']);
+  assert.deepEqual(split400.synced.slice().sort(), ['good-1', 'good-2', 'good-3']);
+  assert.equal(split400.retry, false);
+  assert.ok(calls.length > 1, 'a rejected batch should be retried in smaller pieces');
+  assert.ok(calls.some((ids) => ids.length === 1 && ids[0] === 'bad'));
+
+  const bigCalls = [];
+  const send413 = async (payload) => {
+    bigCalls.push(payload.hands.map((h) => h.hand_id));
+    if (payload.hands.length > 1) return Core.interpretHandSyncResponse(413, '{"ok":false}');
+    return Core.interpretHandSyncResponse(200, '{"ok":true,"stored":1,"duplicates":0}');
+  };
+  const split413 = await Core.syncHandBatch(mixed, {
+    client: { version: '2.4.0', install_id: 'install', torn_id: 2133812 },
+    send: send413,
+  });
+  assert.equal(bigCalls[0].length, 4);
+  assert.deepEqual(split413.dropped, []);
+  assert.deepEqual(split413.synced.slice().sort(), ['bad', 'good-1', 'good-2', 'good-3']);
+  assert.equal(split413.retry, false);
+
+  const limitedCalls = [];
+  const send429 = async (payload) => {
+    limitedCalls.push(payload.hands.length);
+    return Core.interpretHandSyncResponse(429, '');
+  };
+  const limited = await Core.syncHandBatch(mixed, {
+    client: { version: '2.4.0', install_id: 'install', torn_id: null },
+    send: send429,
+  });
+  assert.equal(limited.retry, true);
+  assert.deepEqual(limited.dropped, []);
+  assert.deepEqual(limited.synced, []);
+  assert.deepEqual(limitedCalls, [4]);
 });
 
 test('turning share off stops the logger from saving new hands', () => {
