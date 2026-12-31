@@ -12,8 +12,8 @@ const source = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.
 test('userscript stays local, read-only, and free of innerHTML writes', () => {
   assert.match(source, /@name\s+Shark\s*$/m);
   assert.doesNotMatch(source, /@name\s+Shark - Torn Poker HUD/);
-  assert.match(source, /@version\s+2\.4\.0/);
-  assert.match(source, /VERSION = '2\.4\.0'/);
+  assert.match(source, /@version\s+2\.5\.0/);
+  assert.match(source, /VERSION = '2\.5\.0'/);
   assert.match(source, /@updateURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/poker-hud\.user\.js/);
   assert.match(source, /@downloadURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/poker-hud\.user\.js/);
   assert.match(source, /@connect\s+deepwater-discord-bot\.grassyknoll\.workers\.dev/);
@@ -830,8 +830,8 @@ test('extractSeatUserId reads XID anchors, data ids, and player-<userId> while i
   assert.equal(Core.extractSeatUserId(null), null);
 });
 
-test('Shark 2.4.0 stays a poker HUD without mug or exit-monitor controls', () => {
-  assert.equal(Core.VERSION, '2.4.0');
+test('Shark 2.5.0 stays a poker HUD without mug or exit-monitor controls', () => {
+  assert.equal(Core.VERSION, '2.5.0');
   assert.equal(Core.detectTableExits, undefined);
   assert.equal(Core.watchingSummary, undefined);
   assert.doesNotMatch(source, /High-stakes exit alerts/);
@@ -1240,4 +1240,551 @@ test('turning share off stops the logger from saving new hands', () => {
     seats: baseSeats(960, 0, true),
   }), {});
   assert.equal(logger.getHands().length, 1);
+});
+
+function seatRing(count, dealerId) {
+  const seats = [];
+  for (let i = 1; i <= count; i++) {
+    seats.push({ id: 'player-' + i, name: 'P' + i, isDealer: ('player-' + i) === dealerId });
+  }
+  return seats;
+}
+
+function preflopAdvice(extra) {
+  return Core.adviseAction(Object.assign({
+    equity: 0.45,
+    pot: 15,
+    callAmount: 0,
+    canCheck: false,
+    street: 'preflop',
+    bigBlind: 10,
+    stack: 1000,
+    seatCount: 9,
+    position: 'UTG',
+    heroCards: ['As', 'Kd'],
+  }, extra || {}));
+}
+
+test('seat labels stay unique and correct from 2 to 9 handed', () => {
+  for (let n = 2; n <= 9; n++) {
+    const labels = Core.POSITIONS_BY_COUNT[n];
+    assert.equal(labels.length, n);
+    assert.equal(new Set(labels).size, n, n + '-handed labels must be unique');
+    const assigned = Core.assignPositions(seatRing(n, 'player-1'), 'player-1');
+    const got = [];
+    for (let i = 1; i <= n; i++) got.push(assigned['player-' + i]);
+    assert.deepEqual(got, labels);
+  }
+  assert.deepEqual(Core.POSITIONS_BY_COUNT[8], ['BTN', 'SB', 'BB', 'UTG', 'UTG1', 'MP', 'HJ', 'CO']);
+  assert.deepEqual(Core.POSITIONS_BY_COUNT[9], ['BTN', 'SB', 'BB', 'UTG', 'UTG1', 'MP', 'LJ', 'HJ', 'CO']);
+});
+
+test('opening charts by seat count and position match standard widths', () => {
+  const utg9 = Core.rangePercent(Core.openRangeFor(9, 'UTG'));
+  const sb9 = Core.rangePercent(Core.openRangeFor(9, 'SB'));
+  const co6 = Core.rangePercent(Core.openRangeFor(6, 'CO'));
+  const btn6 = Core.rangePercent(Core.openRangeFor(6, 'BTN'));
+  assert.ok(utg9 > 0.09 && utg9 < 0.14, '9-max UTG around 11%, got ' + utg9);
+  assert.ok(sb9 > 0.34 && sb9 < 0.46, 'SB around 40%, got ' + sb9);
+  assert.ok(co6 > 0.24 && co6 < 0.32, 'CO around 28%, got ' + co6);
+  assert.ok(btn6 > 0.37 && btn6 < 0.48, 'BTN around 42%, got ' + btn6);
+  assert.equal(Core.rangeHas(Core.openRangeFor(9, 'UTG'), ['9c', '9d']), true);
+  assert.equal(Core.rangeHas(Core.openRangeFor(9, 'UTG'), ['8c', '8d']), true);
+  assert.equal(Core.rangeHas(Core.openRangeFor(9, 'UTG'), ['2c', '2d']), false);
+  assert.equal(Core.rangeHas(Core.openRangeFor(6, 'UTG'), ['8c', '8d']), true);
+  assert.equal(Core.rangeHas(Core.openRangeFor(9, 'UTG'), ['As', 'Qd']), true);
+  assert.equal(Core.rangeHas(Core.openRangeFor(9, 'UTG'), ['As', 'Jd']), true);
+  assert.equal(Core.rangeHas(Core.openRangeFor(9, 'UTG'), ['Ks', 'Qd']), true);
+  assert.equal(Core.rangeHas(Core.openRangeFor(9, 'UTG'), ['3s', '2s']), false);
+  assert.equal(Core.rangeHas(Core.openRangeFor(9, 'BTN'), ['3s', '2s']), false);
+  assert.equal(Core.rangeHas(Core.openRangeFor(6, 'SB'), ['As', '2d']), true);
+  for (let n = 2; n <= 9; n++) {
+    assert.ok(Core.openRangeFor(n, 'BTN'), n + '-handed BTN range');
+    if (n > 2) assert.ok(Core.openRangeFor(n, 'SB'), n + '-handed SB range');
+  }
+  const tight = Core.rangePercent(Core.openRangeFor(9, 'BTN'));
+  const looseDrop = Core.adviseAction({
+    equity: 0.4, pot: 15, callAmount: 0, street: 'preflop', bigBlind: 10, stack: 1000,
+    seatCount: 9, position: 'BTN', heroCards: ['5s', '4s'], loosePassive: true,
+  });
+  const normal = preflopAdvice({ seatCount: 9, position: 'BTN', heroCards: ['5s', '4s'] });
+  assert.equal(normal.action, 'RAISE');
+  assert.equal(looseDrop.action, 'FOLD');
+  assert.ok(tight > 0.37);
+});
+
+test('3-bet, 4-bet, and blind defense decisions follow charts', () => {
+  const three = preflopAdvice({
+    heroCards: ['As', 'Qs'], position: 'BB', seatCount: 6, openerPos: 'CO',
+    facingRaise: true, callAmount: 25, pot: 40, canCheck: false,
+  });
+  assert.equal(three.action, 'RAISE');
+  assert.match(three.reason, /3-bet: AQs vs CO open/);
+  assert.equal(three.spot, '3bet');
+
+  const defend = preflopAdvice({
+    heroCards: ['8s', '7s'], position: 'BB', seatCount: 6, openerPos: 'BTN',
+    facingRaise: true, callAmount: 25, pot: 40, canCheck: false,
+  });
+  assert.ok(defend.action === 'CALL' || defend.action === 'RAISE');
+  assert.match(defend.reason, /BB defend|3-bet/);
+
+  const foldOpen = preflopAdvice({
+    heroCards: ['7c', '2d'], position: 'BB', seatCount: 6, openerPos: 'UTG',
+    facingRaise: true, callAmount: 25, pot: 40, canCheck: false,
+  });
+  assert.equal(foldOpen.action, 'FOLD');
+
+  const four = preflopAdvice({
+    heroCards: ['As', 'Ah'], position: 'CO', seatCount: 6,
+    facing3Bet: true, callAmount: 90, pot: 140, canCheck: false,
+  });
+  assert.equal(four.action, 'RAISE');
+  assert.match(four.reason, /4-bet: AA/);
+
+  const fold3 = preflopAdvice({
+    heroCards: ['7c', '2d'], position: 'BTN', seatCount: 6,
+    facing3Bet: true, callAmount: 90, pot: 140, canCheck: false,
+  });
+  assert.equal(fold3.action, 'FOLD');
+  assert.match(fold3.reason, /Fold vs 3-bet/);
+
+  const call3 = preflopAdvice({
+    heroCards: ['Jh', 'Jd'], position: 'CO', seatCount: 6,
+    facing3Bet: true, callAmount: 90, pot: 140, canCheck: false,
+  });
+  assert.equal(call3.action, 'CALL');
+
+  const sbFold = preflopAdvice({
+    heroCards: ['9c', '8c'], position: 'SB', seatCount: 6, openerPos: 'UTG',
+    facingRaise: true, callAmount: 30, pot: 45, canCheck: false,
+  });
+  assert.equal(sbFold.action, 'FOLD');
+
+  const noPf = preflopAdvice({
+    heroCards: ['As', 'Ah'], position: 'BTN', noPreflop: true, canCheck: true,
+  });
+  assert.equal(noPf.action, 'CHECK');
+  assert.match(noPf.reason, /No preflop raise/);
+});
+
+test('limper isolation sizes 4bb plus 1bb per limper and widens vs stations', () => {
+  assert.equal(Core.isolateSizeBb(1, true), 5);
+  assert.equal(Core.isolateSizeBb(2, true), 6);
+  assert.equal(Core.isolateSizeBb(2, false), 7);
+  const iso = preflopAdvice({
+    heroCards: ['Ah', 'Qh'], position: 'CO', seatCount: 6, limpers: 2,
+    inPosition: true, callAmount: 10, pot: 40,
+  });
+  assert.equal(iso.action, 'RAISE');
+  assert.match(iso.reason, /Isolate 2 limpers: raise to 6bb/);
+  const oop = preflopAdvice({
+    heroCards: ['Ah', 'Qh'], position: 'MP', seatCount: 6, limpers: 2,
+    inPosition: false, callAmount: 10, pot: 40,
+  });
+  assert.match(oop.reason, /raise to 7bb/);
+  const junkBb = preflopAdvice({
+    heroCards: ['7c', '2d'], position: 'BB', seatCount: 6, limpers: 1,
+    canCheck: true, callAmount: 0, pot: 30,
+  });
+  assert.equal(junkBb.action, 'CHECK');
+  const over = preflopAdvice({
+    heroCards: ['8s', '7s'], position: 'BTN', seatCount: 6, limpers: 1,
+    inPosition: true, callAmount: 10, pot: 30,
+  });
+  assert.equal(over.action, 'CALL');
+  assert.match(over.reason, /Overlimp/);
+  const foldUtg = preflopAdvice({
+    heroCards: ['8s', '7s'], position: 'UTG', seatCount: 6, limpers: 1,
+    inPosition: false, callAmount: 10, pot: 30,
+  });
+  assert.equal(foldUtg.action, 'FOLD');
+  const wide = preflopAdvice({
+    heroCards: ['Ah', '7h'], position: 'CO', seatCount: 6, limpers: 1,
+    inPosition: true, stationLimpers: true, callAmount: 10, pot: 30,
+  });
+  assert.equal(wide.action, 'RAISE');
+});
+
+test('board texture, c-bet sizing, MDF, SPR commitment, and push/fold', () => {
+  const dry = Core.classifyBoardTexture(['Kc', '7d', '2s']);
+  const wet = Core.classifyBoardTexture(['9h', '8h', '7c']);
+  assert.equal(dry.texture, 'dry');
+  assert.equal(dry.label, 'dry K-high board');
+  assert.equal(wet.texture, 'wet');
+  const dryCbet = Core.cbetPlan({ board: ['Kc', '7d', '2s'], inPosition: true, opponents: 1 });
+  const wetCbet = Core.cbetPlan({ board: ['9h', '8h', '7c'], inPosition: true, opponents: 1 });
+  assert.ok(dryCbet.fraction >= 0.25 && dryCbet.fraction <= 0.33);
+  assert.ok(wetCbet.fraction >= 0.66 && wetCbet.fraction <= 0.75);
+  assert.ok(dryCbet.freq > wetCbet.freq);
+  const small = Core.adviseAction({
+    equity: 0.55, pot: 100, callAmount: 0, canCheck: true, street: 'flop',
+    handCategory: 1, handDesc: 'Top Pair (A kicker)', boardCards: ['Kc', '7d', '2s'],
+    heroIsAggressor: true, inPosition: true, opponents: 1, spr: 8, stack: 1000,
+  });
+  assert.equal(small.action, 'RAISE');
+  assert.match(small.reason, /Small c-bet: dry K-high board/);
+  const mdf = Core.mdfDefend({ pot: 100, bet: 50 });
+  assert.equal(mdf.mdf, 2 / 3);
+  const nitMdf = Core.mdfDefend({ pot: 100, bet: 50, tag: 'NIT', afq: 0.2 });
+  assert.ok(nitMdf.defend < mdf.mdf, 'defend less vs players who rarely bluff');
+  const sprLow = Core.sprPlan({ spr: 2.1, handCategory: 1, handDesc: 'Top Pair (K kicker)' });
+  assert.equal(sprLow.commit, true);
+  assert.match(sprLow.reason, /SPR 2.1: commit with top pair/);
+  const sprHigh = Core.sprPlan({ spr: 10, handCategory: 1, handDesc: 'Top Pair (8 kicker)' });
+  assert.equal(sprHigh.potControl, true);
+  const shove = Core.pushFoldAdvice({ heroCards: ['As', 'Ah'], position: 'BTN', stackBb: 12, seatCount: 6 });
+  assert.equal(shove.action, 'RAISE');
+  const foldPush = Core.pushFoldAdvice({ heroCards: ['7c', '2d'], position: 'UTG', stackBb: 12, seatCount: 9 });
+  assert.equal(foldPush.action, 'FOLD');
+  const callOff = Core.pushFoldAdvice({ heroCards: ['As', 'Ah'], position: 'BB', stackBb: 12, facingShove: true });
+  assert.equal(callOff.action, 'CALL');
+  const short = preflopAdvice({
+    heroCards: ['As', 'Ah'], position: 'BTN', stack: 120, bigBlind: 10, effectiveStack: 120,
+  });
+  assert.equal(short.action, 'RAISE');
+  assert.match(short.reason, /Push\/fold/);
+  assert.equal(Core.effectiveStack(800, [1200, 500]), 800);
+  assert.equal(Core.effectiveStack(2000, [900, 700]), 900);
+});
+
+test('bankroll guidance and stop-loss math use plain words', () => {
+  const fine = Core.buyInGuidance(3000000, 100000);
+  assert.equal(fine.label, 'fine');
+  assert.match(fine.text, /fine/);
+  const risky = Core.buyInGuidance(1500000, 100000);
+  assert.equal(risky.label, 'risky');
+  assert.match(risky.text, /risky/);
+  const stop = Core.stopLossState({ stopLossBuyIns: 3, buyIn: 100000, sessionPnl: -300000 });
+  assert.equal(stop.hit, true);
+  assert.match(stop.text, /stop-loss/);
+  const ok = Core.stopLossState({ stopLossBuyIns: 3, buyIn: 100000, sessionPnl: -100000 });
+  assert.equal(ok.hit, false);
+  assert.equal(Core.sessionShouldReset(Date.now() - Core.SESSION_IDLE_MS - 1000, Date.now()), true);
+  assert.equal(Core.sessionShouldReset(Date.now() - 60 * 1000, Date.now()), false);
+  assert.equal(Core.detectNoPreflopText('Table rules: No Pre-flop'), true);
+  assert.equal(Core.parseMaxBuyInText('Max buy-in $2,000,000', 10000), 2000000);
+});
+
+test('hand logger keeps existing top-level fields and stores spot context on decisions', () => {
+  let now = Date.parse('2026-12-31T18:00:00.000Z');
+  const logger = Core.createHandLogger({ version: '2.5.0', now: () => now });
+  logger.observe(tableSnap({
+    hero: ['As', 'Qs'],
+    pot: 40,
+    seats: baseSeats(1000, 0, false),
+    actions: { heroTurn: true, callAmount: 25, canCheck: false },
+  }), {
+    advice: {
+      action: 'RAISE', amount: 90, reason: '3-bet: AQs vs CO open', equity: 0.62, odds: 0.38, spr: 12,
+      spot: '3bet', chart: '3bet-BB-vs-CO', texture: '',
+    },
+    villainTags: ['TAG'],
+  });
+  now += 1000;
+  logger.observe(tableSnap({
+    hero: [],
+    pot: 0,
+    seats: baseSeats(1090, 0, true),
+  }), {});
+  const hand = logger.getPublicHands()[0];
+  assert.deepEqual(Object.keys(hand).sort(), ['actions', 'board', 'decisions', 'hand_id', 'hero', 'result', 'script_version', 'showdown', 'table', 'ts']);
+  assert.equal(hand.decisions[0].spot, '3bet');
+  assert.equal(hand.decisions[0].chart, '3bet-BB-vs-CO');
+  assert.match(hand.decisions[0].reason, /3-bet: AQs vs CO open/);
+  assert.match(source, /Bankroll \(optional\)/);
+  assert.match(source, /Session stop-loss in buy-ins/);
+  assert.doesNotMatch(source, /\.innerHTML\s*=/);
+});
+
+function threeBetSeats(heroBet, villainBet) {
+  return [
+    { id: 'player-1', name: 'Hero', position: 'BTN', bet: heroBet, isHero: true },
+    { id: 'player-2', name: 'Small', position: 'SB', bet: 5 },
+    { id: 'player-3', name: 'BigBlind', position: 'BB', bet: villainBet },
+  ];
+}
+
+test('preflop raise count reads 3-bets, 4-bets, and 5-bet shoves from the log', () => {
+  [7, 9, 10, 11, 12].forEach((bbMult) => {
+    const to = bbMult * 10;
+    const spot = Core.detectPreflopSpot({
+      seats: threeBetSeats(25, to),
+      logLines: [
+        'Small posts small blind $5',
+        'BigBlind posts big blind $10',
+        'Hero raises $25',
+        'BigBlind raises $' + to,
+      ],
+    }, 10);
+    assert.equal(spot.raiseCount, 2, bbMult + 'bb 3-bet should count as 2 raises');
+    assert.equal(spot.facing3Bet, true);
+    assert.equal(spot.facing4Bet, false);
+    assert.equal(spot.raiseSource, 'log');
+    const ako = preflopAdvice({
+      heroCards: ['As', 'Kd'], position: 'BTN', seatCount: 6,
+      facing3Bet: spot.facing3Bet, facing4Bet: spot.facing4Bet,
+      callAmount: to - 25, pot: 25 + to + 15, canCheck: false, inPosition: true,
+    });
+    assert.match(ako.reason, /4-bet: AKo/);
+    const aa = preflopAdvice({
+      heroCards: ['Ah', 'As'], position: 'BTN', seatCount: 6,
+      facing3Bet: spot.facing3Bet, facing4Bet: spot.facing4Bet,
+      callAmount: to - 25, pot: 25 + to + 15, canCheck: false, inPosition: true,
+    });
+    assert.match(aa.reason, /4-bet: AA/);
+    assert.doesNotMatch(aa.reason, /5-bet/);
+    const qq = preflopAdvice({
+      heroCards: ['Qh', 'Qs'], position: 'BTN', seatCount: 6,
+      facing3Bet: spot.facing3Bet, facing4Bet: spot.facing4Bet,
+      callAmount: to - 25, pot: 25 + to + 15, canCheck: false, inPosition: true,
+    });
+    assert.equal(qq.action, 'RAISE');
+    assert.match(qq.reason, /4-bet: QQ/);
+    assert.doesNotMatch(qq.reason, /Call 4-bet|5-bet/);
+  });
+
+  const four = Core.detectPreflopSpot({
+    seats: [
+      { id: 'player-1', name: 'Hero', position: 'BTN', bet: 240, isHero: false },
+      { id: 'player-3', name: 'BigBlind', position: 'BB', bet: 100, isHero: true },
+    ],
+    logLines: [
+      'BigBlind posts big blind $10',
+      'Hero raises $25',
+      'BigBlind raises $100',
+      'Hero raises $240',
+    ],
+  }, 10);
+  assert.equal(four.raiseCount, 3);
+  assert.equal(four.facing4Bet, true);
+  assert.equal(four.facing3Bet, false);
+
+  const five = Core.detectPreflopSpot({
+    seats: threeBetSeats(100, 1000),
+    logLines: [
+      'Small posts small blind $5',
+      'BigBlind posts big blind $10',
+      'Hero raises $25',
+      'BigBlind raises $100',
+      'Hero raises $240',
+      'BigBlind is all-in $1000',
+    ],
+  }, 10);
+  assert.equal(five.raiseCount, 4);
+  assert.equal(five.facing4Bet, true);
+
+  const fromActions = Core.detectPreflopSpot({
+    seats: threeBetSeats(25, 100),
+    preflopActions: [
+      { street: 'preflop', action: 'post', amount: 5, position: 'SB', name: 'Small' },
+      { street: 'preflop', action: 'post', amount: 10, position: 'BB', name: 'BigBlind' },
+      { street: 'preflop', action: 'raise', amount: 25, position: 'BTN', name: 'Hero', isHero: true },
+      { street: 'preflop', action: 'raise', amount: 100, position: 'BB', name: 'BigBlind' },
+    ],
+  }, 10);
+  assert.equal(fromActions.raiseCount, 2);
+  assert.equal(fromActions.raiseSource, 'actions');
+});
+
+test('6-max openers fold 55-72% of opens to a 3-bet', () => {
+  function cardsFromCode(code) {
+    if (code.length === 2) return [code[0] + 's', code[1] + 'h'];
+    if (code.endsWith('s')) return [code[0] + 's', code[1] + 's'];
+    return [code[0] + 's', code[1] + 'h'];
+  }
+  function combos(code) {
+    return code.length === 2 ? 6 : code.endsWith('s') ? 4 : 12;
+  }
+  ['UTG', 'MP', 'CO', 'BTN', 'SB'].forEach((pos) => {
+    const open = Array.from(Core.expandRange(Core.openRangeFor(6, pos)));
+    const ip = pos === 'BTN' || pos === 'CO';
+    let openN = 0;
+    let foldN = 0;
+    open.forEach((code) => {
+      const n = combos(code);
+      openN += n;
+      const advice = Core.adviseAction({
+        equity: 0.4, pot: 140, callAmount: 90, canCheck: false, street: 'preflop',
+        bigBlind: 10, stack: 1000, seatCount: 6, position: pos,
+        heroCards: cardsFromCode(code), facing3Bet: true, inPosition: ip,
+      });
+      if (advice.action === 'FOLD') foldN += n;
+    });
+    const pct = (foldN / openN) * 100;
+    assert.ok(pct >= 55 && pct <= 72, pos + ' fold to 3-bet ' + pct.toFixed(1) + '%');
+  });
+  const btnCall = preflopAdvice({
+    heroCards: ['8c', '8d'], position: 'BTN', seatCount: 6,
+    facing3Bet: true, inPosition: true, callAmount: 90, pot: 140,
+  });
+  assert.equal(btnCall.action, 'CALL');
+  const btnAce = preflopAdvice({
+    heroCards: ['As', '5s'], position: 'BTN', seatCount: 6,
+    facing3Bet: true, inPosition: true, callAmount: 90, pot: 140,
+  });
+  assert.equal(btnAce.action, 'RAISE');
+});
+
+test('c-bet advice applies only when hero made the last preflop raise', () => {
+  const heroOpen = Core.detectPreflopSpot({
+    seats: [
+      { id: 'player-1', name: 'Hero', position: 'BTN', bet: 25, isHero: true },
+      { id: 'player-3', name: 'BigBlind', position: 'BB', bet: 10 },
+    ],
+    logLines: ['BigBlind posts big blind $10', 'Hero raises $25', 'BigBlind calls $25'],
+  }, 10);
+  assert.equal(heroOpen.lastRaiserIsHero, true);
+  assert.equal(Core.heroWasPreflopAggressor(heroOpen, { id: 'player-1', name: 'Hero', isHero: true }), true);
+
+  const heroCall = Core.detectPreflopSpot({
+    seats: [
+      { id: 'player-1', name: 'Hero', position: 'BB', bet: 25, isHero: true },
+      { id: 'player-2', name: 'Button', position: 'BTN', bet: 25 },
+    ],
+    logLines: ['Hero posts big blind $10', 'Button raises $25', 'Hero calls $25'],
+  }, 10);
+  assert.equal(heroCall.lastRaiserIsHero, false);
+  assert.equal(Core.heroWasPreflopAggressor(heroCall, { id: 'player-1', name: 'Hero', isHero: true }), false);
+
+  const cbet = Core.adviseAction({
+    equity: 0.42, pot: 100, callAmount: 0, canCheck: true, street: 'flop',
+    handCategory: 0, handDesc: 'High Card, Ace', boardCards: ['Kc', '7d', '2s'],
+    heroIsAggressor: true, inPosition: true, opponents: 1, spr: 8, stack: 1000,
+  });
+  assert.equal(cbet.action, 'RAISE');
+  assert.match(cbet.reason, /c-bet/i);
+  assert.equal(cbet.spot, 'cbet');
+
+  const caller = Core.adviseAction({
+    equity: 0.42, pot: 100, callAmount: 0, canCheck: true, street: 'flop',
+    handCategory: 0, handDesc: 'High Card, Ace', boardCards: ['Kc', '7d', '2s'],
+    heroIsAggressor: false, inPosition: true, opponents: 1, spr: 8, stack: 1000,
+  });
+  assert.equal(caller.action, 'CHECK');
+  assert.doesNotMatch(caller.reason, /c-bet/i);
+  assert.notEqual(caller.spot, 'cbet');
+});
+
+test('past-tense Torn log lines parse as raises, posts, calls, folds, and checks', () => {
+  const seats = [
+    { id: 'player-1', name: 'Ken', position: 'BTN', isHero: true },
+    { id: 'player-2', name: 'Bob', position: 'BB' },
+    { id: 'player-3', name: 'Sam', position: 'SB' },
+  ];
+  assert.equal(Core.parsePokerLogLine('Ken raised $250', seats).action, 'raise');
+  assert.equal(Core.parsePokerLogLine('Bob posted big blind $100', seats).action, 'post');
+  assert.equal(Core.parsePokerLogLine('Sam folded', seats).action, 'fold');
+  assert.equal(Core.parsePokerLogLine('Bob called $250', seats).action, 'call');
+  assert.equal(Core.parsePokerLogLine('Ken checked', seats).action, 'check');
+  assert.equal(Core.parsePokerLogLine('Ken bet $400', seats).action, 'bet');
+  assert.equal(Core.parsePokerLogLine('Ken raises $250', seats).action, 'raise');
+  const spot = Core.detectPreflopSpot({
+    seats: [
+      { id: 'player-1', name: 'Ken', position: 'BTN', bet: 250, isHero: true },
+      { id: 'player-2', name: 'Bob', position: 'BB', bet: 1000 },
+      { id: 'player-3', name: 'Sam', position: 'SB', bet: 50, folded: true },
+    ],
+    logLines: [
+      'Sam posted small blind $50',
+      'Bob posted big blind $100',
+      'Ken raised $250',
+      'Sam folded',
+      'Bob raised $1000',
+    ],
+  }, 100);
+  assert.equal(spot.raiseCount, 2);
+  assert.equal(spot.facing3Bet, true);
+  assert.equal(spot.raiseSource, 'log');
+});
+
+test('raise log counting ignores earlier hands before the last Game started line', () => {
+  const seats = [
+    { id: 'player-1', name: 'Hero', position: 'BTN', bet: 10, isHero: true },
+    { id: 'player-2', name: 'Cutoff', position: 'CO', bet: 25 },
+    { id: 'player-3', name: 'BigBlind', position: 'BB', bet: 10 },
+  ];
+  const logLines = [
+    'Game 1001 started',
+    'BigBlind posted big blind $10',
+    'Cutoff raised $25',
+    'BigBlind raised $100',
+    'Cutoff raised $240',
+    'Game 1002 started',
+    'BigBlind posted big blind $10',
+    'Cutoff raised $25',
+  ];
+  const spot = Core.detectPreflopSpot({ seats, logLines }, 10);
+  assert.equal(spot.raiseCount, 1);
+  assert.equal(spot.facingRaise, true);
+  assert.equal(spot.facing3Bet, false);
+  assert.equal(spot.facing4Bet, false);
+  assert.equal(spot.openerPos, 'CO');
+  [
+    ['As', 'Jd'],
+    ['Th', 'Td'],
+    ['Ks', 'Qd'],
+    ['7s', '6s'],
+  ].forEach((cards) => {
+    const advice = preflopAdvice({
+      heroCards: cards, position: 'BTN', seatCount: 6, openerPos: spot.openerPos,
+      facingRaise: spot.facingRaise, facing3Bet: spot.facing3Bet, facing4Bet: spot.facing4Bet,
+      callAmount: 25, pot: 40, canCheck: false, inPosition: true,
+    });
+    assert.ok(advice.action === 'CALL' || advice.action === 'RAISE', cards.join('') + ' should continue vs a CO open');
+    assert.doesNotMatch(advice.reason, /Fold vs 4-bet/);
+  });
+});
+
+test('bet-size fallback detects a 22bb 4-bet and keeps the original opener', () => {
+  const seats = [
+    { id: 'player-1', name: 'Cutoff', position: 'CO', bet: 220 },
+    { id: 'player-2', name: 'Hero', position: 'BB', bet: 100, isHero: true },
+    { id: 'player-3', name: 'Small', position: 'SB', bet: 5, folded: true },
+  ];
+  const fallback = Core.detectPreflopSpot({ seats }, 10);
+  assert.equal(fallback.raiseSource, 'fallback');
+  assert.equal(fallback.raiseCount, 3);
+  assert.equal(fallback.facing4Bet, true);
+  assert.equal(fallback.facing3Bet, false);
+  assert.equal(fallback.openerPos, 'CO');
+
+  const logged = Core.detectPreflopSpot({
+    seats,
+    logLines: [
+      'Small posted small blind $5',
+      'Hero posted big blind $10',
+      'Cutoff raised $25',
+      'Hero raised $100',
+      'Cutoff raised $220',
+    ],
+  }, 10);
+  assert.equal(logged.raiseCount, 3);
+  assert.equal(logged.openerPos, 'CO');
+
+  [['Qh', 'Qs'], ['As', 'Kd'], ['Jh', 'Jd'], ['As', 'Qs']].forEach((cards) => {
+    const fromFallback = preflopAdvice({
+      heroCards: cards, position: 'BB', seatCount: 6,
+      facing3Bet: fallback.facing3Bet, facing4Bet: fallback.facing4Bet,
+      callAmount: 120, pot: 340, canCheck: false, inPosition: false,
+    });
+    const fromLog = preflopAdvice({
+      heroCards: cards, position: 'BB', seatCount: 6,
+      facing3Bet: logged.facing3Bet, facing4Bet: logged.facing4Bet,
+      callAmount: 120, pot: 340, canCheck: false, inPosition: false,
+    });
+    assert.equal(fromFallback.action, fromLog.action, cards.join(''));
+    assert.equal(fromFallback.reason, fromLog.reason, cards.join(''));
+  });
+});
+
+test('non-aggressor pot control is labeled as a pot-control check', () => {
+  const advice = Core.adviseAction({
+    equity: 0.58, pot: 100, callAmount: 0, canCheck: true, street: 'flop',
+    handCategory: 1, handDesc: 'Top Pair (8 kicker)', boardCards: ['Kc', '7d', '2s'],
+    heroIsAggressor: false, inPosition: false, opponents: 1, spr: 10, stack: 1000,
+  });
+  assert.equal(advice.action, 'CHECK');
+  assert.equal(advice.spot, 'potcontrol');
+  assert.match(advice.reason, /pot control/i);
 });

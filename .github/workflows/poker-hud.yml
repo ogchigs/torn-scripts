@@ -6,6 +6,7 @@ on:
     paths:
       - 'poker-hud.user.js'
       - 'tests/poker-hud.test.mjs'
+      - 'tests/poker-hud-harness.mjs'
       - 'tests/bug-report.test.mjs'
       - '.github/workflows/poker-hud.yml'
   push:
@@ -13,6 +14,7 @@ on:
     paths:
       - 'poker-hud.user.js'
       - 'tests/poker-hud.test.mjs'
+      - 'tests/poker-hud-harness.mjs'
       - 'tests/bug-report.test.mjs'
       - '.github/workflows/poker-hud.yml'
 
@@ -32,3 +34,18 @@ jobs:
         run: |
           node --check poker-hud.user.js
           node --test tests/poker-hud.test.mjs tests/bug-report.test.mjs
+
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Install Playwright and Chromium
+        run: |
+          npm install --no-save --no-package-lock playwright@1.63.0
+          npx playwright install --with-deps chromium
+      - name: Run Shark on a mocked Hold'em table
+        run: node tests/poker-hud-harness.mjs
