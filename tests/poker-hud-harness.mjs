@@ -114,6 +114,7 @@ async function scenario(browser, opts) {
   if (o.expectReason) check(o.name + ' reason', ui.text.indexOf(o.expectReason) >= 0, ui.text.slice(0, 400));
   check(o.name + ' settings include bankroll', drawer.text.indexOf('Bankroll (optional)') >= 0);
   check(o.name + ' settings include stop-loss', drawer.text.indexOf('Session stop-loss in buy-ins') >= 0);
+  check(o.name + ' settings include tells toggle', drawer.text.indexOf('Show opponent tells') >= 0);
   check(o.name + ' drawer fits the viewport', drawer.width > 0 && drawer.width <= o.viewport.width);
   check(o.name + ' does not click Torn buttons', ui.clicks === 0, ui.clicks);
   check(o.name + ' has no page errors', errors.length === 0, errors);

@@ -12,8 +12,8 @@ const source = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.
 test('userscript stays local, read-only, and free of innerHTML writes', () => {
   assert.match(source, /@name\s+Shark\s*$/m);
   assert.doesNotMatch(source, /@name\s+Shark - Torn Poker HUD/);
-  assert.match(source, /@version\s+2\.5\.0/);
-  assert.match(source, /VERSION = '2\.5\.0'/);
+  assert.match(source, /@version\s+2\.6\.0/);
+  assert.match(source, /VERSION = '2\.6\.0'/);
   assert.match(source, /@updateURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/poker-hud\.user\.js/);
   assert.match(source, /@downloadURL\s+https:\/\/raw\.githubusercontent\.com\/ogchigs\/torn-scripts\/main\/poker-hud\.user\.js/);
   assert.match(source, /@connect\s+deepwater-discord-bot\.grassyknoll\.workers\.dev/);
@@ -830,8 +830,8 @@ test('extractSeatUserId reads XID anchors, data ids, and player-<userId> while i
   assert.equal(Core.extractSeatUserId(null), null);
 });
 
-test('Shark 2.5.0 stays a poker HUD without mug or exit-monitor controls', () => {
-  assert.equal(Core.VERSION, '2.5.0');
+test('Shark 2.6.0 stays a poker HUD without mug or exit-monitor controls', () => {
+  assert.equal(Core.VERSION, '2.6.0');
   assert.equal(Core.detectTableExits, undefined);
   assert.equal(Core.watchingSummary, undefined);
   assert.doesNotMatch(source, /High-stakes exit alerts/);
@@ -1468,7 +1468,7 @@ test('bankroll guidance and stop-loss math use plain words', () => {
 
 test('hand logger keeps existing top-level fields and stores spot context on decisions', () => {
   let now = Date.parse('2026-12-31T18:00:00.000Z');
-  const logger = Core.createHandLogger({ version: '2.5.0', now: () => now });
+  const logger = Core.createHandLogger({ version: '2.6.0', now: () => now });
   logger.observe(tableSnap({
     hero: ['As', 'Qs'],
     pot: 40,
@@ -1787,4 +1787,162 @@ test('non-aggressor pot control is labeled as a pot-control check', () => {
   assert.equal(advice.action, 'CHECK');
   assert.equal(advice.spot, 'potcontrol');
   assert.match(advice.reason, /pot control/i);
+});
+
+test('timing tells need 15 samples, then tag snap-calls and tank-bets with a capped weight', () => {
+  const player = Core.emptyPlayer('Snap');
+  for (let i = 0; i < 14; i++) Core.recordPlayerTiming(player, 'flop', 'call', 700);
+  assert.equal(Core.timingTellRead(player).ready, false);
+  assert.deepEqual(Core.opponentTellTags(player), []);
+  Core.recordPlayerTiming(player, 'flop', 'call', 650);
+  for (let i = 0; i < 6; i++) Core.recordPlayerTiming(player, 'turn', 'bet', 11000);
+  const read = Core.timingTellRead(player);
+  assert.equal(read.ready, true);
+  assert.ok(read.n >= Core.TIMING_SAMPLE_MIN);
+  assert.ok(read.tags.indexOf('Snap-calls light') >= 0);
+  assert.ok(read.tags.indexOf('Tanks then bets = strong') >= 0);
+  const adj = Core.tellTightnessAdjust(player);
+  assert.ok(Math.abs(adj.weight) <= Core.TELL_WEIGHT_CAP);
+  assert.ok(Math.abs(adj.widthDelta) <= Core.TELL_WEIGHT_CAP);
+  const tight = Core.estimateVillainTightness(player, 'flop', true, false);
+  assert.ok(tight.tellWeight <= Core.TELL_WEIGHT_CAP);
+  assert.match(source, /Show opponent tells/);
+  assert.match(source, /showTells:\s*true/);
+});
+
+test('bet-size tells correlate small bets and overbets with showdown strength', () => {
+  const player = Core.emptyPlayer('Sizer');
+  for (let i = 0; i < 7; i++) {
+    Core.recordPlayerBetSize(player, 'flop', 20, 100);
+    Core.correlateBetSizeShowdown(player, ['7c', '2d'], ['Ah', 'Kd', '9s', '3c', 'Jh']);
+    player.tells.hand.bets = [];
+  }
+  assert.equal(Core.sizingTellRead(player).ready, false);
+  Core.recordPlayerBetSize(player, 'flop', 20, 100);
+  Core.correlateBetSizeShowdown(player, ['7c', '2d'], ['Ah', 'Kd', '9s', '3c', 'Jh']);
+  player.tells.hand.bets = [];
+  for (let i = 0; i < 3; i++) {
+    Core.recordPlayerBetSize(player, 'river', 180, 120);
+    Core.correlateBetSizeShowdown(player, ['As', 'Ad'], ['Ah', 'Kd', '9s', 'Ac', '2h']);
+    player.tells.hand.bets = [];
+  }
+  const read = Core.sizingTellRead(player);
+  assert.equal(read.ready, true);
+  assert.ok(read.tags.indexOf('Small bets = weak') >= 0);
+  assert.ok(read.tags.indexOf('Overbets = nuts') >= 0);
+  assert.ok(Math.abs(read.weight) <= Core.TELL_WEIGHT_CAP);
+});
+
+test('tilt tells flag a likely tilt after a big lost pot and then decay', () => {
+  const player = Core.emptyPlayer('Tilter');
+  player.hands = 20;
+  player.vpip = 10;
+  player.bets = 8;
+  player.raises = 6;
+  player.calls = 4;
+  assert.equal(Core.noteBigLostPot(player, 400, 500, 1000), true);
+  Core.noteTiltSignals(player, { vpipUp: true, aggressionUp: true, faster: true, rebuy: true });
+  const flagged = Core.tiltTellRead(player);
+  assert.equal(flagged.ready, true);
+  assert.equal(flagged.tags[0], 'Likely tilt');
+  assert.ok(Core.opponentTellTags(player).indexOf('Likely tilt') >= 0);
+  assert.ok(Core.tellTightnessAdjust(player).widthDelta > 0);
+  for (let i = 0; i < 10; i++) Core.decayTilt(player);
+  assert.equal(Core.tiltTellRead(player).ready, false);
+  assert.equal(player.tells.tilt.handsLeft, 0);
+});
+
+test('no-log fallback treats a 6bb open or isolation raise as one raise, and keeps the 5-bet opener', () => {
+  const coOpen = Core.detectPreflopSpot({
+    seats: [
+      { id: 'player-1', name: 'Hero', position: 'BTN', bet: 0, isHero: true },
+      { id: 'player-2', name: 'Cutoff', position: 'CO', bet: 60 },
+      { id: 'player-3', name: 'Small', position: 'SB', bet: 5 },
+      { id: 'player-4', name: 'BigBlind', position: 'BB', bet: 10 },
+    ],
+  }, 10);
+  assert.equal(coOpen.raiseSource, 'fallback');
+  assert.equal(coOpen.raiseCount, 1);
+  assert.equal(coOpen.facing3Bet, false);
+  assert.equal(coOpen.facingRaise, true);
+  assert.equal(coOpen.openerPos, 'CO');
+
+  const iso = Core.detectPreflopSpot({
+    seats: [
+      { id: 'player-1', name: 'Hero', position: 'BB', bet: 10, isHero: true },
+      { id: 'player-2', name: 'Limpy', position: 'CO', bet: 10 },
+      { id: 'player-3', name: 'Small', position: 'SB', bet: 60 },
+      { id: 'player-4', name: 'Button', position: 'BTN', bet: 0, folded: true },
+    ],
+  }, 10);
+  assert.equal(iso.raiseCount, 1);
+  assert.equal(iso.facing3Bet, false);
+  assert.equal(iso.limpers, 1);
+  assert.equal(iso.openerPos, 'SB');
+
+  const five = Core.detectPreflopSpot({
+    seats: [
+      { id: 'player-1', name: 'Cutoff', position: 'CO', bet: 220, isHero: true },
+      { id: 'player-2', name: 'BigBlind', position: 'BB', bet: 500 },
+      { id: 'player-3', name: 'Small', position: 'SB', bet: 5, folded: true },
+    ],
+  }, 10);
+  assert.equal(five.raiseSource, 'fallback');
+  assert.equal(five.raiseCount, 4);
+  assert.equal(five.facing4Bet, true);
+  assert.equal(five.openerPos, 'CO');
+});
+
+test('hand-log payload keeps only allowed top-level fields and stores timing on actions', () => {
+  let now = Date.parse('2026-12-31T19:00:00.000Z');
+  const logger = Core.createHandLogger({ version: '2.6.0', now: () => now });
+  const startSeats = [
+    seat({ id: 'player-1', name: 'Hero', position: 'BTN', stack: 1000, bet: 0, isHero: true, cards: ['As', 'Kh'] }),
+    seat({ id: 'player-2', name: 'Villain', position: 'BB', stack: 980, bet: 20 }),
+  ];
+  startSeats[1].isTurn = true;
+  logger.observe(tableSnap({
+    hero: ['As', 'Kh'],
+    pot: 30,
+    seats: startSeats,
+    actions: { heroTurn: false, callAmount: 20, canCheck: false },
+  }), { now });
+  now += 2400;
+  const acted = [
+    seat({ id: 'player-1', name: 'Hero', position: 'BTN', stack: 1000, bet: 0, isHero: true, cards: ['As', 'Kh'] }),
+    seat({ id: 'player-2', name: 'Villain', position: 'BB', stack: 960, bet: 40 }),
+  ];
+  acted[0].isTurn = true;
+  logger.observe(tableSnap({
+    hero: ['As', 'Kh'],
+    pot: 50,
+    seats: acted,
+    actions: { heroTurn: true, callAmount: 40, canCheck: false },
+  }), {
+    now,
+    advice: { action: 'CALL', amount: 40, reason: 'call', equity: 0.5, odds: 0.4, spr: 10 },
+  });
+  now += 800;
+  logger.observe(tableSnap({
+    hero: [],
+    pot: 0,
+    seats: [
+      seat({ id: 'player-1', name: 'Hero', position: 'BTN', stack: 960, bet: 0, isHero: true, folded: true, cards: [] }),
+      seat({ id: 'player-2', name: 'Villain', position: 'BB', stack: 1020, bet: 0 }),
+    ],
+  }), { now });
+  const hand = logger.getPublicHands()[0];
+  const keys = Object.keys(hand).sort();
+  keys.forEach((key) => assert.ok(Core.HAND_LOG_TOP_FIELDS.indexOf(key) >= 0, key));
+  assert.deepEqual(keys, ['actions', 'board', 'decisions', 'hand_id', 'hero', 'result', 'script_version', 'showdown', 'table', 'ts']);
+  assert.equal(hand.timing, undefined);
+  assert.equal(hand.tells, undefined);
+  const timed = (hand.actions || []).find((a) => a && a.ms);
+  assert.ok(timed, 'expected an action with ms');
+  assert.ok(timed.ms >= 2000);
+  const payload = Core.buildHandSyncPayload({ version: '2.6.0', install_id: 'x' }, [hand]);
+  Object.keys(payload.hands[0]).forEach((key) => {
+    assert.ok(Core.HAND_LOG_TOP_FIELDS.indexOf(key) >= 0, key);
+  });
+  assert.equal(Core.MAX_PLAYERS, 300);
 });

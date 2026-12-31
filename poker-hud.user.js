@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Shark
 // @namespace    https://github.com/ogchigs/torn-scripts
-// @version      2.5.0
-// @description  Read-only Torn PDA & desktop Texas Hold'em HUD: preflop charts, isolation, postflop texture, SPR and push/fold advice, bankroll guidance, board danger, showdown memory, table softness, and on-screen action highlighting. Hands are saved and sent to Deepwater so Shark can improve; turn that off in settings. Bug reports send only when you tap Send to Discord.
+// @version      2.6.0
+// @description  Read-only Torn PDA & desktop Texas Hold'em HUD: preflop charts, isolation, postflop texture, SPR and push/fold advice, bankroll guidance, opponent tells, board danger, showdown memory, table softness, and on-screen action highlighting. Hands are saved and sent to Deepwater so Shark can improve; turn that off in settings. Bug reports send only when you tap Send to Discord.
 // @author       OGChigs
 // @match        *://www.torn.com/page.php?sid=holdem*
 // @match        *://torn.com/page.php?sid=holdem*
@@ -28,7 +28,14 @@
 (function () {
   'use strict';
 
-  const VERSION = '2.5.0';
+  const VERSION = '2.6.0';
+  const TIMING_SAMPLE_MIN = 15;
+  const TIMING_FAST_MS = 1500;
+  const TIMING_TANK_MS = 8000;
+  const TELL_WEIGHT_CAP = 0.06;
+  const SIZING_SAMPLE_MIN = 8;
+  const TILT_WINDOW_HANDS = 10;
+  const HAND_LOG_TOP_FIELDS = ['hand_id', 'ts', 'table', 'hero', 'board', 'actions', 'decisions', 'showdown', 'result', 'script_version', 'incomplete'];
   const INACTIVE_SEAT_RE = /\b(fold(?:ed)?|waiting\s*bb|wait(?:ing)?\s+for\s+bb|sit(?:ting)?\s*out|away|joining|empty|open\s*seat|bust(?:ed)?|out)\b/i;
   const HIGHLIGHT_CLASSES = [
     'shark-btn-highlight',
@@ -542,6 +549,8 @@
         width = base;
       }
     }
+    const tellAdj = tellTightnessAdjust(player);
+    width = Math.max(0.03, Math.min(0.78, width + tellAdj.widthDelta));
     return {
       tightness: Math.max(0, Math.min(1, 1 - width)),
       width,
@@ -551,6 +560,7 @@
       afq: rates.afq,
       weight: rates.weight,
       hands: rates.hands,
+      tellWeight: tellAdj.weight,
     };
   }
 
@@ -763,6 +773,7 @@
         Math.round(r.pfr * 20),
         Math.round(r.threeBet * 20),
         Math.round(r.afq * 20),
+        Math.round((tellTightnessAdjust(p).widthDelta || 0) * 100),
       ].join('.');
     }).join(',');
   }
@@ -1803,10 +1814,22 @@
     return events;
   }
 
+  function countTableLimpers(seats, bigBlind) {
+    const bb = Math.max(0, Number(bigBlind) || 0);
+    return (seats || []).filter((s) => {
+      if (!s || s.folded || s.inactive) return false;
+      const bet = Number(s.bet) || 0;
+      return bb > 0 && bet === bb && s.position !== 'BB';
+    }).length;
+  }
+
   function fallbackRaiseLadder(seats, bigBlind) {
     const bb = Math.max(0, Number(bigBlind) || 0);
-    const openGuess = bb * 2.5;
-    const raisers = (seats || []).filter((s) => (Number(s && s.bet) || 0) > bb)
+    const threeBetFloor = bb * 6;
+    const fourBetFloor = bb * 18;
+    const live = (seats || []).filter((s) => s && !s.inactive);
+    const limpers = countTableLimpers(live, bb);
+    const raisers = live.filter((s) => (Number(s && s.bet) || 0) > bb)
       .map((s) => ({ seat: s, bet: Number(s.bet) || 0 }))
       .sort((a, b) => a.bet - b.bet);
     const levels = [];
@@ -1814,33 +1837,49 @@
       if (levels.indexOf(row.bet) < 0) levels.push(row.bet);
     });
     levels.sort((a, b) => a - b);
-    if (!levels.length) return { count: 0, opener: null, last: null, levels: [] };
-    let count = 0;
-    let prev = bb;
-    if (levels[0] + 1e-9 >= openGuess * 2.4) {
-      count += 1;
-      prev = openGuess;
-    }
-    levels.forEach((level) => {
-      if (level > prev + 1e-9) {
-        count += 1;
-        prev = level;
-      }
-    });
+    if (!levels.length) return { count: 0, opener: null, last: null, levels: [], limpers };
     const lastBet = levels[levels.length - 1];
-    const lastRow = raisers.find((row) => row.bet === lastBet) || null;
+    const lastRow = raisers.filter((row) => row.bet === lastBet).pop() || null;
+    const atLevel = (level) => raisers.filter((row) => row.bet === level);
+    let count = 0;
     let openerRow = null;
-    if (levels[0] < openGuess * 2.4) {
-      openerRow = raisers.find((row) => row.bet === levels[0]) || null;
-    } else if (count >= 3 && levels.length >= 2) {
-      const threeBetLevel = levels[levels.length - 2];
-      openerRow = raisers.find((row) => row.bet === lastBet && row.bet !== threeBetLevel) || lastRow;
+    if (levels.length === 1) {
+      const only = levels[0];
+      const matched = atLevel(only);
+      const isoCap = bb * (isolateSizeBb(Math.max(1, limpers), false) + 1.5);
+      const singleOpenOrIso = matched.length === 1 || (limpers > 0 && only <= isoCap + 1e-9);
+      if (singleOpenOrIso || only + 1e-9 < bb * 7.5) {
+        count = 1;
+        openerRow = matched[0] || lastRow;
+      } else if (matched.length >= 2 && only + 1e-9 >= threeBetFloor) {
+        count = 2;
+        openerRow = matched[0] || lastRow;
+      } else {
+        count = 1;
+        openerRow = matched[0] || lastRow;
+      }
+    } else {
+      let unseen = 0;
+      if (levels[0] + 1e-9 >= threeBetFloor) unseen += 1;
+      if (levels[0] + 1e-9 >= fourBetFloor && levels.length >= 2) unseen += 1;
+      count = unseen + levels.length;
+      if (levels[0] + 1e-9 < threeBetFloor) {
+        openerRow = raisers.find((row) => row.bet === levels[0]) || null;
+      } else if (unseen >= 2) {
+        openerRow = raisers.find((row) => row.bet === levels[0]) || lastRow;
+      } else if (count >= 3 && levels.length >= 2) {
+        const threeBetLevel = levels[levels.length - 2];
+        openerRow = raisers.find((row) => row.bet === lastBet && row.bet !== threeBetLevel) || lastRow;
+      } else {
+        openerRow = raisers.find((row) => row.bet === levels[0]) || lastRow;
+      }
     }
     return {
       count,
       opener: openerRow ? openerRow.seat : null,
       last: lastRow ? lastRow.seat : null,
       levels,
+      limpers,
     };
   }
 
@@ -2556,6 +2595,337 @@
       lastSeen: 0,
       userId: null,
       showdowns: [],
+      tells: emptyTellStore(),
+    };
+  }
+
+  function emptyTellStore() {
+    return {
+      timing: { n: 0, sumMs: 0, fast: 0, tank: 0, by: {} },
+      sizing: { n: 0, show: 0, smallN: 0, smallWeak: 0, smallShow: 0, overN: 0, overNuts: 0, overShow: 0, byStreet: {} },
+      tilt: { handsLeft: 0, weight: 0, reason: '', lostAtHand: 0 },
+      hand: { bets: [], lastStack: null, startStack: null, vpip: false, pfr: false, timedMs: [] },
+    };
+  }
+
+  function ensureTells(player) {
+    if (!player) return emptyTellStore();
+    if (!player.tells || typeof player.tells !== 'object') player.tells = emptyTellStore();
+    if (!player.tells.timing) player.tells.timing = emptyTellStore().timing;
+    if (!player.tells.timing.by) player.tells.timing.by = {};
+    if (!player.tells.sizing) player.tells.sizing = emptyTellStore().sizing;
+    if (!player.tells.sizing.byStreet) player.tells.sizing.byStreet = {};
+    if (player.tells.sizing.smallShow == null) player.tells.sizing.smallShow = 0;
+    if (player.tells.sizing.overShow == null) player.tells.sizing.overShow = 0;
+    if (!player.tells.tilt) player.tells.tilt = emptyTellStore().tilt;
+    if (!player.tells.hand) player.tells.hand = emptyTellStore().hand;
+    if (!player.tells.hand.bets) player.tells.hand.bets = [];
+    if (!player.tells.hand.timedMs) player.tells.hand.timedMs = [];
+    return player.tells;
+  }
+
+  function timingBucketKey(street, action) {
+    return String(street || 'preflop') + ':' + String(action || 'act');
+  }
+
+  function classifyTempo(ms) {
+    const n = Math.max(0, Number(ms) || 0);
+    if (n > 0 && n <= TIMING_FAST_MS) return 'fast';
+    if (n >= TIMING_TANK_MS) return 'tank';
+    return 'mid';
+  }
+
+  function recordPlayerTiming(player, street, action, ms) {
+    if (!player) return false;
+    const elapsed = Math.max(0, Math.round(Number(ms) || 0));
+    if (!elapsed || elapsed > 120000) return false;
+    const act = String(action || '');
+    if (!act || act === 'post') return false;
+    const tells = ensureTells(player);
+    const key = timingBucketKey(street, act);
+    if (!tells.timing.by[key]) tells.timing.by[key] = { n: 0, sumMs: 0, fast: 0, tank: 0 };
+    const bucket = tells.timing.by[key];
+    const tempo = classifyTempo(elapsed);
+    tells.timing.n += 1;
+    tells.timing.sumMs += elapsed;
+    bucket.n += 1;
+    bucket.sumMs += elapsed;
+    if (tempo === 'fast') {
+      tells.timing.fast += 1;
+      bucket.fast += 1;
+    } else if (tempo === 'tank') {
+      tells.timing.tank += 1;
+      bucket.tank += 1;
+    }
+    tells.hand.timedMs.push(elapsed);
+    if (tells.hand.timedMs.length > 12) tells.hand.timedMs.shift();
+    return true;
+  }
+
+  function timingTellRead(player) {
+    const tells = player && player.tells ? ensureTells(player) : emptyTellStore();
+    const n = tells.timing.n || 0;
+    const tags = [];
+    if (n < TIMING_SAMPLE_MIN) return { ready: false, n, tags, weight: 0, widthDelta: 0 };
+    const callFast = ['preflop:call', 'flop:call', 'turn:call', 'river:call']
+      .reduce((sum, key) => sum + ((tells.timing.by[key] && tells.timing.by[key].fast) || 0), 0);
+    const callN = ['preflop:call', 'flop:call', 'turn:call', 'river:call']
+      .reduce((sum, key) => sum + ((tells.timing.by[key] && tells.timing.by[key].n) || 0), 0);
+    const betTank = ['flop:bet', 'turn:bet', 'river:bet', 'flop:raise', 'turn:raise', 'river:raise', 'preflop:raise']
+      .reduce((sum, key) => sum + ((tells.timing.by[key] && tells.timing.by[key].tank) || 0), 0);
+    const betN = ['flop:bet', 'turn:bet', 'river:bet', 'flop:raise', 'turn:raise', 'river:raise', 'preflop:raise']
+      .reduce((sum, key) => sum + ((tells.timing.by[key] && tells.timing.by[key].n) || 0), 0);
+    const checkFast = ['flop:check', 'turn:check', 'river:check']
+      .reduce((sum, key) => sum + ((tells.timing.by[key] && tells.timing.by[key].fast) || 0), 0);
+    const checkN = ['flop:check', 'turn:check', 'river:check']
+      .reduce((sum, key) => sum + ((tells.timing.by[key] && tells.timing.by[key].n) || 0), 0);
+    let widthDelta = 0;
+    if (callN >= 6 && callFast / callN >= 0.55) {
+      tags.push('Snap-calls light');
+      widthDelta += 0.03;
+    }
+    if (betN >= 5 && betTank / betN >= 0.45) {
+      tags.push('Tanks then bets = strong');
+      widthDelta -= 0.03;
+    }
+    if (checkN >= 5 && checkFast / checkN >= 0.6) {
+      tags.push('Fast checks = weak');
+      widthDelta += 0.02;
+    }
+    const weight = Math.min(TELL_WEIGHT_CAP, 0.02 + (n - TIMING_SAMPLE_MIN) * 0.002);
+    widthDelta = Math.max(-TELL_WEIGHT_CAP, Math.min(TELL_WEIGHT_CAP, widthDelta));
+    return { ready: true, n, tags, weight, widthDelta };
+  }
+
+  function betFraction(amount, pot) {
+    const a = Math.max(0, Number(amount) || 0);
+    const p = Math.max(0, Number(pot) || 0);
+    if (a <= 0) return 0;
+    if (p <= 0) return a > 0 ? 1 : 0;
+    return a / p;
+  }
+
+  function recordPlayerBetSize(player, street, amount, pot) {
+    if (!player) return 0;
+    const frac = betFraction(amount, pot);
+    if (frac <= 0) return 0;
+    const tells = ensureTells(player);
+    const st = street || 'flop';
+    if (!tells.sizing.byStreet[st]) tells.sizing.byStreet[st] = { n: 0, sumFrac: 0, small: 0, over: 0 };
+    const bucket = tells.sizing.byStreet[st];
+    tells.sizing.n += 1;
+    bucket.n += 1;
+    bucket.sumFrac += frac;
+    if (frac <= 0.4) {
+      bucket.small += 1;
+      tells.sizing.smallN += 1;
+    }
+    if (frac >= 1.05) {
+      bucket.over += 1;
+      tells.sizing.overN += 1;
+    }
+    tells.hand.bets.push({ street: st, frac, amount: Number(amount) || 0, pot: Number(pot) || 0 });
+    if (tells.hand.bets.length > 8) tells.hand.bets.shift();
+    return frac;
+  }
+
+  function handStrengthBand(cards, board) {
+    const hole = normalizeCards(cards);
+    const boardCards = normalizeCards(board);
+    if (hole.length < 2 || boardCards.length < 3) return 'unknown';
+    const made = evaluateHand(hole.concat(boardCards));
+    if (made.category >= 6) return 'nuts';
+    if (made.category >= 3) return 'strong';
+    if (made.category >= 1) return 'medium';
+    return 'weak';
+  }
+
+  function correlateBetSizeShowdown(player, cards, board) {
+    if (!player) return false;
+    const tells = ensureTells(player);
+    const band = handStrengthBand(cards, board);
+    if (band === 'unknown' || !tells.hand.bets.length) return false;
+    tells.sizing.show += 1;
+    tells.hand.bets.forEach((bet) => {
+      if (bet.frac <= 0.4) {
+        tells.sizing.smallShow += 1;
+        if (band === 'weak' || band === 'medium') tells.sizing.smallWeak += 1;
+      }
+      if (bet.frac >= 1.05) {
+        tells.sizing.overShow += 1;
+        if (band === 'nuts' || band === 'strong') tells.sizing.overNuts += 1;
+      }
+    });
+    return true;
+  }
+
+  function sizingTellRead(player) {
+    const tells = player && player.tells ? ensureTells(player) : emptyTellStore();
+    const tags = [];
+    let widthDelta = 0;
+    if ((tells.sizing.show || 0) < SIZING_SAMPLE_MIN) {
+      return { ready: false, n: tells.sizing.show || 0, tags, weight: 0, widthDelta: 0 };
+    }
+    if (tells.sizing.smallShow >= 4 && tells.sizing.smallWeak / Math.max(1, tells.sizing.smallShow) >= 0.6) {
+      tags.push('Small bets = weak');
+      widthDelta += 0.025;
+    }
+    if (tells.sizing.overShow >= 3 && tells.sizing.overNuts / Math.max(1, tells.sizing.overShow) >= 0.6) {
+      tags.push('Overbets = nuts');
+      widthDelta -= 0.03;
+    }
+    const weight = Math.min(TELL_WEIGHT_CAP, 0.02 + ((tells.sizing.show || 0) - SIZING_SAMPLE_MIN) * 0.003);
+    widthDelta = Math.max(-TELL_WEIGHT_CAP, Math.min(TELL_WEIGHT_CAP, widthDelta));
+    return { ready: true, n: tells.sizing.show || 0, tags, weight, widthDelta };
+  }
+
+  function noteBigLostPot(player, lost, pot, buyIn) {
+    if (!player) return false;
+    const loss = Math.max(0, Number(lost) || 0);
+    const potSize = Math.max(0, Number(pot) || 0);
+    const buy = Math.max(0, Number(buyIn) || 0);
+    const big = loss >= Math.max(potSize * 0.6, buy * 0.25, 1) && (potSize <= 0 || loss >= potSize * 0.45);
+    if (!big) return false;
+    const tells = ensureTells(player);
+    tells.tilt.handsLeft = TILT_WINDOW_HANDS;
+    tells.tilt.weight = 1;
+    tells.tilt.reason = 'big pot';
+    tells.tilt.lostAtHand = player.hands || 0;
+    return true;
+  }
+
+  function noteTiltSignals(player, signals) {
+    if (!player) return false;
+    const tells = ensureTells(player);
+    if ((tells.tilt.handsLeft || 0) <= 0) return false;
+    const s = signals || {};
+    let hits = 0;
+    if (s.vpipUp) hits += 1;
+    if (s.aggressionUp) hits += 1;
+    if (s.faster) hits += 1;
+    if (s.rebuy) hits += 1;
+    if (!hits) return false;
+    tells.tilt.reason = s.rebuy ? 'rebuy' : (s.faster ? 'faster' : 'loose');
+    tells.tilt.weight = Math.min(1, (tells.tilt.weight || 0) + 0.15 * hits);
+    return true;
+  }
+
+  function decayTilt(player) {
+    if (!player) return;
+    const tells = ensureTells(player);
+    if ((tells.tilt.handsLeft || 0) <= 0) {
+      tells.tilt.weight = 0;
+      tells.tilt.reason = '';
+      return;
+    }
+    tells.tilt.handsLeft -= 1;
+    tells.tilt.weight = Math.max(0, (tells.tilt.handsLeft || 0) / TILT_WINDOW_HANDS);
+    if (tells.tilt.handsLeft <= 0) {
+      tells.tilt.weight = 0;
+      tells.tilt.reason = '';
+    }
+  }
+
+  function resetHandTells(player, stack) {
+    if (!player) return;
+    const tells = ensureTells(player);
+    tells.hand = { bets: [], lastStack: stack == null ? tells.hand.lastStack : stack, startStack: stack, vpip: false, pfr: false, timedMs: [] };
+  }
+
+  function tiltTellRead(player) {
+    const tells = player && player.tells ? ensureTells(player) : emptyTellStore();
+    const weight = Math.max(0, Number(tells.tilt.weight) || 0);
+    if (weight < 0.2 || (tells.tilt.handsLeft || 0) <= 0) {
+      return { ready: false, tags: [], weight: 0, widthDelta: 0 };
+    }
+    const tags = ['Likely tilt'];
+    const widthDelta = Math.min(TELL_WEIGHT_CAP, 0.04 * weight);
+    return { ready: true, tags, weight: Math.min(TELL_WEIGHT_CAP, 0.05 * weight), widthDelta };
+  }
+
+  function opponentTellTags(player) {
+    const tags = [];
+    const timing = timingTellRead(player);
+    const sizing = sizingTellRead(player);
+    const tilt = tiltTellRead(player);
+    timing.tags.forEach((t) => tags.push(t));
+    sizing.tags.forEach((t) => tags.push(t));
+    tilt.tags.forEach((t) => tags.push(t));
+    return tags.slice(0, 3);
+  }
+
+  function tellTightnessAdjust(player) {
+    if (!player) return { weight: 0, widthDelta: 0 };
+    const timing = timingTellRead(player);
+    const sizing = sizingTellRead(player);
+    const tilt = tiltTellRead(player);
+    let widthDelta = 0;
+    let weight = 0;
+    if (timing.ready) {
+      widthDelta += timing.widthDelta * Math.min(1, timing.weight / TELL_WEIGHT_CAP);
+      weight = Math.max(weight, timing.weight);
+    }
+    if (sizing.ready) {
+      widthDelta += sizing.widthDelta * Math.min(1, sizing.weight / TELL_WEIGHT_CAP);
+      weight = Math.max(weight, sizing.weight);
+    }
+    if (tilt.ready) {
+      widthDelta += tilt.widthDelta;
+      weight = Math.max(weight, tilt.weight);
+    }
+    widthDelta = Math.max(-TELL_WEIGHT_CAP, Math.min(TELL_WEIGHT_CAP, widthDelta));
+    weight = Math.min(TELL_WEIGHT_CAP, weight);
+    return { weight, widthDelta };
+  }
+
+  function actionOrderSeats(seats, street) {
+    const live = (seats || []).filter((s) => s && !s.folded && !s.inactive && (s.name || s.id));
+    const rank = street === 'preflop'
+      ? { UTG: 1, UTG1: 2, MP: 3, LJ: 4, HJ: 5, CO: 6, BTN: 7, SB: 8, BB: 9 }
+      : { SB: 1, BB: 2, UTG: 3, UTG1: 4, MP: 5, LJ: 6, HJ: 7, CO: 8, BTN: 9 };
+    return live.slice().sort((a, b) => (rank[a.position] || 5) - (rank[b.position] || 5));
+  }
+
+  function seatToAct(snap) {
+    const seats = (snap && snap.seats) || [];
+    const marked = seats.find((s) => s && s.isTurn && !s.folded && !s.inactive);
+    if (marked) return marked;
+    if (snap && snap.actions && snap.actions.heroTurn) {
+      return seats.find((s) => s && s.isHero) || null;
+    }
+    return null;
+  }
+
+  function createActionClock() {
+    let turnKey = '';
+    let turnAt = 0;
+    let lastKey = '';
+    let lastAt = 0;
+    let lastEnded = 0;
+    return {
+      observe: function (snap, now) {
+        const actor = seatToAct(snap);
+        const key = actor ? String(actor.id || actor.name || '') + '|' + String((snap && snap.street) || '') : '';
+        const t = Number(now) || Date.now();
+        if (key !== turnKey) {
+          if (turnKey && turnAt) {
+            lastKey = turnKey;
+            lastAt = turnAt;
+            lastEnded = t;
+          }
+          turnKey = key;
+          turnAt = key ? t : 0;
+        }
+      },
+      msFor: function (seat, now) {
+        if (!seat) return 0;
+        const prefix = String(seat.id || seat.name || '') + '|';
+        const t = Number(now) || Date.now();
+        if (turnKey && turnAt && turnKey.indexOf(prefix) === 0) return Math.max(0, t - turnAt);
+        if (lastKey && lastAt && lastKey.indexOf(prefix) === 0) return Math.max(0, (lastEnded || t) - lastAt);
+        return 0;
+      },
+      currentKey: function () { return turnKey; },
     };
   }
 
@@ -3533,6 +3903,10 @@
     return out;
   }
 
+  function handLogTopFields(hand) {
+    return Object.keys(publicHandRecord(hand) || {}).filter((key) => HAND_LOG_TOP_FIELDS.indexOf(key) >= 0);
+  }
+
   function evictHandLog(hands, cap, byteBudget) {
     const list = Array.isArray(hands) ? hands.slice() : [];
     const max = Math.max(1, Number(cap) || HAND_LOG_CAP);
@@ -3910,13 +4284,21 @@
     let lastBoardLen = 0;
     let lastTableKey = '';
     let startedThisSession = false;
+    const actionClock = createActionClock();
+    let lastObserveNow = 0;
 
     function rememberAction(entry) {
       if (!current || !entry || !entry.action) return;
       const key = actionKey(entry);
       if (seenActions[key]) return;
       seenActions[key] = true;
-      current.actions.push(entry);
+      const packed = Object.assign({}, entry);
+      if (packed.ms == null && packed.action !== 'post') {
+        const actor = { id: packed.seat, name: packed.name };
+        const ms = actionClock.msFor(actor, lastObserveNow);
+        if (ms > 0) packed.ms = ms;
+      }
+      current.actions.push(packed);
     }
 
     function closePending(heroMove) {
@@ -4050,6 +4432,9 @@
         hero_action: '',
         hero_amount: 0,
       };
+      const heroSeat = heroSeatOf(snap);
+      const thinkMs = actionClock.msFor(heroSeat, lastObserveNow);
+      if (thinkMs > 0) rec.ms = thinkMs;
       const last = current.decisions[current.decisions.length - 1];
       const sameTurn = last && current._pending && current._pending.length
         && last.street === rec.street && last.pot === rec.pot && last.to_call === rec.to_call
@@ -4068,7 +4453,9 @@
 
     function observe(snap, ctx) {
       const context = ctx || {};
+      lastObserveNow = context.now != null ? Number(context.now) : nowFn();
       if (!enabled) {
+        if (snap) actionClock.observe(snap, lastObserveNow);
         current = null;
         prev = snap || prev;
         return null;
@@ -4167,6 +4554,7 @@
       lastHeroKey = heroKey || (heroCards.length < 2 && boardLen === 0 ? '' : lastHeroKey);
       lastBoardLen = boardLen;
       prev = snap;
+      actionClock.observe(snap, lastObserveNow);
       return closed;
     }
 
@@ -4234,7 +4622,9 @@
     detectNoPreflopText,
     parseMaxBuyInText,
     detectPreflopSpot,
+    fallbackRaiseLadder,
     raiseEventsFromLog,
+    countTableLimpers,
     continueVsThreeBet,
     heroWasPreflopAggressor,
     heroIsInPosition,
@@ -4250,6 +4640,25 @@
     opponentRates,
     classifyOpponent,
     emptyPlayer,
+    emptyTellStore,
+    recordPlayerTiming,
+    timingTellRead,
+    recordPlayerBetSize,
+    correlateBetSizeShowdown,
+    sizingTellRead,
+    noteBigLostPot,
+    noteTiltSignals,
+    decayTilt,
+    resetHandTells,
+    tiltTellRead,
+    opponentTellTags,
+    tellTightnessAdjust,
+    createActionClock,
+    seatToAct,
+    TIMING_SAMPLE_MIN,
+    TELL_WEIGHT_CAP,
+    HAND_LOG_TOP_FIELDS,
+    handLogTopFields,
     lruTouch,
     assignPositions,
     parseActionsFromTexts,
@@ -4707,12 +5116,14 @@
     expanded: false,
     highlightAction: true,
     shareHands: true,
+    showTells: true,
     bankroll: '',
     stopLossBuyIns: '',
     pos: null,
   }, storeGet('settings', {}));
   if (settings.highlightAction == null) settings.highlightAction = true;
   if (settings.shareHands == null) settings.shareHands = true;
+  if (settings.showTells == null) settings.showTells = true;
   if (storeGet('settings', {}).shareHands == null) storeSet('settings', settings);
 
   let profileStore = storeGet('profiles', { players: {}, order: [] });
@@ -4907,6 +5318,7 @@
   let lastSoftness = { score: 50, label: 'NEUTRAL', avgVpip: 0.3, fishCount: 0, trackedCount: 0 };
   let tickTimer = 0;
   let observer = null;
+  const tellClock = createActionClock();
 
   function saveSettings() { storeSet('settings', settings); }
   function saveProfiles() { storeSet('profiles', profileStore); }
@@ -4919,6 +5331,7 @@
     const key = playerKey(seat);
     if (!key) return null;
     if (!profileStore.players[key]) profileStore.players[key] = emptyPlayer(seat.name || key);
+    ensureTells(profileStore.players[key]);
     lruTouch(profileStore, key);
     profileStore.players[key].lastSeen = Date.now();
     if (seat.name) profileStore.players[key].name = seat.name;
@@ -4977,7 +5390,10 @@
         handDesc: describeHand(seat.cards.slice(0, 2), snap.board),
         pot: snap.pot || 0,
       });
-      if (added) wrote = true;
+      if (added) {
+        correlateBetSizeShowdown(player, seat.cards.slice(0, 2), snap.board.slice(0, 5));
+        wrote = true;
+      }
     });
     if (wrote) saveProfiles();
   }
@@ -4995,7 +5411,24 @@
       snap.seats.forEach((seat) => {
         if (seat.isHero || seat.folded || seat.inactive) return;
         const p = getPlayer(seat);
-        if (p) p.hands += 1;
+        if (!p) return;
+        if (p.tells && p.tells.hand && p.tells.hand.startStack != null && seat.stack != null) {
+          const lost = Number(p.tells.hand.startStack) - Number(seat.stack);
+          const rebuy = Number(seat.stack) > Number(p.tells.hand.startStack) + Math.max(50, (Number(snap.maxBuyIn) || 0) * 0.4);
+          noteBigLostPot(p, lost, prev && prev.pot, snap.maxBuyIn);
+          const rates = opponentRates(p);
+          const recentMs = (p.tells.hand.timedMs || []);
+          const avgMs = recentMs.length ? recentMs.reduce((a, b) => a + b, 0) / recentMs.length : 0;
+          noteTiltSignals(p, {
+            vpipUp: rates.hands >= 12 && rates.vpip >= 0.42,
+            aggressionUp: rates.afq >= 0.48,
+            faster: avgMs > 0 && avgMs < TIMING_FAST_MS,
+            rebuy,
+          });
+        }
+        decayTilt(p);
+        resetHandTells(p, seat.stack);
+        p.hands += 1;
       });
       session.dirty = true;
     }
@@ -5036,12 +5469,28 @@
             session.dirty = true;
           }
         }
+        if (prevSeat && seat.bet > (prevSeat.bet || 0) && snap.street === 'preflop') {
+          const kind = seat.bet > inferStreetBets(prev).maxBet ? 'raise' : 'call';
+          const timed = tellClock.msFor(seat, Date.now()) || tellClock.msFor(prevSeat, Date.now());
+          if (timed) recordPlayerTiming(p, 'preflop', kind, timed);
+          session.dirty = true;
+        }
       }
       if (prevSeat) {
         if (seat.bet > prevSeat.bet && snap.street !== 'preflop') {
+          let kind = 'call';
           if (prevSeat.bet < inferStreetBets(prev).maxBet) p.calls += 1;
-          else if (seat.bet > inferStreetBets(prev).maxBet) p.raises += 1;
-          else p.bets += 1;
+          else if (seat.bet > inferStreetBets(prev).maxBet) {
+            p.raises += 1;
+            kind = 'raise';
+          } else {
+            p.bets += 1;
+            kind = 'bet';
+          }
+          const added = (seat.bet || 0) - (prevSeat.bet || 0);
+          recordPlayerBetSize(p, snap.street, added, prev.pot || snap.pot);
+          const timed = tellClock.msFor(seat, Date.now()) || tellClock.msFor(prevSeat, Date.now());
+          if (timed) recordPlayerTiming(p, snap.street, kind, timed);
           session.dirty = true;
         }
         if (seat.folded && !prevSeat.folded) {
@@ -5049,9 +5498,16 @@
             p.facedBet += 1;
             p.foldToBet += 1;
           }
+          const timedFold = tellClock.msFor(seat, Date.now()) || tellClock.msFor(prevSeat, Date.now());
+          if (timedFold) recordPlayerTiming(p, snap.street, 'fold', timedFold);
           session.dirty = true;
         } else if (!seat.folded && seat.bet > prevSeat.bet && inferStreetBets(prev).maxBet > prevSeat.bet) {
           p.facedBet += 1;
+          session.dirty = true;
+        } else if (!seat.folded && snap.street !== 'preflop' && prev.street === snap.street
+          && (seat.bet || 0) === (prevSeat.bet || 0) && prevSeat.isTurn && !seat.isTurn) {
+          const timedCheck = tellClock.msFor(prevSeat, Date.now());
+          if (timedCheck) recordPlayerTiming(p, snap.street, 'check', timedCheck);
           session.dirty = true;
         }
       }
@@ -5292,6 +5748,8 @@
     '.soft.TOUGH { background: #3f2e10; color: #fbbf24; }',
     '.soft.SHARKTANK { background: #4a1512; color: #fca5a5; }',
     '.show { color: #d6c7a1; font-size: 11px; margin: 2px 0 6px; }',
+    '.tell { display: block; color: #d6c7a1; font-size: 10px; line-height: 1.3; white-space: normal; margin-top: 2px; }',
+    'td.tellcell { white-space: normal; }',
     '.tablehead { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }',
     'select, input[type="text"], input[type="number"] { width: 100%; min-height: 36px; background: #221c14; color: #f4efe4; border: 1px solid #3d3424; border-radius: 8px; padding: 0 8px; }',
     '.reason { margin-top: 6px; font-size: 13px; line-height: 1.4; }',
@@ -5386,10 +5844,11 @@
       if (seat.isHero || !seat.el) return;
       const p = profileStore.players[playerKey(seat)];
       const tag = p ? classifyOpponent(p) : '';
-      if (!tag && !(p && p.note)) return;
+      const tellTags = (settings.showTells !== false && p) ? opponentTellTags(p) : [];
+      if (!tag && !(p && p.note) && !tellTags.length) return;
       const rect = seat.el.getBoundingClientRect();
       const badge = h('div', { class: 'badge' });
-      badge.textContent = (tag || 'NOTE') + (p && p.hands ? ' ' + p.hands + 'h' : '');
+      badge.textContent = (tag || (tellTags[0] ? tellTags[0] : 'NOTE')) + (p && p.hands ? ' ' + p.hands + 'h' : '');
       badge.style.left = Math.max(0, rect.left) + 'px';
       badge.style.top = Math.max(0, rect.top - 14) + 'px';
       badges.append(badge);
@@ -5425,6 +5884,15 @@
     reasonEl.textContent = (lastAdvice && lastAdvice.reason) || '';
     box.append(reasonEl);
     if (lastAdvice && lastAdvice.sizing) box.append(h('div', { class: 'muted' }, 'Size ' + lastAdvice.sizing));
+    if (settings.showTells !== false && lastSnap) {
+      const primary = pickPrimaryVillain(lastSnap);
+      const tellTags = primary && primary.player ? opponentTellTags(primary.player) : [];
+      if (tellTags.length) {
+        const tellEl = h('div', { class: 'tell' });
+        tellEl.textContent = (primary.name || 'Villain') + ': ' + tellTags.join(' · ');
+        box.append(tellEl);
+      }
+    }
     const buy = currentBuyIn(snap);
     const guide = buyInGuidance(parseCurrency(settings.bankroll) || Number(settings.bankroll), buy);
     if (guide.text) box.append(h('div', { class: guide.label === 'risky' ? 'warn' : 'muted' }, guide.text));
@@ -5474,6 +5942,15 @@
         span.textContent = tag;
         tagTd.append(span);
       } else tagTd.textContent = '--';
+      if (settings.showTells !== false) {
+        const tellTags = opponentTellTags(p);
+        if (tellTags.length) {
+          const tellEl = h('div', { class: 'tell' });
+          tellEl.textContent = tellTags.join(' · ');
+          tagTd.append(tellEl);
+        }
+      }
+      tagTd.className = 'tellcell';
       tr.append(tagTd);
       table.append(tr);
       const noteRow = h('tr');
@@ -5518,6 +5995,17 @@
     shareLabel.append(share, document.createTextNode(' Share my hands to improve Shark'));
     box.append(shareLabel);
     box.append(h('div', { class: 'muted' }, 'When this is on, Shark saves the hands you play and sends them to Deepwater. No API keys or passwords are sent.'));
+    const tellLabel = h('label', { class: 'share' });
+    const tellToggle = h('input', { type: 'checkbox' });
+    tellToggle.checked = settings.showTells !== false;
+    tellToggle.addEventListener('change', function () {
+      settings.showTells = tellToggle.checked;
+      saveSettings();
+      renderDrawer();
+    });
+    tellLabel.append(tellToggle, document.createTextNode(' Show opponent tells'));
+    box.append(tellLabel);
+    box.append(h('div', { class: 'muted' }, 'Timing, bet size, and tilt tags stay on this device and need a decent sample before they appear.'));
     const savedCount = handLogger.getHands().length;
     box.append(h('div', { class: 'row' }, h('span', { class: 'muted' }, 'Saved hands'), h('b', {}, String(savedCount))));
     const exportBtn = h('button', { class: 'sharebtn', type: 'button' }, 'Export hands');
@@ -5699,6 +6187,7 @@
     const snap = parseTable(document);
     const changed = force || !lastSnap || snap.hero.join() !== lastSnap.hero.join() || snap.board.join() !== lastSnap.board.join() || snap.pot !== lastSnap.pot || snap.activeVillains !== lastSnap.activeVillains || (snap.actions.callAmount !== lastSnap.actions.callAmount) || snap.actions.canCheck !== lastSnap.actions.canCheck;
     updateProfiles(lastSnap, snap);
+    tellClock.observe(snap, Date.now());
     updateSession(snap);
     maybeRecordShowdowns(snap);
     lastSnap = snap;

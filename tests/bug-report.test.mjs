@@ -12,7 +12,7 @@ const DISCORD_URL = 'https://deepwater-discord-bot.grassyknoll.workers.dev/api/b
 const DISCORD_HOST = 'deepwater-discord-bot.grassyknoll.workers.dev';
 
 const scripts = [
-  { file: 'poker-hud.user.js', name: 'Shark', version: '2.5.0' },
+  { file: 'poker-hud.user.js', name: 'Shark', version: '2.6.0' },
   { file: 'twin.user.js', name: 'Angler', version: '1.9.6' },
   { file: 'gk-company-desk.user.js', name: 'Grassy Knoll Company Desk', version: '4.7.3' },
   { file: 'gk-oc-assistant.user.js', name: 'Grassy Knoll OC Assistant', version: '1.4.3' },
