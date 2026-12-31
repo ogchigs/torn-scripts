@@ -25,9 +25,15 @@ node twin/test-model.mjs
 
 ## Shark - Torn Poker HUD
 
-`poker-hud.user.js` is a strictly read-only Texas Hold'em HUD for Torn PDA and desktop Tampermonkey / Violentmonkey. Version 2.4.0 keeps every read on the visible table DOM. Shark does not use the Torn API and does not need an API key. Hands you play are saved on this device and sent to Deepwater so Shark can improve; turn **Share my hands to improve Shark** off in settings to stop both saving and sending. No API keys or passwords are sent. Bug reports still send only when you tap Send to Discord.
+`poker-hud.user.js` is a strictly read-only Texas Hold'em HUD for Torn PDA and desktop Tampermonkey / Violentmonkey. Version 2.5.0 keeps every read on the visible table DOM. Shark does not use the Torn API and does not need an API key. Hands you play are saved on this device and sent to Deepwater so Shark can improve; turn **Share my hands to improve Shark** off in settings to stop both saving and sending. No API keys or passwords are sent. Bug reports still send only when you tap Send to Discord.
 
 - Live win equity, pot odds, clean outs, SPR, and a color-coded FOLD / CHECK / CALL / RAISE pill
+- Short reason line for the current spot, such as a 3-bet, isolation raise, small c-bet, or SPR commit
+- Opening, 3-bet, 4-bet, and blind-defense charts for 2- to 9-handed tables, with unique seat labels
+- Limper isolation sizing, overlimp advice in position, and big-blind checks with junk
+- Postflop c-bet size and frequency by board texture, position, and opponent count, plus MDF bluff-catching
+- Stack-depth plan: SPR commitment on the flop, and push/fold advice at about 20bb or less
+- Optional bankroll and session stop-loss in settings, with buy-in guidance for the current table
 - Optional on-screen glow on Torn's matching action button for the current Shark recommendation
 - Profile-weighted villain ranges from VPIP, PFR, 3-bet, and AFq, preflop and postflop
 - Exploitative advice vs NIT / FISH / CALLING STATION / MANIAC / LAG, with implied odds and exact dollar bet sizing
@@ -35,7 +41,7 @@ node twin/test-model.mjs
 - Automatic showdown hand memory (last 8 revealed holdings per opponent)
 - Table softness score (JUICY / SOFT / NEUTRAL / TOUGH / SHARK TANK) for table selection
 - Persistent opponent profiler (VPIP, PFR, 3-bet, AFq, fold-to-bet, style tags, notes) stored on this device
-- Session hand count and P&L, with a mugger reminder if the stack grows a lot
+- Session hand count and P&L that survive a page reload, and reset after 6 hours away
 - Hand history saved on this device (about the last 2,000 hands) and shared with Deepwater by default, with Export hands in settings
 - No API key, no Torn API calls, no automated clicks
 
@@ -46,7 +52,10 @@ Tests:
 ```bash
 node --check poker-hud.user.js
 node --test tests/poker-hud.test.mjs
+node tests/poker-hud-harness.mjs
 ```
+
+The harness needs Playwright with Chromium. It loads Shark onto a mocked Hold'em table at phone and desktop widths.
 
 **Deepwater NPC Loot** (`deepwater-npc-loot.user.js`) — Install: [deepwater-npc-loot.user.js](https://raw.githubusercontent.com/ogchigs/torn-scripts/main/deepwater-npc-loot.user.js)
 

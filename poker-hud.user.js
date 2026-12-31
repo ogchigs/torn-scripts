@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Shark
 // @namespace    https://github.com/ogchigs/torn-scripts
-// @version      2.4.0
-// @description  Read-only Torn PDA & desktop Texas Hold'em HUD: profile-weighted equity, exploitative advice, board danger, showdown memory, table softness, and on-screen action highlighting. Hands are saved and sent to Deepwater so Shark can improve; turn that off in settings. Bug reports send only when you tap Send to Discord.
+// @version      2.5.0
+// @description  Read-only Torn PDA & desktop Texas Hold'em HUD: preflop charts, isolation, postflop texture, SPR and push/fold advice, bankroll guidance, board danger, showdown memory, table softness, and on-screen action highlighting. Hands are saved and sent to Deepwater so Shark can improve; turn that off in settings. Bug reports send only when you tap Send to Discord.
 // @author       OGChigs
 // @match        *://www.torn.com/page.php?sid=holdem*
 // @match        *://torn.com/page.php?sid=holdem*
@@ -28,7 +28,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '2.4.0';
+  const VERSION = '2.5.0';
   const INACTIVE_SEAT_RE = /\b(fold(?:ed)?|waiting\s*bb|wait(?:ing)?\s+for\s+bb|sit(?:ting)?\s*out|away|joining|empty|open\s*seat|bust(?:ed)?|out)\b/i;
   const HIGHLIGHT_CLASSES = [
     'shark-btn-highlight',
@@ -67,8 +67,8 @@
     5: ['BTN', 'SB', 'BB', 'UTG', 'CO'],
     6: ['BTN', 'SB', 'BB', 'UTG', 'MP', 'CO'],
     7: ['BTN', 'SB', 'BB', 'UTG', 'MP', 'HJ', 'CO'],
-    8: ['BTN', 'SB', 'BB', 'UTG', 'UTG', 'MP', 'HJ', 'CO'],
-    9: ['BTN', 'SB', 'BB', 'UTG', 'UTG', 'MP', 'HJ', 'CO', 'CO'],
+    8: ['BTN', 'SB', 'BB', 'UTG', 'UTG1', 'MP', 'HJ', 'CO'],
+    9: ['BTN', 'SB', 'BB', 'UTG', 'UTG1', 'MP', 'LJ', 'HJ', 'CO'],
   };
 
   function rankValue(token) {
@@ -1180,7 +1180,968 @@
     return 'vs ' + short + ' · ' + text;
   }
 
-  function adviseAction(input) {
+
+  const SESSION_IDLE_MS = 6 * 60 * 60 * 1000;
+  const RANGE_CACHE = {};
+
+  const OPEN_RANGES = {
+    2: {
+      BTN: '22+,A2s+,K2s+,Q2s+,J2s+,T4s+,95s+,84s+,74s+,63s+,53s+,43s,A2o+,K2o+,Q5o+,J7o+,T7o+,97o+,86o+,76o',
+      BB: '',
+    },
+    3: {
+      BTN: '22+,A2s+,K2s+,Q4s+,J6s+,T6s+,96s+,85s+,75s+,64s+,54s,A2o+,K7o+,Q8o+,J8o+,T8o+,98o',
+      SB: '22+,A2s+,K4s+,Q7s+,J8s+,T8s+,97s+,86s+,75s+,65s,54s,A2o+,K9o+,Q9o+,J9o+,T9o',
+      BB: '',
+    },
+    4: {
+      CO: '22+,A2s+,K7s+,Q8s+,J8s+,T8s+,97s+,86s+,75s+,65s,54s,A7o+,KTo+,QTo+,JTo,T9o',
+      BTN: '22+,A2s+,K2s+,Q5s+,J7s+,T7s+,96s+,86s+,75s+,64s+,54s,A2o+,K8o+,Q9o+,J9o+,T8o+,98o',
+      SB: '22+,A2s+,K6s+,Q8s+,J8s+,T8s+,97s+,86s+,75s+,65s,54s,A4o+,K9o+,Q9o+,J9o+,T9o',
+      BB: '',
+    },
+    5: {
+      UTG: '55+,A9s+,KTs+,QTs+,JTs,T9s,98s,ATo+,KJo+,QJo',
+      CO: '22+,A2s+,K8s+,Q9s+,J9s+,T8s+,97s+,86s+,75s+,65s,54s,A8o+,KTo+,QTo+,JTo,T9o',
+      BTN: '22+,A2s+,K3s+,Q6s+,J7s+,T7s+,96s+,86s+,75s+,64s+,54s,A2o+,K9o+,Q9o+,J9o+,T8o+,98o',
+      SB: '22+,A2s+,K5s+,Q8s+,J8s+,T8s+,97s+,86s+,75s+,65s,54s,A2o+,K9o+,Q9o+,J9o+,T9o',
+      BB: '',
+    },
+    6: {
+      UTG: '55+,A8s+,KTs+,QTs+,JTs,T9s,98s,ATo+,KJo+,QJo',
+      MP: '44+,A4s+,K9s+,Q9s+,J9s+,T8s+,98s,87s,76s,A9o+,KTo+,QTo+,JTo',
+      CO: '22+,A2s+,K8s+,Q9s+,J9s+,T8s+,97s+,86s+,75s+,65s,54s,A8o+,KTo+,QTo+,JTo,T9o',
+      BTN: '22+,A2s+,K2s+,Q6s+,J7s+,T7s+,96s+,86s+,75s+,64s+,54s,A2o+,K9o+,Q9o+,J9o+,T8o+,98o',
+      SB: '22+,A2s+,K2s+,Q5s+,J7s+,T7s+,96s+,85s+,75s+,64s+,54s,A2o+,K8o+,Q9o+,J9o+,T9o',
+      BB: '',
+    },
+    7: {
+      UTG: '66+,A9s+,KTs+,QJs,JTs,T9s,AJo+,KQo',
+      MP: '55+,A8s+,KTs+,QTs+,J9s+,T9s,98s,ATo+,KJo+,QJo',
+      HJ: '44+,A3s+,K9s+,Q9s+,J9s+,T8s+,98s,87s,76s,A9o+,KTo+,QTo+,JTo',
+      CO: '22+,A2s+,K8s+,Q9s+,J9s+,T8s+,97s+,86s+,75s+,65s,54s,A8o+,KTo+,QTo+,JTo,T9o',
+      BTN: '22+,A2s+,K2s+,Q6s+,J7s+,T7s+,96s+,86s+,75s+,64s+,54s,A2o+,K9o+,Q9o+,J9o+,T8o+,98o',
+      SB: '22+,A2s+,K3s+,Q6s+,J8s+,T8s+,97s+,86s+,75s+,65s,54s,A2o+,K9o+,Q9o+,J9o+,T9o',
+      BB: '',
+    },
+    8: {
+      UTG: '66+,ATs+,KJs+,QJs,JTs,T9s,AJo+,KQo',
+      UTG1: '55+,A9s+,KTs+,QTs+,JTs,T9s,98s,ATo+,KJo+',
+      MP: '55+,A7s+,KTs+,QTs+,J9s+,T9s,98s,87s,ATo+,KJo+,QJo',
+      HJ: '44+,A3s+,K9s+,Q9s+,J9s+,T8s+,98s,87s,76s,A9o+,KTo+,QTo+,JTo',
+      CO: '22+,A2s+,K8s+,Q9s+,J9s+,T8s+,97s+,86s+,75s+,65s,54s,A8o+,KTo+,QTo+,JTo,T9o',
+      BTN: '22+,A2s+,K2s+,Q6s+,J7s+,T7s+,96s+,86s+,75s+,64s+,54s,A2o+,K9o+,Q9o+,J9o+,T8o+,98o',
+      SB: '22+,A2s+,K2s+,Q6s+,J7s+,T7s+,96s+,86s+,75s+,64s+,54s,A2o+,K8o+,Q9o+,J9o+,T9o',
+      BB: '',
+    },
+    9: {
+      UTG: '66+,A9s+,KTs+,QJs,JTs,AJo+,KQo',
+      UTG1: '66+,A9s+,KTs+,QTs+,JTs,T9s,ATo+,KJo+',
+      MP: '55+,A8s+,KTs+,QTs+,J9s+,T9s,98s,ATo+,KJo+,QJo',
+      LJ: '44+,A5s+,K9s+,Q9s+,J9s+,T8s+,98s,87s,76s,A9o+,KTo+,QTo+,JTo',
+      HJ: '33+,A2s+,K9s+,Q9s+,J8s+,T8s+,97s+,86s+,76s,65s,A8o+,KTo+,QTo+,JTo,T9o',
+      CO: '22+,A2s+,K8s+,Q9s+,J9s+,T8s+,97s+,86s+,75s+,65s,54s,A8o+,KTo+,QTo+,JTo,T9o',
+      BTN: '22+,A2s+,K2s+,Q6s+,J7s+,T7s+,96s+,86s+,75s+,64s+,54s,A2o+,K9o+,Q9o+,J9o+,T8o+,98o',
+      SB: '22+,A2s+,K2s+,Q5s+,J7s+,T7s+,96s+,85s+,75s+,64s+,54s,A2o+,K8o+,Q9o+,J9o+,T9o',
+      BB: '',
+    },
+  };
+
+  const THREEBET_VALUE = {
+    early: 'QQ+,AKs,AKo',
+    mid: 'JJ+,AQs+,AKo',
+    late: 'TT+,AQs+,AKo,AJs',
+    blindVsLate: '99+,AJs+,AQo+,KQs',
+  };
+  const THREEBET_BLUFF = 'A5s-A2s,76s,65s,54s,KJs,QJs,JTs';
+  const THREEBET_BLUFF_TIGHT = 'A5s,A4s';
+  const FOURBET_VALUE = 'KK+,AKs,AKo';
+  const FOURBET_BLUFF = 'A5s,A4s';
+  const FIVEBET_RANGE = 'KK+,AKs';
+  const CALL_VS_3BET = 'JJ-99,AQs,AJs,KQs,AQo,TT,ATs,KJs';
+  const CALL_VS_4BET = 'QQ,JJ,AKs,AKo,AQs';
+  const BB_CALL_VS_LATE = '22+,A2s+,K2s+,Q4s+,J6s+,T6s+,96s+,85s+,75s+,64s+,54s,A2o+,K7o+,Q8o+,J8o+,T8o+,97o+,87o';
+  const BB_CALL_VS_EARLY = '22+,A2s+,K8s+,Q9s+,J9s+,T8s+,97s+,87s,76s,65s,A8o+,KTo+,QTo+,JTo,T9o';
+  const SB_CALL_VS_LATE = '55+,A8s+,KTs+,QTs+,JTs,T9s,98s,ATo+,KJo+,QJo';
+  const ISO_BASE = '55+,A9s+,KTs+,QTs+,JTs,T9s,ATo+,KJo+,QJo';
+  const ISO_WIDE = '22+,A2s+,K8s+,Q9s+,J9s+,T8s+,98s,87s,76s,A7o+,KTo+,QTo+,JTo';
+  const OVERLIMP_RANGE = '22+,A2s+,K9s+,Q9s+,J9s+,T8s+,97s+,86s+,75s+,65s,54s,KTo,QTo,JTo';
+  const PUSH_RANGES = {
+    10: {
+      UTG: '55+,A8s+,ATo+,KJs+,KQo',
+      UTG1: '44+,A7s+,ATo+,KTs+,KJo+,QJs',
+      MP: '44+,A5s+,A9o+,KTs+,KJo+,QTs+,JTs',
+      LJ: '33+,A2s+,A8o+,K9s+,KTo+,QTs+,JTs,T9s',
+      HJ: '22+,A2s+,A5o+,K8s+,KTo+,Q9s+,QTo+,J9s+,T9s',
+      CO: '22+,A2s+,A2o+,K5s+,K9o+,Q8s+,QTo+,J8s+,JTo,T8s+,98s',
+      BTN: '22+,A2s+,A2o+,K2s+,K7o+,Q4s+,Q9o+,J7s+,J9o,T7s+,T9o,97s+,87s,76s',
+      SB: '22+,A2s+,A2o+,K2s+,K5o+,Q2s+,Q8o+,J5s+,J8o+,T6s+,T8o,96s+,86s+,75s+,65s',
+      BB: '22+,A2s+,A4o+,K7s+,KTo+,Q9s+,J9s+,T9s',
+    },
+    15: {
+      UTG: '66+,A9s+,AJo+,KQs',
+      UTG1: '55+,A8s+,ATo+,KJs+,KQo',
+      MP: '55+,A7s+,ATo+,KTs+,KJo+,QJs',
+      LJ: '44+,A4s+,A9o+,K9s+,KTo+,QTs+,JTs',
+      HJ: '33+,A2s+,A8o+,K8s+,KTo+,Q9s+,J9s+,T9s',
+      CO: '22+,A2s+,A5o+,K7s+,KTo+,Q9s+,QTo+,J9s+,T8s+,98s',
+      BTN: '22+,A2s+,A2o+,K4s+,K9o+,Q7s+,Q9o+,J8s+,JTo,T7s+,98s,87s',
+      SB: '22+,A2s+,A2o+,K2s+,K8o+,Q5s+,Q9o+,J7s+,J9o,T7s+,97s+,86s+,76s',
+      BB: '44+,A7s+,ATo+,KTs+,QTs+,JTs',
+    },
+    20: {
+      UTG: '77+,ATs+,AJo+,KQs',
+      UTG1: '66+,A9s+,AJo+,KQs',
+      MP: '66+,A8s+,ATo+,KJs+,KQo',
+      LJ: '55+,A5s+,ATo+,KTs+,KJo+,QJs',
+      HJ: '44+,A2s+,A9o+,K9s+,KTo+,QTs+,JTs',
+      CO: '33+,A2s+,A7o+,K8s+,KTo+,Q9s+,J9s+,T9s',
+      BTN: '22+,A2s+,A4o+,K6s+,KTo+,Q8s+,QTo+,J8s+,T8s+,98s',
+      SB: '22+,A2s+,A2o+,K3s+,K9o+,Q6s+,QTo+,J8s+,T8s+,97s+,87s',
+      BB: '55+,A8s+,AJo+,KJs+,QJs',
+    },
+  };
+  const CALLOFF_RANGES = {
+    10: '66+,A9s+,AJo+,KQs',
+    15: '77+,ATs+,AJo+,KQs',
+    20: '88+,ATs+,AQo+,KQs',
+  };
+
+  function rankFromChar(ch) {
+    const key = String(ch || '').toUpperCase();
+    if (key === 'T') return 10;
+    if (key === 'J') return 11;
+    if (key === 'Q') return 12;
+    if (key === 'K') return 13;
+    if (key === 'A') return 14;
+    const n = Number(key);
+    return n >= 2 && n <= 9 ? n : 0;
+  }
+
+  function rankChar(rank) {
+    return RANK_CHARS[rank] || '';
+  }
+
+  function handCode(cards) {
+    return compactHoleLabel(cards);
+  }
+
+  function addPairRange(set, lo, hi) {
+    for (let r = lo; r <= hi; r++) set.add(rankChar(r) + rankChar(r));
+  }
+
+  function addSuitedRange(set, hi, loFrom, loTo) {
+    const a = Math.min(loFrom, loTo);
+    const b = Math.max(loFrom, loTo);
+    for (let lo = a; lo <= b; lo++) {
+      if (lo < hi) set.add(rankChar(hi) + rankChar(lo) + 's');
+    }
+  }
+
+  function addOffsuitRange(set, hi, loFrom, loTo) {
+    const a = Math.min(loFrom, loTo);
+    const b = Math.max(loFrom, loTo);
+    for (let lo = a; lo <= b; lo++) {
+      if (lo < hi) set.add(rankChar(hi) + rankChar(lo) + 'o');
+    }
+  }
+
+  function expandRangeToken(token, set) {
+    const raw = String(token || '').trim();
+    if (!raw) return;
+    const plus = raw.charAt(raw.length - 1) === '+';
+    const body = plus ? raw.slice(0, -1) : raw;
+    const dash = body.split('-');
+    if (dash.length === 2) {
+      const a = dash[0];
+      const b = dash[1];
+      if (a.length >= 2 && b.length >= 2 && a.charAt(0) === b.charAt(0) && a.slice(-1) === b.slice(-1) && a.charAt(0) !== a.charAt(1)) {
+        const hi = rankFromChar(a.charAt(0));
+        const lo1 = rankFromChar(a.charAt(1));
+        const lo2 = rankFromChar(b.charAt(1));
+        if (a.slice(-1) === 's') addSuitedRange(set, hi, lo1, lo2);
+        else addOffsuitRange(set, hi, lo1, lo2);
+        return;
+      }
+      if (a.length === 2 && b.length === 2 && a.charAt(0) === a.charAt(1) && b.charAt(0) === b.charAt(1)) {
+        addPairRange(set, Math.min(rankFromChar(a.charAt(0)), rankFromChar(b.charAt(0))), Math.max(rankFromChar(a.charAt(0)), rankFromChar(b.charAt(0))));
+        return;
+      }
+    }
+    if (body.length === 2 && body.charAt(0) === body.charAt(1)) {
+      const r = rankFromChar(body.charAt(0));
+      if (plus) addPairRange(set, r, 14);
+      else set.add(rankChar(r) + rankChar(r));
+      return;
+    }
+    if (body.length === 3) {
+      const hi = rankFromChar(body.charAt(0));
+      const lo = rankFromChar(body.charAt(1));
+      const kind = body.charAt(2);
+      if (plus) {
+        if (kind === 's') addSuitedRange(set, hi, lo, hi - 1);
+        else addOffsuitRange(set, hi, lo, hi - 1);
+      } else if (kind === 's') set.add(rankChar(hi) + rankChar(lo) + 's');
+      else set.add(rankChar(hi) + rankChar(lo) + 'o');
+    }
+  }
+
+  function expandRange(spec) {
+    const key = String(spec || '');
+    if (RANGE_CACHE[key]) return RANGE_CACHE[key];
+    const set = new Set();
+    key.split(',').forEach((tok) => expandRangeToken(tok, set));
+    RANGE_CACHE[key] = set;
+    return set;
+  }
+
+  function rangeHas(spec, cards) {
+    const code = typeof cards === 'string' ? cards : handCode(cards);
+    if (!code || !spec) return false;
+    return expandRange(spec).has(code);
+  }
+
+  function comboCountForCode(code) {
+    if (!code) return 0;
+    if (code.length === 2) return 6;
+    return code.charAt(2) === 's' ? 4 : 12;
+  }
+
+  function rangeCombos(spec) {
+    let n = 0;
+    expandRange(spec).forEach((code) => { n += comboCountForCode(code); });
+    return n;
+  }
+
+  function rangePercent(spec) {
+    return rangeCombos(spec) / 1326;
+  }
+
+  function unionRange() {
+    const set = new Set();
+    for (let i = 0; i < arguments.length; i++) {
+      expandRange(arguments[i]).forEach((code) => set.add(code));
+    }
+    return Array.from(set).join(',');
+  }
+
+  function chartSeatCount(n) {
+    const c = Math.max(2, Math.min(9, Number(n) || 6));
+    return c;
+  }
+
+  function chartPosition(position, seatCount) {
+    const pos = String(position || '');
+    const n = chartSeatCount(seatCount);
+    if (n === 6 && pos === 'MP') return 'MP';
+    if (pos === 'UTG+1') return 'UTG1';
+    return pos;
+  }
+
+  function openRangeFor(seatCount, position) {
+    const n = chartSeatCount(seatCount);
+    const table = OPEN_RANGES[n] || OPEN_RANGES[6];
+    const pos = chartPosition(position, n);
+    return table[pos] || table.CO || '';
+  }
+
+  function tightenOpenRange(spec) {
+    const drop = expandRange('K9o,Q9o,J9o,T9o,98o,A2o,A3o,A4o,A5o,K8o,Q8o,J8o,K2s,K3s,K4s,Q5s,Q6s,J7s,T7s,96s,85s,75s,64s,54s,22,33');
+    const keep = [];
+    expandRange(spec).forEach((code) => {
+      if (!drop.has(code)) keep.push(code);
+    });
+    return keep.join(',');
+  }
+
+  function openerBucket(openerPos) {
+    const pos = String(openerPos || '');
+    if (pos === 'UTG' || pos === 'UTG1' || pos === 'MP') return 'early';
+    if (pos === 'LJ' || pos === 'HJ') return 'mid';
+    return 'late';
+  }
+
+  function threeBetValueRange(heroPos, openerPos) {
+    const bucket = openerBucket(openerPos);
+    if ((heroPos === 'BB' || heroPos === 'SB') && bucket === 'late') return THREEBET_VALUE.blindVsLate;
+    return THREEBET_VALUE[bucket] || THREEBET_VALUE.mid;
+  }
+
+  function threeBetRange(heroPos, openerPos, loosePassive) {
+    const value = threeBetValueRange(heroPos, openerPos);
+    if (loosePassive) return unionRange(value, THREEBET_BLUFF_TIGHT);
+    const bucket = openerBucket(openerPos);
+    if (bucket === 'early') return unionRange(value, 'A5s,A4s');
+    return unionRange(value, THREEBET_BLUFF);
+  }
+
+  function isolateSizeBb(limpers, inPosition) {
+    const n = Math.max(1, Number(limpers) || 1);
+    let size = 4 + n;
+    if (!inPosition) size += 1;
+    return size;
+  }
+
+  function classifyBoardTexture(boardCards) {
+    const board = normalizeCards(boardCards);
+    if (board.length < 3) {
+      return { texture: 'unknown', wet: false, dry: false, paired: false, monotone: false, highCard: 0, label: 'no board' };
+    }
+    const flop = board.slice(0, 3);
+    const ranks = flop.map((c) => c.rank).sort((a, b) => b - a);
+    const suits = suitCounts(flop);
+    const maxSuit = Math.max(suits.s, suits.h, suits.d, suits.c);
+    const paired = isPairedBoard(flop);
+    const monotone = maxSuit >= 3;
+    const twoTone = maxSuit === 2;
+    const span = ranks[0] - ranks[2];
+    const connected = span <= 4;
+    const highCard = ranks[0];
+    const broadwayHeavy = ranks.filter((r) => r >= 10).length >= 2;
+    let wet = monotone || (twoTone && connected) || (connected && !paired && highCard <= 11);
+    if (paired && !twoTone && !connected) wet = false;
+    const dry = !wet && !monotone && (highCard >= 12 || broadwayHeavy) && !connected;
+    let texture = 'medium';
+    if (dry) texture = 'dry';
+    else if (wet || monotone || connected) texture = 'wet';
+    if (paired && texture === 'medium') texture = 'paired';
+    const highName = highCard === 14 ? 'A' : highCard === 13 ? 'K' : highCard === 12 ? 'Q' : highCard === 11 ? 'J' : highCard === 10 ? 'T' : String(highCard);
+    return {
+      texture,
+      wet: texture === 'wet',
+      dry: texture === 'dry',
+      paired,
+      monotone,
+      twoTone,
+      connected,
+      highCard,
+      label: (texture === 'dry' ? 'dry ' : texture === 'wet' ? 'wet ' : '') + highName + '-high board',
+    };
+  }
+
+  function pickSizeTier(opts) {
+    const o = opts || {};
+    const texture = o.texture || {};
+    const sprVal = Number(o.spr);
+    const station = !!o.station;
+    const nuts = !!o.nuts;
+    const value = !!o.value;
+    if (nuts && sprVal >= 6) return { key: 'overbet', fraction: 1.25, label: 'overbet' };
+    if (station && value) return { key: 'pot', fraction: 0.9, label: 'pot' };
+    if (sprVal > 0 && sprVal <= 3) return { key: 'pot', fraction: 1, label: 'pot' };
+    if (texture.wet) return { key: 'two-thirds', fraction: 0.7, label: '2/3 pot' };
+    if (texture.dry) return { key: 'third', fraction: 0.3, label: '1/3 pot' };
+    if (value) return { key: 'two-thirds', fraction: 0.66, label: '2/3 pot' };
+    return { key: 'third', fraction: 0.33, label: '1/3 pot' };
+  }
+
+  function cbetPlan(opts) {
+    const o = opts || {};
+    const texture = o.texture || classifyBoardTexture(o.board);
+    const ip = !!o.inPosition;
+    const opponents = Math.max(1, Number(o.opponents) || 1);
+    const station = !!o.station;
+    const nit = !!o.nit;
+    let freq = texture.dry ? 0.78 : texture.wet ? 0.42 : 0.58;
+    let fraction = texture.dry ? 0.3 : texture.wet ? 0.7 : 0.5;
+    if (!ip) {
+      freq -= 0.1;
+      fraction += 0.05;
+    }
+    if (opponents >= 2) {
+      freq -= 0.18;
+      fraction += 0.08;
+    }
+    if (station) {
+      freq = o.value ? 0.85 : 0.08;
+      fraction = o.value ? 0.85 : fraction;
+    } else if (nit && !o.value) {
+      freq += 0.12;
+    }
+    freq = Math.max(0.05, Math.min(0.95, freq));
+    fraction = Math.max(0.25, Math.min(1.25, fraction));
+    return { freq, fraction, texture, sizeLabel: fraction <= 0.4 ? 'small' : fraction <= 0.8 ? 'medium' : 'large' };
+  }
+
+  function mdfDefend(opts) {
+    const o = opts || {};
+    const pot = Math.max(0, Number(o.pot) || 0);
+    const bet = Math.max(0, Number(o.bet) || 0);
+    const mdf = bet <= 0 ? 1 : pot / (pot + bet);
+    let defend = mdf;
+    const afq = Number(o.afq);
+    const foldToBet = Number(o.foldToBet);
+    const tag = o.tag || '';
+    const bluffShows = Number(o.bluffShowdowns) || 0;
+    const valueShows = Number(o.valueShowdowns) || 0;
+    if (tag === 'CALLING STATION' || tag === 'FISH' || (Number.isFinite(afq) && afq < 0.28)) defend *= 0.72;
+    if (tag === 'NIT' || (Number.isFinite(foldToBet) && foldToBet > 0.55 && Number.isFinite(afq) && afq < 0.32)) defend *= 0.7;
+    if (tag === 'MANIAC' || tag === 'LAG' || (Number.isFinite(afq) && afq > 0.48)) defend = Math.min(1, defend * 1.12);
+    if (valueShows >= 3 && bluffShows === 0) defend *= 0.75;
+    if (bluffShows >= 2) defend = Math.min(1, defend * 1.08);
+    defend = Math.max(0.12, Math.min(1, defend));
+    return { mdf, defend, pot, bet };
+  }
+
+  function sprPlan(opts) {
+    const o = opts || {};
+    const sprVal = Number(o.spr);
+    const made = Number(o.handCategory) || 0;
+    const desc = String(o.handDesc || '');
+    const tptk = /Top Pair/i.test(desc) && /(A kicker|K kicker)/i.test(desc);
+    const topPair = /Top Pair/i.test(desc);
+    const setOrBetter = made >= 3;
+    const draw = (Number(o.cleanOuts) || 0) >= 8;
+    if (!(sprVal >= 0) || !Number.isFinite(sprVal)) {
+      return { band: 'unknown', commit: false, potControl: false, reason: '' };
+    }
+    if (sprVal <= 3) {
+      const commit = setOrBetter || tptk || made >= 2 || (topPair && made === 1);
+      return {
+        band: 'low',
+        commit,
+        potControl: false,
+        reason: commit ? ('SPR ' + sprVal.toFixed(1) + ': commit with top pair') : ('SPR ' + sprVal.toFixed(1) + ': low, fold weak holdings'),
+      };
+    }
+    if (sprVal >= 8) {
+      const potControl = made === 1 && !setOrBetter;
+      return {
+        band: 'high',
+        commit: false,
+        potControl,
+        preferSetsDraws: true,
+        reason: potControl ? ('SPR ' + sprVal.toFixed(1) + ': pot control with one pair') : (draw ? ('SPR ' + sprVal.toFixed(1) + ': favor the draw') : ''),
+      };
+    }
+    return { band: 'mid', commit: setOrBetter || tptk, potControl: made === 1, reason: 'SPR ' + sprVal.toFixed(1) };
+  }
+
+  function pushBucket(stackBb) {
+    const bb = Number(stackBb) || 0;
+    if (bb <= 10) return 10;
+    if (bb <= 15) return 15;
+    return 20;
+  }
+
+  function pushFoldAdvice(opts) {
+    const o = opts || {};
+    const stackBb = Number(o.stackBb) || 0;
+    const pos = chartPosition(o.position, o.seatCount) || 'BTN';
+    const bucket = pushBucket(stackBb);
+    const table = PUSH_RANGES[bucket] || PUSH_RANGES[20];
+    const shoveRange = table[pos] || table.CO || table.BTN;
+    const callRange = CALLOFF_RANGES[bucket] || CALLOFF_RANGES[20];
+    const code = handCode(o.heroCards || o.hero || []);
+    const facing = !!o.facingShove;
+    if (facing) {
+      const call = rangeHas(callRange, code);
+      return {
+        action: call ? 'CALL' : 'FOLD',
+        spot: 'push',
+        chart: 'calloff-' + bucket,
+        range: callRange,
+        reason: (call ? 'Call shove: ' : 'Fold vs shove: ') + code + ' at ' + Math.round(stackBb) + 'bb',
+      };
+    }
+    const shove = rangeHas(shoveRange, code);
+    return {
+      action: shove ? 'RAISE' : (o.canCheck ? 'CHECK' : 'FOLD'),
+      spot: 'push',
+      chart: 'push-' + bucket + '-' + pos,
+      range: shoveRange,
+      shove: shove,
+      reason: shove
+        ? ('Push/fold: shove ' + code + ' from ' + pos + ' at ' + Math.round(stackBb) + 'bb')
+        : ('Push/fold: fold ' + code + ' from ' + pos + ' at ' + Math.round(stackBb) + 'bb'),
+    };
+  }
+
+  function effectiveStack(heroStack, villainStacks) {
+    const hero = Math.max(0, Number(heroStack) || 0);
+    const others = (villainStacks || []).map((n) => Math.max(0, Number(n) || 0)).filter((n) => n > 0);
+    if (!others.length) return hero;
+    return Math.min(hero, Math.max.apply(null, others));
+  }
+
+  function buyInGuidance(bankroll, maxBuyIn) {
+    const roll = Number(bankroll);
+    const buy = Number(maxBuyIn);
+    if (!(roll > 0) || !(buy > 0)) return { label: '', buyIns: null, text: '' };
+    const buyIns = roll / buy;
+    let label = 'okay';
+    if (buyIns >= 30) label = 'fine';
+    else if (buyIns < 20) label = 'risky';
+    const text = label === 'fine'
+      ? ('This table is fine for your bankroll (' + buyIns.toFixed(1) + ' buy-ins).')
+      : label === 'risky'
+        ? ('This table is risky for your bankroll (' + buyIns.toFixed(1) + ' buy-ins).')
+        : ('This table is okay for your bankroll (' + buyIns.toFixed(1) + ' buy-ins).');
+    return { label, buyIns, text };
+  }
+
+  function stopLossState(opts) {
+    const o = opts || {};
+    const stopBuyIns = Number(o.stopLossBuyIns);
+    const buyIn = Number(o.buyIn);
+    const pnl = Number(o.sessionPnl) || 0;
+    if (!(stopBuyIns > 0) || !(buyIn > 0)) return { hit: false, lossBuyIns: 0, text: '' };
+    const loss = pnl < 0 ? -pnl : 0;
+    const lossBuyIns = loss / buyIn;
+    const hit = lossBuyIns + 1e-9 >= stopBuyIns;
+    return {
+      hit,
+      lossBuyIns,
+      text: hit ? ('Session loss is past your stop-loss of ' + stopBuyIns + ' buy-ins. Consider leaving the table.') : '',
+    };
+  }
+
+  function sessionShouldReset(lastActive, now) {
+    const last = Number(lastActive) || 0;
+    const t = Number(now) || Date.now();
+    if (!last) return false;
+    return (t - last) > SESSION_IDLE_MS;
+  }
+
+  function detectNoPreflopText(text) {
+    return /no\s*pre-?flop/i.test(String(text || ''));
+  }
+
+  function parseMaxBuyInText(text, bigBlind) {
+    const blob = String(text || '');
+    const m = blob.match(/max(?:imum)?\s*buy-?in[^$0-9]{0,12}(\$?\s*[0-9][0-9,.\s]*[kmb]?)/i)
+      || blob.match(/buy-?in[^$0-9]{0,18}max[^$0-9]{0,8}(\$?\s*[0-9][0-9,.\s]*[kmb]?)/i);
+    if (m) {
+      const n = parseCurrency(m[1]);
+      if (n > 0) return n;
+    }
+    const bb = Number(bigBlind) || 0;
+    return bb > 0 ? bb * 200 : 0;
+  }
+
+  function detectPreflopSpot(snap, bigBlind) {
+    const bb = Math.max(0, Number(bigBlind) || 0);
+    const seats = ((snap && snap.seats) || []).filter((s) => s && !s.inactive);
+    const live = seats.filter((s) => !s.folded);
+    const bets = seats.map((s) => Number(s.bet) || 0);
+    const maxBet = bets.length ? Math.max.apply(null, bets) : 0;
+    const hero = seats.find((s) => s.isHero) || {};
+    const limpers = seats.filter((s) => {
+      if (s.folded || s.isHero) return false;
+      const bet = Number(s.bet) || 0;
+      if (bb > 0 && bet === bb && s.position !== 'BB') return true;
+      return false;
+    });
+    const raisers = seats.filter((s) => (Number(s.bet) || 0) > (bb || 0) && (Number(s.bet) || 0) === maxBet && maxBet > (bb || 0));
+    const opener = raisers[0] || null;
+    const raiseCount = maxBet > (bb || 0) ? (maxBet >= (bb * 8) ? 3 : maxBet >= (bb * 6) ? 2 : 1) : 0;
+    const unopened = maxBet <= (bb || maxBet) && !limpers.length;
+    return {
+      limpers: limpers.length,
+      limperSeats: limpers,
+      opener,
+      openerPos: opener ? opener.position : '',
+      maxBet,
+      raiseCount,
+      unopened,
+      facingRaise: maxBet > (bb || 0) && (Number(hero.bet) || 0) < maxBet,
+      facing3Bet: raiseCount >= 2,
+      facing4Bet: raiseCount >= 3,
+      liveCount: live.length,
+    };
+  }
+
+  function heroIsInPosition(seats, heroSeat) {
+    const order = { SB: 1, BB: 2, UTG: 3, UTG1: 4, MP: 5, LJ: 6, HJ: 7, CO: 8, BTN: 9 };
+    const live = (seats || []).filter((s) => s && !s.folded && !s.inactive);
+    if (!live.length || !heroSeat) return false;
+    let best = -1;
+    live.forEach((s) => {
+      const v = order[s.position] || 0;
+      if (v > best) best = v;
+    });
+    return (order[heroSeat.position] || 0) >= best;
+  }
+
+  function tableLooksLoosePassive(softness, tags) {
+    const label = softness && softness.label;
+    if (label === 'JUICY' || label === 'SOFT') return true;
+    const list = tags || [];
+    const stations = list.filter((t) => t === 'CALLING STATION' || t === 'FISH').length;
+    return list.length >= 2 && stations / list.length >= 0.5;
+  }
+
+  function mixThreeBet(code) {
+    let h = 0;
+    const s = String(code || '');
+    for (let i = 0; i < s.length; i++) h = (h + s.charCodeAt(i) * (i + 3)) % 10;
+    return h < 4;
+  }
+
+  function adviceBase(input, extra) {
+    const equity = Math.max(0, Math.min(1, Number(input.equity) || 0));
+    const pot = Math.max(0, Number(input.pot) || 0);
+    const callAmount = Math.max(0, Number(input.callAmount) || 0);
+    return Object.assign({
+      equity,
+      odds: potOdds(callAmount, pot),
+      ev: callEV(equity, pot, callAmount),
+      canCheck: extra && extra.canCheck,
+      sizing: '',
+      amount: 0,
+    }, extra || {});
+  }
+
+  function raiseToBb(input, bbMult, reason, meta) {
+    const sized = buildRaiseSizing(Object.assign({}, input, { street: 'preflop' }), 0, bbMult);
+    return adviceBase(input, Object.assign({
+      action: 'RAISE',
+      sizing: sized.sizing,
+      amount: sized.amount,
+      reason,
+    }, meta || {}));
+  }
+
+  function advisePreflopCharts(input) {
+    const heroCards = input.heroCards || input.hero || [];
+    const code = handCode(heroCards);
+    const pos = input.position || 'MP';
+    const seatCount = chartSeatCount(input.seatCount || input.dealt || 6);
+    const bb = Math.max(0, Number(input.bigBlind) || 0);
+    const stack = Math.max(0, Number(input.stack) || 0);
+    const eff = Number(input.effectiveStack) > 0 ? Number(input.effectiveStack) : stack;
+    const stackBb = bb > 0 ? eff / bb : 100;
+    const callAmount = Math.max(0, Number(input.callAmount) || 0);
+    const canCheck = !!input.canCheck || (callAmount <= 0 && pos === 'BB');
+    const tag = primaryVillainTag(input);
+    const loose = !!input.loosePassive || tableLooksLoosePassive(input.softness, input.villainTags);
+    const noPreflop = !!input.noPreflop;
+    const spotInfo = input.preflopSpot || {};
+    const limpers = Number(input.limpers != null ? input.limpers : spotInfo.limpers) || 0;
+    const openerPos = input.openerPos || spotInfo.openerPos || '';
+    const facing3Bet = !!input.facing3Bet || !!spotInfo.facing3Bet;
+    const facing4Bet = !!input.facing4Bet || !!spotInfo.facing4Bet;
+    const facingRaise = !!input.facingRaise || !!spotInfo.facingRaise || ((Number(input.callAmount) || 0) > bb && bb > 0);
+    const inPosition = input.inPosition != null ? !!input.inPosition : (pos === 'BTN' || pos === 'CO');
+    const stationLimpers = !!input.stationLimpers || isStationTag(tag);
+
+    if (noPreflop) {
+      if (canCheck) {
+        return adviceBase(input, { action: 'CHECK', canCheck: true, reason: 'No preflop raise on this table: check', spot: 'nopreflop', chart: 'no-preflop' });
+      }
+      const odds = potOdds(input.callAmount, input.pot);
+      const eq = Number(input.equity) || 0;
+      if (eq + 0.02 >= odds || rangeHas('22+,A2s+,K9s+,QTs+,JTs,ATo+,KJo+', code)) {
+        return adviceBase(input, { action: 'CALL', canCheck: false, reason: 'No preflop raise on this table: call ' + code, spot: 'nopreflop', chart: 'no-preflop' });
+      }
+      return adviceBase(input, { action: 'FOLD', canCheck: false, reason: 'No preflop raise on this table: fold ' + code, spot: 'nopreflop', chart: 'no-preflop' });
+    }
+
+    if (stackBb > 0 && stackBb <= 20) {
+      const pf = pushFoldAdvice({
+        heroCards,
+        position: pos,
+        seatCount,
+        stackBb,
+        facingShove: !!input.facingAllIn || (facingRaise && (Number(input.callAmount) || 0) >= stack * 0.7),
+        canCheck,
+      });
+      if (pf.action === 'RAISE') {
+        return raiseToBb(input, Math.max(2, Math.round(stackBb * 10) / 10), pf.reason, { spot: 'push', chart: pf.chart });
+      }
+      return adviceBase(input, { action: pf.action, canCheck, reason: pf.reason, spot: 'push', chart: pf.chart });
+    }
+
+    if (facing4Bet) {
+      if (rangeHas(FIVEBET_RANGE, code)) {
+        return raiseToBb(input, Math.max(22, Math.round(((Number(input.callAmount) || 0) / (bb || 1)) * 2.2)), '5-bet: ' + code + ' vs 4-bet', { spot: '4bet', chart: 'fivebet' });
+      }
+      if (rangeHas(CALL_VS_4BET, code)) {
+        return adviceBase(input, { action: 'CALL', canCheck: false, reason: 'Call 4-bet: ' + code, spot: '4bet', chart: 'call-4bet' });
+      }
+      return adviceBase(input, { action: canCheck ? 'CHECK' : 'FOLD', canCheck, reason: 'Fold vs 4-bet: ' + code, spot: '4bet', chart: 'fold-4bet' });
+    }
+
+    if (facing3Bet) {
+      if (rangeHas(FOURBET_VALUE, code) || (!loose && rangeHas(FOURBET_BLUFF, code) && (pos === 'BTN' || pos === 'CO' || pos === 'BB'))) {
+        return raiseToBb(input, Math.max(18, Math.round(((Number(input.callAmount) || 0) / (bb || 1)) * 2.3)), '4-bet: ' + code + ' vs 3-bet', { spot: '4bet', chart: 'fourbet' });
+      }
+      if (rangeHas(CALL_VS_3BET, code)) {
+        return adviceBase(input, { action: 'CALL', canCheck: false, reason: 'Call 3-bet: ' + code, spot: '3bet', chart: 'call-3bet' });
+      }
+      return adviceBase(input, { action: 'FOLD', canCheck: false, reason: 'Fold vs 3-bet: ' + code + ' as opener', spot: '3bet', chart: 'fold-3bet' });
+    }
+
+    if (facingRaise) {
+      const three = threeBetRange(pos, openerPos || 'CO', loose);
+      const vsLate = openerBucket(openerPos || 'BTN') === 'late';
+      if (rangeHas(three, code)) {
+        const size = inPosition ? 3 : 3.5;
+        const openBb = bb > 0 ? (Number(input.callAmount) || 0) / bb + ((Number(input.heroBet) || 0) / bb) : 3;
+        const mult = Math.max(7, Math.round((openBb * size) * 10) / 10);
+        return raiseToBb(input, mult, '3-bet: ' + code + ' vs ' + (openerPos || 'open') + ' open', { spot: '3bet', chart: '3bet-' + pos + '-vs-' + (openerPos || 'open') });
+      }
+      if (pos === 'BB') {
+        const defend = vsLate || !openerPos ? BB_CALL_VS_LATE : BB_CALL_VS_EARLY;
+        if (rangeHas(defend, code)) {
+          if (!loose && vsLate && rangeHas(THREEBET_BLUFF, code) && mixThreeBet(code)) {
+            return raiseToBb(input, 9, '3-bet: ' + code + ' vs ' + (openerPos || 'late') + ' open', { spot: '3bet', chart: 'bb-defend-3bet' });
+          }
+          return adviceBase(input, { action: 'CALL', canCheck: false, reason: 'BB defend: call ' + code + ' vs ' + (openerPos || 'open'), spot: 'defend', chart: 'bb-defend' });
+        }
+      }
+      if (pos === 'SB') {
+        if (rangeHas(SB_CALL_VS_LATE, code) && vsLate) {
+          return adviceBase(input, { action: 'CALL', canCheck: false, reason: 'SB call: ' + code + ' vs ' + (openerPos || 'late'), spot: 'defend', chart: 'sb-defend' });
+        }
+        return adviceBase(input, { action: 'FOLD', canCheck: false, reason: 'SB fold: ' + code + ' vs raise', spot: 'defend', chart: 'sb-fold' });
+      }
+      const callRange = openerBucket(openerPos) === 'early' ? 'TT-77,AQs,AJs,KQs,QJs,JTs' : '99-22,AJs,ATs,KQs,KJs,QJs,JTs,T9s,98s,AQo,AJo,KQo';
+      if (rangeHas(callRange, code)) {
+        return adviceBase(input, { action: 'CALL', canCheck: false, reason: 'Call open: ' + code + ' vs ' + (openerPos || 'raise'), spot: 'defend', chart: 'call-open' });
+      }
+      return adviceBase(input, { action: 'FOLD', canCheck: false, reason: 'Fold vs raise: ' + code, spot: 'defend', chart: 'fold-vs-raise' });
+    }
+
+    if (limpers > 0) {
+      const isoRange = stationLimpers || loose ? ISO_WIDE : ISO_BASE;
+      const oop = pos === 'SB' || pos === 'BB' || pos === 'UTG' || pos === 'UTG1' || pos === 'MP';
+      if (pos === 'BB' && canCheck && !rangeHas(isoRange, code)) {
+        return adviceBase(input, { action: 'CHECK', canCheck: true, reason: 'Check BB vs limpers: ' + code, spot: 'iso', chart: 'bb-check-limp' });
+      }
+      if (rangeHas(isoRange, code) || (pos === 'BB' && rangeHas(ISO_BASE, code))) {
+        const size = isolateSizeBb(limpers, !oop && inPosition);
+        return raiseToBb(input, size, 'Isolate ' + limpers + ' limper' + (limpers === 1 ? '' : 's') + ': raise to ' + size + 'bb', { spot: 'iso', chart: stationLimpers ? 'iso-wide' : 'iso' });
+      }
+      if (inPosition && pos !== 'SB' && pos !== 'BB' && rangeHas(OVERLIMP_RANGE, code)) {
+        return adviceBase(input, { action: 'CALL', canCheck: false, reason: 'Overlimp in position: ' + code, spot: 'iso', chart: 'overlimp' });
+      }
+      if (canCheck) {
+        return adviceBase(input, { action: 'CHECK', canCheck: true, reason: 'Check vs limpers: ' + code, spot: 'iso', chart: 'limp-check' });
+      }
+      return adviceBase(input, { action: 'FOLD', canCheck: false, reason: 'Fold vs limpers: ' + code, spot: 'iso', chart: 'iso-fold' });
+    }
+
+    let open = openRangeFor(seatCount, pos);
+    if (loose) open = tightenOpenRange(open);
+    if (pos === 'BB' && canCheck) {
+      return adviceBase(input, { action: 'CHECK', canCheck: true, reason: 'Check BB: ' + code, spot: 'open', chart: 'bb-check' });
+    }
+    if (rangeHas(open, code)) {
+      const steal = tag === 'NIT' && (pos === 'BTN' || pos === 'CO' || pos === 'SB');
+      const reason = steal
+        ? ('Open ' + code + ' from ' + pos + ' · vs NIT · steal spot')
+        : ('Open ' + code + ' from ' + pos);
+      return raiseToBb(input, pos === 'SB' ? 3 : 2.5, reason, { spot: 'open', chart: 'open-' + seatCount + '-' + pos });
+    }
+    if (canCheck) {
+      return adviceBase(input, { action: 'CHECK', canCheck: true, reason: 'Check: ' + code + ' not in open range', spot: 'open', chart: 'open-' + seatCount + '-' + pos });
+    }
+    return adviceBase(input, { action: 'FOLD', canCheck: false, reason: 'Fold ' + code + ' from ' + pos + ': outside open range', spot: 'open', chart: 'open-' + seatCount + '-' + pos });
+  }
+
+  function postflopRaise(input, fraction, reason, meta) {
+    const sized = buildRaiseSizing(Object.assign({}, input, { street: input.street || 'flop' }), fraction, 0);
+    return adviceBase(input, Object.assign({
+      action: 'RAISE',
+      sizing: sized.sizing,
+      amount: sized.amount,
+      reason,
+    }, meta || {}));
+  }
+
+  function advisePostflopEngine(input) {
+    const equity = Math.max(0, Math.min(1, Number(input.equity) || 0));
+    const pot = Math.max(0, Number(input.pot) || 0);
+    const callAmount = Math.max(0, Number(input.callAmount) || 0);
+    let canCheck;
+    if (input.facingAllIn) canCheck = false;
+    else if (input.canCheck === false) canCheck = false;
+    else canCheck = !!input.canCheck || callAmount <= 0;
+    const street = input.street || 'flop';
+    const made = input.handCategory || 0;
+    const desc = input.handDesc || '';
+    const tag = primaryVillainTag(input);
+    const danger = input.boardDanger || { score: 0, flags: [], warning: '' };
+    const dangerScore = Number(danger.score) || 0;
+    const cleanOuts = Number(input.cleanOuts) || 0;
+    const sprVal = Number(input.spr);
+    const texture = classifyBoardTexture(input.boardCards || input.board || []);
+    const opponents = Math.max(1, Number(input.opponents) || 1);
+    const ip = !!input.inPosition;
+    const station = isStationTag(tag);
+    const nit = tag === 'NIT';
+    const aggro = isAggroTag(tag);
+    const multiway = opponents >= 2;
+    const topPair = /Top Pair/i.test(desc);
+    const tptk = topPair && /(A kicker|K kicker)/i.test(desc);
+    const onePair = made === 1;
+    const strongDraw = cleanOuts >= 8;
+    const valueHand = made >= 2 || tptk || (station && onePair && equity >= 0.54) || (topPair && equity >= 0.62);
+    const sprInfo = sprPlan({ spr: sprVal, handCategory: made, handDesc: desc, cleanOuts });
+    const plan = cbetPlan({ texture, inPosition: ip, opponents, station, nit, value: valueHand, board: input.boardCards });
+    const tier = pickSizeTier({ texture, spr: sprVal, station, nuts: made >= 6 || equity >= 0.86, value: valueHand });
+    const metaBase = { spot: input.heroIsAggressor ? 'cbet' : 'postflop', chart: 'postflop', texture: texture.texture, spr: sprVal };
+
+    function finish(payload) {
+      payload.texture = texture.texture;
+      payload.spr = sprVal;
+      if (!payload.spot) payload.spot = metaBase.spot;
+      if (!payload.chart) payload.chart = metaBase.chart;
+      return payload;
+    }
+
+    if (dangerScore >= 2 && street !== 'preflop' && made < 5 && made <= 2 && canCheck && (topPair || made <= 1)) {
+      return finish(adviceBase(input, {
+        action: 'CHECK',
+        canCheck: true,
+        reason: 'Eq ' + Math.round(equity * 100) + '% · ' + (danger.warning || 'Board danger') + ' · slow down with ' + (desc || 'vulnerable hand'),
+        spot: 'postflop',
+      }));
+    }
+
+    if (canCheck) {
+      if (sprInfo.band === 'low' && sprInfo.commit) {
+        return finish(postflopRaise(input, 1, sprInfo.reason, { spot: 'cbet' }));
+      }
+      if (station && made < 1 && !valueHand) {
+        return finish(adviceBase(input, { action: 'CHECK', canCheck: true, reason: 'Eq ' + Math.round(equity * 100) + '% · Check vs station, no bluff', spot: 'cbet' }));
+      }
+      if (multiway && made < 2 && !(station && onePair)) {
+        if (strongDraw && ip && !station) {
+          return finish(postflopRaise(input, 0.66, 'Semi-bluff: strong draw in position', { spot: 'cbet' }));
+        }
+        if (made >= 2 || (topPair && tptk && equity >= 0.62)) {
+          return finish(postflopRaise(input, Math.max(0.66, tier.fraction), 'Value bet: multiway ' + (desc || 'strong hand'), { spot: 'cbet' }));
+        }
+        return finish(adviceBase(input, { action: 'CHECK', canCheck: true, reason: 'Check multiway: ' + (desc || 'medium hand'), spot: 'cbet' }));
+      }
+      if (sprInfo.potControl && onePair && !station && !tptk) {
+        return finish(adviceBase(input, { action: 'CHECK', canCheck: true, reason: sprInfo.reason || 'Pot control with one pair', spot: 'cbet' }));
+      }
+      if (valueHand || made >= 3 || equity >= 0.70) {
+        let frac = station ? 0.85 : (texture.dry ? 0.33 : texture.wet ? 0.7 : tier.fraction);
+        if (station) frac = Math.max(frac, 0.85);
+        const why = station
+          ? ('Eq ' + Math.round(equity * 100) + '% · Free check available, value ' + (desc || 'strong hand') + ' · ' + exploitNote(tag, 'thin value ' + Math.round(frac * 100) + '% pot'))
+          : ((texture.dry ? 'Small c-bet: ' : texture.wet ? 'Bigger bet: ' : 'Bet: ') + texture.label + (desc ? ' · ' + desc : ''));
+        return finish(postflopRaise(input, frac, why, { spot: input.heroIsAggressor ? 'cbet' : 'postflop' }));
+      }
+      if (!station && !multiway && strongDraw && (ip || nit) && street !== 'river') {
+        return finish(postflopRaise(input, texture.wet ? 0.66 : 0.5, 'Semi-bluff: strong draw heads-up', { spot: 'cbet' }));
+      }
+      if (nit && !station && equity >= 0.28 && (input.heroIsAggressor || ip)) {
+        return finish(postflopRaise(input, 0.33, exploitNote('NIT', 'stab dry board'), { spot: 'cbet' }));
+      }
+      if (input.heroIsAggressor && !station && !multiway && plan.freq >= 0.55 && (texture.dry || ip) && equity >= 0.30) {
+        const why = (texture.dry ? 'Small c-bet: ' : 'C-bet: ') + texture.label;
+        return finish(postflopRaise(input, plan.fraction, why, { spot: 'cbet' }));
+      }
+      return finish(adviceBase(input, {
+        action: 'CHECK',
+        canCheck: true,
+        reason: 'Eq ' + Math.round(equity * 100) + '% · Check is free' + (desc ? ' · ' + desc : ''),
+        spot: 'postflop',
+      }));
+    }
+
+    const odds = potOdds(callAmount, pot);
+    const mdf = mdfDefend({
+      pot,
+      bet: callAmount,
+      tag,
+      afq: input.villainAfq,
+      foldToBet: input.villainFoldToBet,
+      bluffShowdowns: input.bluffShowdowns,
+      valueShowdowns: input.valueShowdowns,
+    });
+    const bonus = impliedOddsBonus(input, street);
+    const adjEquity = Math.max(0, Math.min(1, equity + bonus));
+
+    if (input.facingAllIn && made <= 1 && equity < 0.42) {
+      return finish(adviceBase(input, {
+        action: 'FOLD',
+        canCheck: false,
+        reason: 'Eq ' + Math.round(equity * 100) + '% < Pot Odds ' + Math.round(odds * 100) + '% · -EV call' + (desc ? ' · ' + desc : ''),
+        spot: 'postflop',
+      }));
+    }
+
+    if (sprInfo.band === 'low' && sprInfo.commit && (tptk || made >= 2 || topPair)) {
+      if (equity >= 0.5 || made >= 2) {
+        return finish(postflopRaise(input, 1, sprInfo.reason, { spot: 'postflop' }));
+      }
+      return finish(adviceBase(input, { action: 'CALL', canCheck: false, reason: sprInfo.reason, spot: 'postflop' }));
+    }
+
+    if (made >= 6 || equity >= 0.82) {
+      return finish(postflopRaise(input, Math.max(0.66, tier.fraction), 'Eq ' + Math.round(equity * 100) + '% > Pot Odds ' + Math.round(odds * 100) + '% · ' + (desc || 'Value raise'), { spot: 'postflop' }));
+    }
+
+    if (station && onePair && equity >= 0.56) {
+      return finish(postflopRaise(input, 0.85, 'Eq ' + Math.round(equity * 100) + '% > Pot Odds ' + Math.round(odds * 100) + '% · ' + (desc || 'Value raise') + ' · ' + exploitNote(tag, 'thin value 85% pot'), { spot: 'postflop' }));
+    }
+
+    if (nit && street !== 'preflop' && pot > 0 && callAmount / pot >= 0.55 && made <= 1) {
+      return finish(adviceBase(input, {
+        action: 'FOLD',
+        canCheck: false,
+        reason: 'Eq ' + Math.round(equity * 100) + '% · Pot Odds ' + Math.round(odds * 100) + '% · ' + exploitNote('NIT', 'tight vs big aggression') + (desc ? ' · ' + desc : ''),
+        spot: 'postflop',
+      }));
+    }
+
+    if (aggro && onePair && pot > 0 && callAmount / pot <= 0.50) {
+      return finish(adviceBase(input, {
+        action: 'CALL',
+        canCheck: false,
+        reason: 'Eq ' + Math.round(equity * 100) + '% · Pot Odds ' + Math.round(odds * 100) + '% · ' + exploitNote(tag, 'call down / trap'),
+        spot: 'postflop',
+      }));
+    }
+
+    if (strongDraw && bonus > 0 && adjEquity + 1e-9 >= odds) {
+      return finish(adviceBase(input, {
+        action: 'CALL',
+        canCheck: false,
+        reason: 'Eq ' + Math.round(equity * 100) + '% · Pot Odds ' + Math.round(odds * 100) + '% · implied odds call' + (desc ? ' · ' + desc : ''),
+        spot: 'postflop',
+      }));
+    }
+
+    const need = Math.max(odds, 1 - mdf.defend);
+    if (adjEquity + 1e-9 >= odds && (equity >= need - 0.08 || made >= 2 || topPair || strongDraw)) {
+      if ((made >= 2 || tptk) && equity >= 0.63 && dangerScore < 2) {
+        const frac = station ? 0.85 : tier.fraction;
+        return finish(postflopRaise(input, frac, 'Eq ' + Math.round(equity * 100) + '% > Pot Odds ' + Math.round(odds * 100) + '% · ' + (desc || 'Value raise'), { spot: 'postflop' }));
+      }
+      return finish(adviceBase(input, {
+        action: 'CALL',
+        canCheck: false,
+        reason: 'Eq ' + Math.round(equity * 100) + '% > Pot Odds ' + Math.round(odds * 100) + '% · +EV call' + (desc ? ' · ' + desc : ''),
+        spot: 'postflop',
+      }));
+    }
+
+    if (bonus > 0 && adjEquity + 1e-9 >= odds) {
+      return finish(adviceBase(input, {
+        action: 'CALL',
+        canCheck: false,
+        reason: 'Eq ' + Math.round(equity * 100) + '% · Pot Odds ' + Math.round(odds * 100) + '% · implied odds call' + (desc ? ' · ' + desc : ''),
+        spot: 'postflop',
+      }));
+    }
+
+    return finish(adviceBase(input, {
+      action: 'FOLD',
+      canCheck: false,
+      reason: 'Eq ' + Math.round(equity * 100) + '% < Pot Odds ' + Math.round(odds * 100) + '% · -EV call' + (desc ? ' · ' + desc : ''),
+      spot: 'postflop',
+    }));
+  }
+
+
+  function adviseActionLegacy(input) {
     const equity = Math.max(0, Math.min(1, Number(input.equity) || 0));
     const pot = Math.max(0, Number(input.pot) || 0);
     const callAmount = Math.max(0, Number(input.callAmount) || 0);
@@ -1354,6 +2315,19 @@
         ? ('Eq ' + Math.round(equity * 100) + '% · Pot Odds ' + Math.round(odds * 100) + '% · ' + exploitNote('NIT', 'tight vs big aggression') + (desc ? ' · ' + desc : ''))
         : ('Eq ' + Math.round(equity * 100) + '% < Pot Odds ' + Math.round(odds * 100) + '% · -EV call' + (desc ? ' · ' + desc : '')),
     };
+  }
+
+  function adviseAction(input) {
+    const street = input.street || (input.boardLength >= 5 ? 'river' : input.boardLength === 4 ? 'turn' : input.boardLength === 3 ? 'flop' : 'preflop');
+    const heroCards = input.heroCards || input.hero || [];
+    const hasHero = Array.isArray(heroCards) ? heroCards.length >= 2 : false;
+    if (street === 'preflop' && hasHero && input.position) {
+      return advisePreflopCharts(Object.assign({}, input, { street, heroCards }));
+    }
+    if (street !== 'preflop') {
+      return advisePostflopEngine(Object.assign({}, input, { street }));
+    }
+    return adviseActionLegacy(input);
   }
 
   function opponentRates(player) {
@@ -1996,6 +2970,9 @@
     });
     actions.heroStack = heroSeatData.stack || 0;
     const activeVillains = seats.filter((s) => !s.isHero && !s.folded && !s.inactive && (s.name || s.cards.length || s.stack != null)).length;
+    const pageText = ((doc.body && doc.body.textContent) || doc.textContent || '');
+    const street = streetFromBoard(community.cards);
+    const blindsGuess = inferHandBlinds({ seats, street });
     return {
       hero: heroCards.slice(0, 2),
       board: community.cards.slice(0, 5),
@@ -2004,7 +2981,10 @@
       actions,
       heroSeat,
       activeVillains: Math.max(1, activeVillains),
-      street: streetFromBoard(community.cards),
+      street,
+      noPreflop: detectNoPreflopText(pageText),
+      maxBuyIn: parseMaxBuyInText(pageText, blindsGuess.bb),
+      dealt: dealtInSeats({ seats }).length,
     };
   }
 
@@ -2892,6 +3872,9 @@
         rec_action: advice.action,
         rec_amount: advice.amount == null ? 0 : advice.amount,
         reason: advice.reason || '',
+        spot: advice.spot || '',
+        chart: advice.chart || '',
+        texture: advice.texture || '',
         villain_tags: (ctx && ctx.villainTags) ? ctx.villainTags.slice() : [],
         hero_action: '',
         hero_amount: 0,
@@ -3058,6 +4041,30 @@
     preflopTier,
     positionAdjust,
     chenScore,
+    POSITIONS_BY_COUNT,
+    handCode,
+    expandRange,
+    rangeHas,
+    rangePercent,
+    rangeCombos,
+    openRangeFor,
+    threeBetRange,
+    isolateSizeBb,
+    classifyBoardTexture,
+    pickSizeTier,
+    cbetPlan,
+    mdfDefend,
+    sprPlan,
+    pushFoldAdvice,
+    effectiveStack,
+    buyInGuidance,
+    stopLossState,
+    sessionShouldReset,
+    detectNoPreflopText,
+    parseMaxBuyInText,
+    detectPreflopSpot,
+    heroIsInPosition,
+    SESSION_IDLE_MS,
     computeEquity,
     clearEquityCache,
     computeOuts,
@@ -3526,6 +4533,8 @@
     expanded: false,
     highlightAction: true,
     shareHands: true,
+    bankroll: '',
+    stopLossBuyIns: '',
     pos: null,
   }, storeGet('settings', {}));
   if (settings.highlightAction == null) settings.highlightAction = true;
@@ -3535,17 +4544,48 @@
   let profileStore = storeGet('profiles', { players: {}, order: [] });
   if (!profileStore.players) profileStore = { players: {}, order: [] };
 
-  const session = {
-    hands: 0,
-    startStack: null,
-    stack: null,
-    lastHeroKey: '',
-    lastBoardLen: 0,
-    handOpen: false,
-    counted: {},
-    seenLogs: {},
-    dirty: false,
-  };
+  function loadSession() {
+    const saved = storeGet('session', null);
+    const now = Date.now();
+    if (saved && typeof saved === 'object' && !sessionShouldReset(saved.lastActive, now)) {
+      return {
+        hands: Number(saved.hands) || 0,
+        startStack: saved.startStack == null ? null : Number(saved.startStack),
+        stack: saved.stack == null ? null : Number(saved.stack),
+        lastHeroKey: '',
+        lastBoardLen: 0,
+        handOpen: false,
+        counted: {},
+        seenLogs: {},
+        dirty: false,
+        lastActive: Number(saved.lastActive) || now,
+      };
+    }
+    return {
+      hands: 0,
+      startStack: null,
+      stack: null,
+      lastHeroKey: '',
+      lastBoardLen: 0,
+      handOpen: false,
+      counted: {},
+      seenLogs: {},
+      dirty: false,
+      lastActive: now,
+    };
+  }
+
+  const session = loadSession();
+
+  function saveSession() {
+    session.lastActive = Date.now();
+    storeSet('session', {
+      hands: session.hands,
+      startStack: session.startStack,
+      stack: session.stack,
+      lastActive: session.lastActive,
+    });
+  }
 
   let installId = storeGet('installId', '');
   if (!installId || typeof installId !== 'string') {
@@ -3773,6 +4813,7 @@
     const newHand = heroKey && heroKey !== session.lastHeroKey && snap.hero.length === 2 && (boardLen === 0 || session.lastBoardLen > boardLen);
     if (newHand) {
       session.hands += 1;
+      saveSession();
       session.handOpen = true;
       session.counted = {};
       session.seenLogs = {};
@@ -3869,11 +4910,29 @@
   }
 
   function updateSession(snap) {
+    const now = Date.now();
+    if (sessionShouldReset(session.lastActive, now)) {
+      session.hands = 0;
+      session.startStack = null;
+      session.stack = null;
+    }
     const hero = snap.seats.find((s) => s.isHero);
     if (hero && hero.stack != null) {
       if (session.startStack == null) session.startStack = hero.stack;
       session.stack = hero.stack;
+      saveSession();
     }
+  }
+
+  function currentBuyIn(snap) {
+    const maxBuy = Number(snap && snap.maxBuyIn) || 0;
+    if (maxBuy > 0) return maxBuy;
+    const bb = inferBigBlind(snap || { seats: [], street: 'preflop' });
+    return bb > 0 ? bb * 200 : 0;
+  }
+
+  function sessionPnl() {
+    return (session.stack != null && session.startStack != null) ? session.stack - session.startStack : 0;
   }
 
   function analyze(snap) {
@@ -3908,14 +4967,36 @@
     const desc = describeHand(snap.hero, snap.board);
     lastEval = { name: made.name, desc, category: made.category };
     const tier = positionAdjust(preflopTier(snap.hero), heroSeat.position);
-    const sprVal = spr(heroSeat.stack, snap.pot);
     const bigBlind = inferBigBlind(snap);
+    const villainStacks = (snap.seats || [])
+      .filter((s) => !s.isHero && !s.folded && !s.inactive)
+      .map((s) => (s.stack || 0) + (s.bet || 0));
+    const effStack = effectiveStack((heroSeat.stack || 0) + (heroSeat.bet || 0), villainStacks);
+    const sprVal = spr(effStack, snap.pot);
     const primary = pickPrimaryVillain(snap);
     const villainTags = (snap.seats || [])
       .filter((s) => !s.isHero && !s.folded && !s.inactive)
       .map((s) => classifyOpponent(profileStore.players[playerKey(s)] || emptyPlayer(s.name)))
       .filter(Boolean);
     const maxBet = inferStreetBets(snap).maxBet;
+    const preflopSpot = detectPreflopSpot(snap, bigBlind);
+    const inPosition = heroIsInPosition(snap.seats, heroSeat);
+    const dealt = snap.dealt || (snap.seats || []).filter((s) => s && (s.name || s.id) && !s.inactive).length;
+    const primaryPlayer = primary && primary.player ? primary.player : null;
+    const primaryRates = primaryPlayer ? opponentRates(primaryPlayer) : null;
+    const shows = (primaryPlayer && primaryPlayer.showdowns) || [];
+    let bluffShowdowns = 0;
+    let valueShowdowns = 0;
+    shows.forEach((entry) => {
+      const label = compactHoleLabel(entry.cards || []);
+      if (!label) return;
+      if (rangeHas('22+,ATs+,KJs+,QJs,AJo+,KQo', label)) valueShowdowns += 1;
+      else bluffShowdowns += 1;
+    });
+    const stationLimpers = (preflopSpot.limperSeats || []).some((seat) => {
+      const tag = classifyOpponent(profileStore.players[playerKey(seat)] || emptyPlayer(seat.name));
+      return tag === 'CALLING STATION' || tag === 'FISH';
+    });
     lastAdvice = adviseAction({
       equity: lastEquity.equity,
       pot: snap.pot,
@@ -3924,6 +5005,8 @@
       facingAllIn: !!snap.actions.facingAllIn,
       street: snap.street,
       boardLength: snap.board.length,
+      board: snap.board,
+      boardCards: snap.board,
       handCategory: made.category,
       handDesc: desc,
       mode: settings.mode,
@@ -3936,14 +5019,41 @@
       boardDanger: lastDanger,
       bigBlind,
       stack: heroSeat.stack,
+      heroBet: heroSeat.bet,
       heroCards: snap.hero,
-      unopened: snap.street === 'preflop' && maxBet <= (bigBlind || maxBet),
+      unopened: snap.street === 'preflop' && maxBet <= (bigBlind || maxBet) && !preflopSpot.limpers,
+      seatCount: dealt,
+      dealt,
+      effectiveStack: effStack,
+      inPosition,
+      opponents: snap.activeVillains,
+      limpers: preflopSpot.limpers,
+      openerPos: preflopSpot.openerPos,
+      facingRaise: preflopSpot.facingRaise,
+      facing3Bet: preflopSpot.facing3Bet,
+      facing4Bet: preflopSpot.facing4Bet,
+      preflopSpot,
+      noPreflop: !!snap.noPreflop,
+      loosePassive: tableLooksLoosePassive(lastSoftness, villainTags),
+      softness: lastSoftness,
+      stationLimpers,
+      villainAfq: primaryRates ? primaryRates.afq : null,
+      villainFoldToBet: primaryRates ? primaryRates.foldToBet : null,
+      bluffShowdowns,
+      valueShowdowns,
+      heroIsAggressor: snap.street !== 'preflop' && heroSeat.position && preflopSpot.maxBet >= 0,
     });
     lastAdvice.spr = sprVal;
-    lastAdvice.tier = tier;
+    lastAdvice.tier = codeOrTier(snap.hero, tier);
     lastAdvice.position = heroSeat.position || '--';
     lastAdvice.danger = lastDanger;
     lastAdvice.softness = lastSoftness;
+    lastAdvice.texture = lastAdvice.texture || (snap.board.length >= 3 ? classifyBoardTexture(snap.board).texture : '');
+  }
+
+  function codeOrTier(hero, tier) {
+    const code = handCode(hero);
+    return code || tier || '--';
   }
 
   function h(tag, props) {
@@ -4005,7 +5115,9 @@
     '.soft.SHARKTANK { background: #4a1512; color: #fca5a5; }',
     '.show { color: #d6c7a1; font-size: 11px; margin: 2px 0 6px; }',
     '.tablehead { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }',
-    'select, input[type="text"] { width: 100%; min-height: 36px; background: #221c14; color: #f4efe4; border: 1px solid #3d3424; border-radius: 8px; padding: 0 8px; }',
+    'select, input[type="text"], input[type="number"] { width: 100%; min-height: 36px; background: #221c14; color: #f4efe4; border: 1px solid #3d3424; border-radius: 8px; padding: 0 8px; }',
+    '.reason { margin-top: 6px; font-size: 13px; line-height: 1.4; }',
+    '.stop { color: #fecaca; background: #4a1512; border-radius: 8px; padding: 8px; margin-top: 8px; font-weight: 700; }',
     '.note { width: 100%; margin-top: 4px; }',
     '.debug { white-space: pre-wrap; font: 10px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace; color: #d6c7a1; }',
     '.drawerhead { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px; }',
@@ -4130,9 +5242,24 @@
     }
     box.append(h('div', { class: 'row' }, h('span', { class: 'muted' }, 'SPR'), h('b', {}, lastAdvice && Number.isFinite(lastAdvice.spr) ? lastAdvice.spr.toFixed(1) : '--')));
     box.append(h('div', { class: 'row' }, h('span', { class: 'muted' }, 'Position'), h('b', {}, (lastAdvice && lastAdvice.position) || '--')));
-    box.append(h('div', { class: 'row' }, h('span', { class: 'muted' }, 'Tier'), h('b', {}, (lastAdvice && lastAdvice.tier) || '--')));
-    box.append(h('div', {}, (lastAdvice && lastAdvice.reason) || ''));
+    box.append(h('div', { class: 'row' }, h('span', { class: 'muted' }, 'Hole'), h('b', {}, (lastAdvice && lastAdvice.tier) || '--')));
+    const reasonEl = h('div', { class: 'reason' });
+    reasonEl.textContent = (lastAdvice && lastAdvice.reason) || '';
+    box.append(reasonEl);
     if (lastAdvice && lastAdvice.sizing) box.append(h('div', { class: 'muted' }, 'Size ' + lastAdvice.sizing));
+    const buy = currentBuyIn(snap);
+    const guide = buyInGuidance(parseCurrency(settings.bankroll) || Number(settings.bankroll), buy);
+    if (guide.text) box.append(h('div', { class: guide.label === 'risky' ? 'warn' : 'muted' }, guide.text));
+    const stop = stopLossState({
+      stopLossBuyIns: Number(settings.stopLossBuyIns),
+      buyIn: buy,
+      sessionPnl: sessionPnl(),
+    });
+    if (stop.hit) {
+      const warn = h('div', { class: 'stop' });
+      warn.textContent = stop.text;
+      box.append(warn);
+    }
     return box;
   }
 
@@ -4243,9 +5370,40 @@
     });
     iters.addEventListener('change', function () { settings.iterations = Number(iters.value); saveSettings(); clearEquityCache(); tick(true); });
     box.append(iters);
-    const pnl = (session.stack != null && session.startStack != null) ? session.stack - session.startStack : 0;
+    box.append(h('div', { class: 'muted' }, 'Bankroll (optional)'));
+    const bankroll = h('input', { type: 'text', maxlength: '16', placeholder: 'Example: 50m' });
+    bankroll.value = settings.bankroll || '';
+    bankroll.addEventListener('change', function () {
+      settings.bankroll = String(bankroll.value || '').trim();
+      saveSettings();
+      renderDrawer();
+    });
+    box.append(bankroll);
+    box.append(h('div', { class: 'muted' }, 'Session stop-loss in buy-ins (optional)'));
+    const stopInput = h('input', { type: 'text', maxlength: '8', placeholder: 'Example: 3' });
+    stopInput.value = settings.stopLossBuyIns || '';
+    stopInput.addEventListener('change', function () {
+      settings.stopLossBuyIns = String(stopInput.value || '').trim();
+      saveSettings();
+      renderDrawer();
+    });
+    box.append(stopInput);
+    const buy = currentBuyIn(lastSnap);
+    const guide = buyInGuidance(parseCurrency(settings.bankroll) || Number(settings.bankroll), buy);
+    if (guide.text) box.append(h('div', { class: guide.label === 'risky' ? 'warn' : 'muted' }, guide.text));
+    const pnl = sessionPnl();
     box.append(h('div', { class: 'row' }, h('span', { class: 'muted' }, 'Session hands'), h('b', {}, String(session.hands))));
     box.append(h('div', { class: 'row' }, h('span', { class: 'muted' }, 'Session P&L'), h('b', {}, formatMoney(pnl))));
+    const stop = stopLossState({
+      stopLossBuyIns: Number(settings.stopLossBuyIns),
+      buyIn: buy,
+      sessionPnl: pnl,
+    });
+    if (stop.hit) {
+      const warn = h('div', { class: 'stop' });
+      warn.textContent = stop.text;
+      box.append(warn);
+    }
     if (session.startStack && session.stack && session.stack >= session.startStack * 1.5 && session.stack - session.startStack >= 100000) {
       box.append(h('div', { class: 'warn' }, 'Stack grew a lot this session. Watch for muggers when you leave the table.'));
     }
@@ -4255,6 +5413,7 @@
       session.hands = 0;
       session.startStack = session.stack;
       saveProfiles();
+      saveSession();
       renderDrawer();
     });
     box.append(reset);
@@ -4340,6 +5499,12 @@
     setText(eqEl, 'Eq: ' + (lastEquity && lastSnap && lastSnap.hero.length === 2 ? pct(lastEquity.equity) : '--'));
     setText(oddsEl, 'Pot Odds: ' + (lastAdvice && lastAdvice.odds ? pct(lastAdvice.odds) : (lastAdvice && lastAdvice.canCheck ? '0%' : '--')));
     setText(outsEl, 'Outs: ' + (lastOuts && lastSnap && lastSnap.board.length >= 3 && lastSnap.board.length < 5 ? String(lastOuts.cleanOuts) : '--'));
+    const stop = stopLossState({
+      stopLossBuyIns: Number(settings.stopLossBuyIns),
+      buyIn: currentBuyIn(lastSnap),
+      sessionPnl: sessionPnl(),
+    });
+    if (stop.hit) setText(eqEl, 'Stop-loss hit');
     setText(expBtn, settings.expanded ? 'Close' : 'Expand');
     if (settings.expanded && lastSoftness && lastSoftness.label) {
       softEl.hidden = false;
