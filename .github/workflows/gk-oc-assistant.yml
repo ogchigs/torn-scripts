@@ -1,0 +1,38 @@
+name: OC Assistant tests
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'gk-oc-assistant.user.js'
+      - 'tests/gk-oc-assistant.test.mjs'
+      - 'tests/bug-report.test.mjs'
+      - '.github/workflows/gk-oc-assistant.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'gk-oc-assistant.user.js'
+      - 'tests/gk-oc-assistant.test.mjs'
+      - 'tests/bug-report.test.mjs'
+      - '.github/workflows/gk-oc-assistant.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Install Playwright and Chromium
+        run: |
+          npm install --no-save --no-package-lock playwright@1.63.0
+          npx playwright install --with-deps chromium
+      - name: Syntax check and run OC Assistant tests
+        run: |
+          node --check gk-oc-assistant.user.js
+          node --test tests/gk-oc-assistant.test.mjs tests/bug-report.test.mjs
